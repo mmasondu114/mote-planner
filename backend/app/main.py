@@ -264,8 +264,19 @@ def create_app(db_path=None):
 
     @app.post("/api/chat/send")
     async def send(body: s.ChatRequest) -> s.ChatResponse:
-        return await conversation(read_planner_context(body.agent_id), {"kind": "chat", **body.model_dump()},
-                                  body.content, body.input_mode)
+        with database.transaction() as conn:
+            recent = db.messages(conn)[-8:]
+            history = [
+                {"role": m.role, "content": m.content}
+                for m in recent
+                if m.role in ("user", "assistant") and (m.content or "").strip()
+            ]
+        return await conversation(
+            read_planner_context(body.agent_id),
+            {"kind": "chat", **body.model_dump(), "history": history},
+            body.content,
+            body.input_mode,
+        )
 
     @app.get("/api/chat/messages")
     def chat_history() -> s.MessagesResponse:

@@ -122,6 +122,14 @@ To maximize engineering quality across distinct domains, development followed a 
   - Upgraded the companion strip to 5 toggleable expression chips (`开心` · `害羞` · `俏皮` · `犯困` · `惊慌`) and linked real app events (task completion → `happy`, `有点累了` → `sleepy`, `晚了 45 分钟` / `紧急插入` → `surprised`).
 - **Verification**: `46 / 46` backend pytest passed (`0` WebView imports), `20 / 20` expression packs (`120 / 120` patches) verified distinct & pixel-locked in live PySide6 GUI E2E, visually audited across all 126 face QA contact sheets and 3 live GUI screenshots, and standalone `dist\MotePlanner.exe` rebuilt with full expression assets and live-verified.
 
+### v6.1 Natural Conversational AI Chat & Relaxed Companion Prompting (2026-11-28)
+- **Natural Casual Chat Without Rigid Scheduling Enforcement**:
+  - Updated `build_system_prompt(preferences)` in `backend/app/agent_framework/protocol.py` so connected LLMs wear the active AI-chan's warm planning-helper identity naturally — answering everyday chat, venting, jokes, and general questions directly like a friend without forcing tasks.
+  - Updated `ConstraintEnforcer.run()` (`enforcer.py`) so pure natural plain-text replies on casual chat (`kind == "chat"` with no required schedule operations) pass cleanly with `0` violations, `0` retries, and `score = 100`, while retaining full 5-layer MACP v1.0 guardrails whenever actual task mutations / quick signals / intakes occur.
+  - Added multi-turn recent conversation history (`last 8 messages`) forwarding in `/api/chat/send` and external LLM adapters (`OpenAICompatibleAdapter` / `AnthropicCompatibleAdapter`).
+  - Added warm persona-aware `_natural_chat_reply()` for offline built-in & local CLI chat (greetings, feelings/venting, food/rest, jokes, study/coding, compliments, farewells) and softened chat UI copy in `desktop/ui/chat_widgets.py`.
+- **Verification**: `49 / 49` backend pytest passed (`0` WebView imports), standalone `dist\MotePlanner.exe` rebuilt and live-verified.
+
 ---
 
 ## Week 4 Plan (Upcoming)

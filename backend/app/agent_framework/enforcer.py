@@ -231,6 +231,20 @@ class ConstraintEnforcer:
             try:
                 raw = await adapter.generate(self.context, self.request, feedback)
                 data, exact_json = _read_object(raw)
+                # Relaxed conversational chat: if the user is just chatting (no schedule ops required)
+                # and the model replied in natural plain prose (no JSON/brace payload), accept it directly!
+                if (
+                    self.request.get("kind") == "chat"
+                    and data is None
+                    and isinstance(raw, str)
+                    and raw.strip()
+                    and "{" not in raw
+                    and not reference_plan(self.context, self.request).operations
+                ):
+                    if not attempt:
+                        raw_valid_json = True
+                    summary, operations, accepted = raw.strip(), [], True
+                    break
                 if not attempt:
                     raw_valid_json = exact_json
                 candidate, repaired = _normalize(data)

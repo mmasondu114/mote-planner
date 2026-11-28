@@ -90,9 +90,9 @@ _T: dict[str, tuple[str, str]] = {
     "you": ("你", "You"),
     "image_attached": ("已附加图片", "Image attached"),
     # composer
-    "ph": ("和 Mote 说说你的安排…（Enter 发送，Shift+Enter 换行，可粘贴或拖入图片）",
-           "Tell Mote what's going on… (Enter to send, Shift+Enter for newline, paste or drop an image)"),
-    "ph_busy": ("Mote 正在思考，你可以先写下一句…", "Mote is thinking — feel free to type your next message…"),
+    "ph": ("随便聊聊，或者说说你的日程安排…（Enter 发送，Shift+Enter 换行，可粘贴或拖入图片）",
+           "Chat freely or tell me what changed… (Enter to send, Shift+Enter for newline, paste or drop an image)"),
+    "ph_busy": ("正在回复你，你可以先写下一句…", "Replying — feel free to type your next message…"),
     "ph_image": ("给这张图片加一句说明（可选），例如：这是第 12 周的课表",
                  "Add a hint for this image (optional), e.g. Week 12 syllabus"),
     "p_plan": ("帮我排今天", "Plan my day"),
@@ -119,16 +119,16 @@ _T: dict[str, tuple[str, str]] = {
     "pick_filter": ("图片 (*.png *.jpg *.jpeg *.webp)", "Images (*.png *.jpg *.jpeg *.webp)"),
     # page
     "page_title": ("Mote 助手", "Mote Assistant"),
-    "page_sub": ("随时告诉我变化，我来重新排。", "Tell me what changed — I'll replan."),
+    "page_sub": ("平时可以随便聊天，想调整日程时直接告诉我～", "Chat freely anytime — or tell me when plans shift."),
     "agent_none": ("选择 Agent", "Choose agent"),
     "agents": ("Agent 中心", "Agent hub"),
-    "strict": ("严格 MACP", "Strict MACP"),
-    "loose": ("宽松模式", "Relaxed"),
+    "strict": ("日程护盾开", "Schedule Guard"),
+    "loose": ("自由聊天", "Relaxed"),
     "clear": ("清空对话", "Clear chat"),
-    "thinking": ("Mote 正在思考…", "Mote is thinking…"),
-    "empty_title": ("嗨，我是 Mote", "Hi, I'm Mote"),
-    "empty_body": ("用文字、语音或一张照片告诉我你的任务和变化，我会给出可撤销的调整方案。",
-                   "Tell me your tasks or what changed — by text, voice, or a photo. Every plan I propose can be undone."),
+    "thinking": ("正在回复你…", "Thinking…"),
+    "empty_title": ("嗨，想聊点什么呀？", "Hey! What's on your mind?"),
+    "empty_body": ("平时像朋友一样随便聊聊天就好；想记录任务、传课表截图或者临时改计划时直接告诉我，我随时帮你排～",
+                   "Chat naturally like a friend anytime — and whenever you want to add tasks, drop a photo, or replan, just say the word!"),
 }
 
 _CHANGE_TONES = {

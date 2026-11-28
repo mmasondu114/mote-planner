@@ -143,3 +143,52 @@ def test_urgent_request_keeps_its_deadline_and_open_tasks(monkeypatch):
     assert after["new"].scheduled_end <= after["new"].deadline == request["urgent_deadline"]
     assert {"DDL_PRESERVATION", "NON_DESTRUCTIVE_GUARD", "CAPACITY_GUARD"} <= {v.rule_id for v in report.violations}
 
+
+@pytest.mark.parametrize("provider", ["openai_compatible", "anthropic_compatible"])
+def test_casual_chat_accepts_natural_plain_text_and_history(monkeypatch, provider):
+    captured = {}
+
+    def handle(req):
+        body = json.loads(req.content)
+        captured["body"] = body
+        prose = "中午不如来碗热腾腾的番茄牛腩面，顺便配杯冰柠檬茶～"
+        if provider == "anthropic_compatible":
+            return httpx.Response(200, json={"content": [{"type": "text", "text": prose}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": prose}}]})
+
+    capture_http(monkeypatch, handle)
+    history = [
+        {"role": "user", "content": "你好呀"},
+        {"role": "assistant", "content": "嗨呀～今天过得怎么样？"},
+    ]
+    summary, ops, report = asyncio.run(
+        plan(
+            agent(provider, strict=True),
+            "private",
+            [],
+            UserPreferences(avatar_id="ai_deepseek"),
+            {"kind": "chat", "content": "中午吃什么好呢", "language": "zh", "history": history},
+            now=BASE_TIME,
+        )
+    )
+    assert summary == "中午不如来碗热腾腾的番茄牛腩面，顺便配杯冰柠檬茶～"
+    assert ops == [] and report.score == 100 and not report.violations and not report.fallback_used
+    assert report.repair_attempts == 0
+    # Verify multi-turn history was forwarded in messages without leaking into intent
+    msgs = captured["body"]["messages"]
+    assert any(m["content"] == "你好呀" for m in msgs)
+    last_env = json.loads(msgs[-1]["content"])
+    assert "history" not in last_env["request"] and "history" not in last_env["context"]["intent"]
+
+
+def test_builtin_casual_chat_replies_naturally_without_forcing_schedule():
+    prefs = UserPreferences(avatar_id="ai_gemini")
+    for text in ("你好呀", "中午吃什么好呢", "今天好累啊", "谢谢你"):
+        summary, ops, report = asyncio.run(
+            plan(agent("builtin_reference"), None, [], prefs, {"kind": "chat", "content": text, "language": "zh"}, now=BASE_TIME)
+        )
+        assert ops == [] and report.score == 100
+        assert "你想先安排哪件事" not in summary
+        assert "目前没有需要移动的时段" not in summary
+
+
