@@ -57,10 +57,14 @@ To maximize engineering quality across distinct domains, development followed a 
   - `Mote Reference Planner`: Raw `100` → Constrained `100`
   - `Unconstrained Noisy Agent (Demo)`: Raw `30` → MACP Constrained `100` (**`+70` parity gain**, 5/5 benchmark cases passing under strict guardrails).
 
+- **Standalone Windows Executable (`MotePlanner.exe`)**:
+  - Packaged via PyInstaller (`MotePlanner.spec` + `build_exe.ps1`) into a single **37.41 MB** `--onefile --windowed` executable (`dist\MotePlanner.exe`) with custom multi-resolution Mote orb icon (`assets/mote.ico`) and zero QtWebEngine/Quick/3D bloat.
+  - Verified live launch of `dist\MotePlanner.exe`: native Windows GUI window created, embedded FastAPI `/api/health` & `/api/bootstrap` online, 5-case MACP benchmark `30 -> 100 (+70)`, and SQLite persistence confirmed across full close & restart (`%LOCALAPPDATA%\MotePlanner\mote_planner.db`).
+
 ---
 
 ## Week 4 Plan (Upcoming)
 - [ ] Integrate optional local Whisper / PaddleOCR plugin for offline multi-language voice & handwriting recognition.
 - [ ] Conduct 5-user usability test measuring real first-time onboarding completion time (target: `< 120 seconds`) and mid-flight replan satisfaction.
-- [ ] Package standalone Windows executable (`.exe`) via PyInstaller / Nuitka for zero-setup portfolio distribution.
+- [x] Package standalone Windows executable (`dist/MotePlanner.exe`) via PyInstaller for zero-setup portfolio distribution.
 - [ ] Add ICS calendar export & Apple/Google Calendar one-way busy-slot import (`locked=True`).

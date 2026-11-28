@@ -71,6 +71,20 @@ MotePlanner/
 
 ## Quick Start (Windows)
 
+### Option A: Standalone Windows Executable (No Python Setup Needed)
+Run the prebuilt standalone `.exe` (after building via `build_exe.ps1`):
+```powershell
+.\dist\MotePlanner.exe
+```
+To rebuild the standalone single-file `.exe` (~37 MB, zero WebView):
+```powershell
+cd C:\Users\mmaso\MotePlanner
+.\build_exe.ps1
+```
+*(In frozen `.exe` mode, SQLite data persists automatically at `%LOCALAPPDATA%\MotePlanner\mote_planner.db`.)*
+
+### Option B: Run From Source
+
 ```powershell
 cd C:\Users\mmaso\MotePlanner
 .\launch_mote.ps1
