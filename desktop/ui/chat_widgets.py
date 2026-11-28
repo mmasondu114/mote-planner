@@ -1,0 +1,1313 @@
+"""AI chat widgets: proposal diff cards with MACP compliance shield, chat bubbles,
+multimodal composer (text / voice / photo, drag-drop + Ctrl+V image paste) and the chat page.
+"""
+from __future__ import annotations
+
+import base64
+import os
+
+from PySide6.QtCore import QBuffer, QByteArray, QElapsedTimer, QIODevice, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .pet_widget import MoteOrbAvatar, MotePetWidget
+from .task_widgets import UrgentDropInDialog
+from .theme import (
+    COLORS,
+    MOOD_PALETTES,
+    BusyIndicator,
+    ElidedLabel,
+    FlowLayout,
+    TypingDots,
+    apply_shadow,
+    clear_layout,
+    icon_pixmap,
+    make_badge,
+    make_button,
+    make_icon,
+    make_icon_button,
+    make_label,
+    normalize_lang,
+    parse_iso,
+    scroll_to_bottom_later,
+    set_badge,
+    style_pill,
+)
+
+_T: dict[str, tuple[str, str]] = {
+    # proposal
+    "proposal": ("日程调整方案", "Schedule proposal"),
+    "st_pending": ("待确认", "Pending review"),
+    "st_applied": ("已应用", "Applied"),
+    "st_dismissed": ("已忽略", "Dismissed"),
+    "st_undone": ("已撤销", "Undone"),
+    "apply": ("应用方案", "Apply plan"),
+    "applied_btn": ("已应用到日程", "Applied to schedule"),
+    "dismiss": ("暂不需要", "Dismiss"),
+    "dismissed_btn": ("已忽略", "Dismissed"),
+    "undone_btn": ("已撤销", "Undone"),
+    "no_changes": ("没有需要调整的任务。", "No task changes needed."),
+    "new_slot": ("新安排", "New"),
+    "shield": ("MACP 合规护盾", "MACP Compliance Shield"),
+    "json_valid": ("JSON 原生合规", "Valid JSON"),
+    "json_repaired": ("JSON 已修复 ×{n}", "JSON repaired ×{n}"),
+    "fallback": ("已启用安全回退", "Safe fallback used"),
+    "latency": ("{n} ms", "{n} ms"),
+    "show_v": ("查看已拦截的 {n} 项违规", "Show {n} caught violation(s)"),
+    "hide_v": ("收起违规详情", "Hide violation details"),
+    "no_v": ("未发现违规，方案直接通过校验。", "No violations — passed validation cleanly."),
+    "sev_blocked": ("已拦截", "Blocked"),
+    "sev_repaired": ("已修复", "Repaired"),
+    "sev_warning": ("提醒", "Warning"),
+    "sev_info": ("信息", "Info"),
+    "ct_added": ("新增", "Added"),
+    "ct_rescheduled": ("改期", "Moved"),
+    "ct_updated": ("更新", "Updated"),
+    "ct_completed": ("完成", "Done"),
+    "ct_split": ("拆分", "Split"),
+    "ct_conflict_flagged": ("冲突", "Conflict"),
+    "risk_tight": ("时间紧", "Tight"),
+    "risk_overdue": ("已逾期", "Overdue"),
+    "risk_conflict": ("冲突", "Conflict"),
+    # bubbles
+    "mode_text": ("文字", "Text"),
+    "mode_voice": ("语音", "Voice"),
+    "mode_image": ("图片", "Photo"),
+    "mode_quick_signal": ("快捷信号", "Quick signal"),
+    "you": ("你", "You"),
+    "image_attached": ("已附加图片", "Image attached"),
+    # composer
+    "ph": ("和 Mote 说说你的安排…（Enter 发送，Shift+Enter 换行，可粘贴或拖入图片）",
+           "Tell Mote what's going on… (Enter to send, Shift+Enter for newline, paste or drop an image)"),
+    "ph_busy": ("Mote 正在思考，你可以先写下一句…", "Mote is thinking — feel free to type your next message…"),
+    "ph_image": ("给这张图片加一句说明（可选），例如：这是第 12 周的课表",
+                 "Add a hint for this image (optional), e.g. Week 12 syllabus"),
+    "p_plan": ("帮我排今天", "Plan my day"),
+    "p_plan_text": ("帮我把今天剩下的任务排一下，优先保证最近的截止。", "Please plan the rest of my day, protecting the nearest deadlines first."),
+    "p_next": ("下一步做什么？", "What's next?"),
+    "p_next_text": ("我现在有 30 分钟，最适合做哪件事？", "I have 30 minutes right now — what's the best thing to do?"),
+    "p_split": ("拆分大任务", "Split a big task"),
+    "p_split_text": ("帮我把最大的那个任务拆成几个 30 分钟的小块。", "Help me split my biggest task into 30-minute chunks."),
+    "voice_sample": ("示例语音", "Voice sample"),
+    "voice_sample_tip": ("插入一段示例语音转写，体验语音输入", "Insert a sample voice transcript to try voice input"),
+    "q_late": ("晚了 45 分钟", "45m late"),
+    "q_low": ("有点累", "Low energy"),
+    "q_urgent": ("紧急插入", "Urgent"),
+    "q_early": ("提前完成", "Done early"),
+    "q_tomorrow": ("推到明天", "Push to tomorrow"),
+    "photo": ("上传图片（课表、作业单、截图）", "Attach a photo (syllabus, worksheet, screenshot)"),
+    "mic": ("语音输入", "Voice input"),
+    "mic_stop": ("结束录音", "Stop recording"),
+    "send": ("发送", "Send"),
+    "listening": ("正在聆听… 再次点击麦克风结束", "Listening… tap the mic again to stop"),
+    "use_sample": ("改用示例语音", "Use sample instead"),
+    "remove": ("移除图片", "Remove image"),
+    "pick_title": ("选择图片", "Choose an image"),
+    "pick_filter": ("图片 (*.png *.jpg *.jpeg *.webp)", "Images (*.png *.jpg *.jpeg *.webp)"),
+    # page
+    "page_title": ("Mote 助手", "Mote Assistant"),
+    "page_sub": ("随时告诉我变化，我来重新排。", "Tell me what changed — I'll replan."),
+    "agent_none": ("选择 Agent", "Choose agent"),
+    "agents": ("Agent 中心", "Agent hub"),
+    "strict": ("严格 MACP", "Strict MACP"),
+    "loose": ("宽松模式", "Relaxed"),
+    "clear": ("清空对话", "Clear chat"),
+    "thinking": ("Mote 正在思考…", "Mote is thinking…"),
+    "empty_title": ("嗨，我是 Mote", "Hi, I'm Mote"),
+    "empty_body": ("用文字、语音或一张照片告诉我你的任务和变化，我会给出可撤销的调整方案。",
+                   "Tell me your tasks or what changed — by text, voice, or a photo. Every plan I propose can be undone."),
+}
+
+_CHANGE_TONES = {
+    "added": "brand", "rescheduled": "info", "updated": "slate", "completed": "brand",
+    "split": "violet", "conflict_flagged": "danger",
+}
+_SEVERITY_TONES = {"blocked": "danger", "repaired": "brand", "warning": "warning", "info": "slate"}
+_MODE_ICONS = {"text": "text", "voice": "mic", "image": "image", "quick_signal": "bolt"}
+_IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
+
+
+def _t(key: str, lang: str, **kw) -> str:
+    zh, en = _T[key]
+    text = en if lang == "en" else zh
+    return text.format(**kw) if kw else text
+
+
+def _image_to_png_bytes(image: QImage) -> bytes:
+    buf = QBuffer()
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    image.save(buf, "PNG")
+    data = bytes(buf.data())
+    buf.close()
+    return data
+
+
+def _pixmap_from_preview(preview) -> QPixmap | None:
+    """Accepts data-URL / raw base64 / file path / dict(base64|data|path|thumbnail)."""
+    if not preview:
+        return None
+    if isinstance(preview, (bytes, bytearray)):
+        pm = QPixmap()
+        return pm if pm.loadFromData(bytes(preview)) else None
+    if isinstance(preview, dict):
+        for key in ("thumbnail", "data_url", "image_base64", "base64", "data", "path", "url"):
+            if preview.get(key):
+                return _pixmap_from_preview(preview[key])
+        return None
+    text = str(preview).strip()
+    if text.startswith("data:") and "," in text:
+        text = text.split(",", 1)[1]
+    elif len(text) < 400 and os.path.isfile(text):
+        pm = QPixmap(text)
+        return None if pm.isNull() else pm
+    try:
+        raw = base64.b64decode(text, validate=False)
+    except (ValueError, TypeError):
+        return None
+    pm = QPixmap()
+    return pm if pm.loadFromData(raw) else None
+
+
+def _preview_name(preview) -> str:
+    if isinstance(preview, dict):
+        return str(preview.get("filename") or preview.get("name") or "")
+    if isinstance(preview, str) and len(preview) < 400 and not preview.startswith("data:"):
+        return os.path.basename(preview)
+    return ""
+
+
+class RoundedImage(QWidget):
+    """Pixmap thumbnail with rounded corners and a hairline border."""
+
+    def __init__(self, pixmap: QPixmap, max_w: int = 240, max_h: int = 170, radius: float = 12,
+                 parent: QWidget | None = None):
+        super().__init__(parent)
+        self._radius = radius
+        self._pm = pixmap
+        size = pixmap.size().scaled(QSize(max_w, max_h), Qt.AspectRatioMode.KeepAspectRatio)
+        self.setFixedSize(max(24, size.width()), max(24, size.height()))
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(rect, self._radius, self._radius)
+        p.setClipPath(path)
+        scaled = self._pm.scaled(self.size() * self.devicePixelRatioF(), Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                                 Qt.TransformationMode.SmoothTransformation)
+        scaled.setDevicePixelRatio(self.devicePixelRatioF())
+        p.drawPixmap(0, 0, scaled)
+        p.setClipping(False)
+        p.setPen(QPen(QColor(COLORS["border"]), 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(path)
+
+
+# ---------------------------------------------------------------------------
+# Proposal diff card
+# ---------------------------------------------------------------------------
+class ProposalDiffCard(QFrame):
+    apply_clicked = Signal(str)
+    dismiss_clicked = Signal(str)
+
+    def __init__(self, proposal: dict, lang: str = "zh", parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setObjectName("Card")
+        self._proposal = dict(proposal or {})
+        self._lang = normalize_lang(lang)
+        self._violations_open: bool | None = None
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        self._root = QVBoxLayout(self)
+        self._root.setContentsMargins(16, 14, 16, 14)
+        self._root.setSpacing(10)
+        self._render()
+
+    @property
+    def proposal_id(self) -> str:
+        return str(self._proposal.get("id") or "")
+
+    def set_status(self, status: str) -> None:
+        self._proposal["status"] = status
+        self._render()
+
+    def set_proposal(self, proposal: dict) -> None:
+        self._proposal = dict(proposal or {})
+        self._render()
+
+    def set_language(self, lang: str) -> None:
+        self._lang = normalize_lang(lang)
+        self._render()
+
+    def _render(self) -> None:  # noqa: C901 - straightforward UI assembly
+        clear_layout(self._root)
+        lang, prop = self._lang, self._proposal
+        status = prop.get("status") or "pending"
+
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        icon = QLabel()
+        icon.setFixedSize(30, 30)
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon.setPixmap(icon_pixmap("sparkle", COLORS["brand"], 16))
+        icon.setStyleSheet(f"background: {COLORS['brand_soft']}; border-radius: 10px;")
+        head.addWidget(icon)
+        head.addWidget(make_label(_t("proposal", lang), "H3"))
+        head.addStretch(1)
+        tone = {"pending": "warning", "applied": "brand", "dismissed": "slate", "undone": "slate"}.get(status, "slate")
+        head.addWidget(make_badge(_t(f"st_{status}" if f"st_{status}" in _T else "st_pending", lang), tone))
+        self._root.addLayout(head)
+
+        summary = str(prop.get("summary") or "")
+        if summary:
+            self._root.addWidget(make_label(summary, "Body", wrap=True))
+
+        diffs = prop.get("diffs") or []
+        if diffs:
+            box = QFrame()
+            box.setObjectName("SoftCard")
+            bl = QVBoxLayout(box)
+            bl.setContentsMargins(12, 8, 12, 8)
+            bl.setSpacing(0)
+            for i, diff in enumerate(diffs):
+                if i:
+                    sep = QFrame()
+                    sep.setObjectName("Divider")
+                    sep.setFixedHeight(1)
+                    bl.addWidget(sep)
+                bl.addWidget(self._diff_row(diff))
+            self._root.addWidget(box)
+        else:
+            self._root.addWidget(make_label(_t("no_changes", lang), "Subtle"))
+
+        compliance = prop.get("compliance") or {}
+        if compliance:
+            self._root.addWidget(self._shield(compliance))
+
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        actions.addStretch(1)
+        pending = status == "pending"
+        dismiss = make_button(_t("dismissed_btn" if status == "dismissed" else "dismiss", lang), "GhostButton")
+        dismiss.setEnabled(pending)
+        dismiss.clicked.connect(lambda: self.dismiss_clicked.emit(self.proposal_id))
+        apply_text = {"applied": "applied_btn", "undone": "undone_btn"}.get(status, "apply")
+        apply = make_button(_t(apply_text, lang), "PrimaryButton", icon="check", icon_size=14)
+        apply.setEnabled(pending)
+        apply.clicked.connect(lambda: self.apply_clicked.emit(self.proposal_id))
+        if status == "dismissed":
+            apply.hide()
+        if status in ("applied", "undone"):
+            dismiss.hide()
+        actions.addWidget(dismiss)
+        actions.addWidget(apply)
+        self._root.addLayout(actions)
+
+    def _diff_row(self, diff: dict) -> QWidget:
+        lang = self._lang
+        row = QWidget()
+        row.setObjectName("Transparent")
+        lay = QHBoxLayout(row)
+        lay.setContentsMargins(0, 8, 0, 8)
+        lay.setSpacing(10)
+        ctype = diff.get("change_type") or "updated"
+        key = f"ct_{ctype}"
+        tag = make_badge(_t(key, lang) if key in _T else ctype, _CHANGE_TONES.get(ctype, "slate"))
+        tag.setMinimumWidth(44)
+        tag.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(tag, 0, Qt.AlignmentFlag.AlignTop)
+
+        col = QVBoxLayout()
+        col.setSpacing(3)
+        title = ElidedLabel(str(diff.get("title") or diff.get("task_id") or ""), "H3")
+        col.addWidget(title)
+        before = str(diff.get("before_summary") or "").strip()
+        after = str(diff.get("after_summary") or "").strip()
+        if before and len(before) + len(after) > 48:
+            b = QLabel(before)
+            b.setWordWrap(True)
+            b.setStyleSheet(f"color: {COLORS['subtle']}; font-size: 12px; text-decoration: line-through;")
+            col.addWidget(b)
+            after_row = QHBoxLayout()
+            after_row.setSpacing(6)
+            arrow = QLabel()
+            arrow.setPixmap(icon_pixmap("arrow_right", COLORS["brand"], 12))
+            after_row.addWidget(arrow, 0, Qt.AlignmentFlag.AlignTop)
+            a = QLabel(after or "—")
+            a.setWordWrap(True)
+            a.setStyleSheet(f"color: {COLORS['ink']}; font-size: 12px; font-weight: 600;")
+            after_row.addWidget(a, 1)
+            col.addLayout(after_row)
+        else:
+            line = QHBoxLayout()
+            line.setSpacing(6)
+            if before:
+                b = QLabel(before)
+                b.setStyleSheet(f"color: {COLORS['subtle']}; font-size: 12px; text-decoration: line-through;")
+                line.addWidget(b)
+                arrow = QLabel()
+                arrow.setPixmap(icon_pixmap("arrow_right", COLORS["subtle"], 12))
+                line.addWidget(arrow)
+            elif ctype == "added":
+                line.addWidget(make_badge(_t("new_slot", lang), "neutral"))
+            a = QLabel(after or "—")
+            a.setWordWrap(True)
+            a.setStyleSheet(f"color: {COLORS['ink']}; font-size: 12px; font-weight: 600;")
+            line.addWidget(a, 1)
+            col.addLayout(line)
+        lay.addLayout(col, 1)
+
+        risk = diff.get("risk_flag") or "none"
+        if risk != "none" and f"risk_{risk}" in _T:
+            lay.addWidget(make_badge(_t(f"risk_{risk}", lang), "warning" if risk == "tight" else "danger"),
+                          0, Qt.AlignmentFlag.AlignTop)
+        return row
+
+    def _shield(self, comp: dict) -> QWidget:
+        lang = self._lang
+        box = QFrame()
+        box.setObjectName("ShieldCard")
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(8)
+
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        ic = QLabel()
+        ic.setPixmap(icon_pixmap("shield", COLORS["brand"], 18))
+        head.addWidget(ic)
+        head.addWidget(make_label(_t("shield", lang), "H3"))
+        head.addStretch(1)
+        try:
+            score = int(round(float(comp.get("score") or 0)))
+        except (TypeError, ValueError):
+            score = 0
+        if score >= 90:
+            fg, bg = COLORS["brand_pressed"], COLORS["brand_soft"]
+        elif score >= 70:
+            fg, bg = "#B45F06", COLORS["warning_soft"]
+        else:
+            fg, bg = "#C23B33", COLORS["danger_soft"]
+        score_lbl = QLabel(f"{score}/100")
+        score_lbl.setStyleSheet(
+            f"color: {fg}; background: {bg}; border-radius: 10px; padding: 3px 10px; font-size: 13px; font-weight: 700;"
+        )
+        head.addWidget(score_lbl)
+        lay.addLayout(head)
+
+        meta_host = QWidget()
+        meta_host.setObjectName("Transparent")
+        meta = FlowLayout(meta_host, 6, 6)
+        agent = QLabel(str(comp.get("agent_name") or comp.get("agent_id") or "Agent"))
+        agent.setObjectName("Muted")
+        agent.setStyleSheet("font-weight: 600;")
+        meta.addWidget(agent)
+        meta.addWidget(make_badge(str(comp.get("protocol_version") or "MACP/1.0"), "dark"))
+        if comp.get("fallback_used"):
+            meta.addWidget(make_badge(_t("fallback", lang), "warning"))
+        elif comp.get("raw_valid_json", True) and not comp.get("repair_attempts"):
+            meta.addWidget(make_badge(_t("json_valid", lang), "brand"))
+        else:
+            meta.addWidget(make_badge(_t("json_repaired", lang, n=max(1, int(comp.get("repair_attempts") or 1))), "info"))
+        if comp.get("latency_ms") is not None:
+            meta.addWidget(make_badge(_t("latency", lang, n=comp.get("latency_ms")), "neutral"))
+        lay.addWidget(meta_host)
+
+        violations = comp.get("violations") or []
+        if not violations:
+            lay.addWidget(make_label(_t("no_v", lang), "Subtle", wrap=True))
+            return box
+        if self._violations_open is None:
+            self._violations_open = len(violations) <= 3
+        toggle = make_button("", "LinkButton")
+        toggle.setIconSize(QSize(12, 12))
+        list_host = QWidget()
+        list_host.setObjectName("Transparent")
+        vl = QVBoxLayout(list_host)
+        vl.setContentsMargins(0, 0, 0, 0)
+        vl.setSpacing(8)
+        for v in violations:
+            vl.addWidget(self._violation_row(v))
+
+        def sync() -> None:
+            open_ = bool(self._violations_open)
+            list_host.setVisible(open_)
+            toggle.setText(_t("hide_v", lang) if open_ else _t("show_v", lang, n=len(violations)))
+            toggle.setIcon(make_icon("chevron_up" if open_ else "chevron_down", COLORS["brand"], 12))
+
+        def flip() -> None:
+            self._violations_open = not self._violations_open
+            sync()
+
+        toggle.clicked.connect(flip)
+        sync()
+        trow = QHBoxLayout()
+        trow.addWidget(toggle)
+        trow.addStretch(1)
+        lay.addLayout(trow)
+        lay.addWidget(list_host)
+        return box
+
+    def _violation_row(self, v: dict) -> QWidget:
+        lang = self._lang
+        row = QFrame()
+        row.setStyleSheet(f"QFrame {{ background: #FFFFFF; border: 1px solid {COLORS['border']}; border-radius: 10px; }}"
+                          " QLabel { border: none; background: transparent; }")
+        lay = QVBoxLayout(row)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(4)
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        sev = str(v.get("severity") or "info")
+        key = f"sev_{sev}"
+        top.addWidget(make_badge(_t(key, lang) if key in _T else sev, _SEVERITY_TONES.get(sev, "slate")))
+        rule = make_label(str(v.get("rule_id") or ""), "Mono")
+        top.addWidget(rule)
+        top.addStretch(1)
+        lay.addLayout(top)
+        lay.addWidget(make_label(str(v.get("message") or ""), "Body", wrap=True))
+        resolution = str(v.get("resolution") or "")
+        if resolution:
+            res = QLabel(f"→ {resolution}")
+            res.setWordWrap(True)
+            res.setStyleSheet(f"color: {COLORS['brand_pressed']}; font-size: 12px;")
+            lay.addWidget(res)
+        return row
+
+
+# ---------------------------------------------------------------------------
+# Chat bubble
+# ---------------------------------------------------------------------------
+class ChatBubbleWidget(QFrame):
+    proposal_apply_clicked = Signal(str)
+    proposal_dismiss_clicked = Signal(str)
+
+    _MAX_TEXT = 600
+    _MAX_CARD = 760
+
+    def __init__(self, message: dict, lang: str = "zh", parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setObjectName("Transparent")
+        self._message = dict(message or {})
+        self._lang = normalize_lang(lang)
+        self._content: QLabel | None = None
+        self._bubble: QFrame | None = None
+        self._card: ProposalDiffCard | None = None
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        self._root = QHBoxLayout(self)
+        self._root.setContentsMargins(0, 0, 0, 0)
+        self._root.setSpacing(10)
+        self._render()
+
+    def message(self) -> dict:
+        return dict(self._message)
+
+    def update_message(self, message: dict) -> None:
+        self._message = dict(message or {})
+        self._render()
+
+    def set_language(self, lang: str) -> None:
+        self._lang = normalize_lang(lang)
+        self._render()
+
+    def proposal_card(self) -> ProposalDiffCard | None:
+        return self._card
+
+    def _render(self) -> None:
+        clear_layout(self._root)
+        self._content = self._bubble = self._card = None
+        msg, lang = self._message, self._lang
+        role = msg.get("role") or "assistant"
+        content = str(msg.get("content") or "")
+
+        if role == "system":
+            pill = QLabel(content)
+            pill.setWordWrap(True)
+            pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            pill.setStyleSheet(f"color: {COLORS['muted']}; background: {COLORS['soft']}; border-radius: 11px;"
+                               " padding: 4px 12px; font-size: 12px;")
+            pill.setMaximumWidth(520)
+            self._root.addStretch(1)
+            self._root.addWidget(pill)
+            self._root.addStretch(1)
+            return
+
+        user = role == "user"
+        col = QVBoxLayout()
+        col.setSpacing(5)
+
+        meta = QHBoxLayout()
+        meta.setSpacing(6)
+        name = make_label(_t("you", lang) if user else "Mote", "Caption")
+        mode = msg.get("input_mode") or "text"
+        mode_pill = QFrame()
+        ml = QHBoxLayout(mode_pill)
+        ml.setContentsMargins(6, 1, 8, 1)
+        ml.setSpacing(3)
+        mi = QLabel()
+        mi.setPixmap(icon_pixmap(_MODE_ICONS.get(mode, "text"), COLORS["subtle"], 10))
+        mt = QLabel(_t(f"mode_{mode}", lang) if f"mode_{mode}" in _T else mode)
+        mt.setStyleSheet(f"color: {COLORS['subtle']}; font-size: 10px;")
+        ml.addWidget(mi)
+        ml.addWidget(mt)
+        mode_pill.setStyleSheet(f"QFrame {{ background: {COLORS['canvas']}; border: 1px solid {COLORS['border']};"
+                                " border-radius: 8px; } QLabel { border: none; background: transparent; }")
+        dt = parse_iso(msg.get("created_at"))
+        stamp = make_label(dt.strftime("%H:%M") if dt else "", "Subtle")
+        stamp.setStyleSheet("font-size: 11px;")
+        if user:
+            meta.addStretch(1)
+            for w in (stamp, mode_pill, name):
+                meta.addWidget(w)
+        else:
+            for w in (name, mode_pill, stamp):
+                meta.addWidget(w)
+            meta.addStretch(1)
+        col.addLayout(meta)
+
+        bubble = QFrame()
+        bubble.setObjectName("UserBubble" if user else "AssistantBubble")
+        bl = QVBoxLayout(bubble)
+        bl.setContentsMargins(14, 10, 14, 12)
+        bl.setSpacing(10)
+        if content:
+            label = QLabel(content)
+            label.setWordWrap(True)
+            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            label.setStyleSheet(f"font-size: 14px; color: {COLORS['ink']}; line-height: 140%;")
+            bl.addWidget(label)
+            self._content = label
+        preview = msg.get("attachment_preview")
+        pm = _pixmap_from_preview(preview)
+        if pm is not None and not pm.isNull():
+            bl.addWidget(RoundedImage(pm), 0, Qt.AlignmentFlag.AlignRight if user else Qt.AlignmentFlag.AlignLeft)
+        elif mode == "image":
+            chip = QLabel(f"  {_preview_name(preview) or _t('image_attached', lang)}")
+            chip.setStyleSheet(f"color: {COLORS['muted']}; background: rgba(255,255,255,0.7); border: 1px solid {COLORS['border']};"
+                               " border-radius: 9px; padding: 4px 10px; font-size: 12px;")
+            chip.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+            row = QHBoxLayout()
+            ic = QLabel()
+            ic.setPixmap(icon_pixmap("image", COLORS["brand"], 16))
+            row.addWidget(ic)
+            row.addWidget(chip)
+            row.addStretch(1)
+            bl.addLayout(row)
+        proposal = msg.get("proposal")
+        if isinstance(proposal, dict) and proposal:
+            card = ProposalDiffCard(proposal, lang)
+            card.apply_clicked.connect(self.proposal_apply_clicked)
+            card.dismiss_clicked.connect(self.proposal_dismiss_clicked)
+            bl.addWidget(card)
+            self._card = card
+        self._bubble = bubble
+        col.addWidget(bubble)
+
+        if user:
+            self._root.addStretch(1)
+            self._root.addLayout(col)
+        else:
+            avatar = MoteOrbAvatar(30, msg.get("pet_mood") or "calm")
+            self._root.addWidget(avatar, 0, Qt.AlignmentFlag.AlignTop)
+            self._root.addLayout(col)
+            self._root.addStretch(1)
+        self._fit()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._fit()
+
+    def _fit(self) -> None:
+        """Size the bubble to its natural text width, capped to ~74% of the row."""
+        if self._bubble is None:
+            return
+        row_w = self.width() if self.width() > 50 else 900
+        cap = max(220, int(row_w * 0.74) - (40 if self._message.get("role") != "user" else 0))
+        pad = 28
+        if self._card is not None:
+            self._bubble.setFixedWidth(min(self._MAX_CARD, max(cap, 320)))
+            return
+        natural = 0
+        if self._content is not None:
+            fm = self._content.fontMetrics()
+            natural = max((fm.horizontalAdvance(line) for line in self._content.text().splitlines() or [""]), default=0) + 6
+        width = min(self._MAX_TEXT, cap, max(natural, 40) + pad)
+        for child in self._bubble.findChildren(RoundedImage):
+            width = max(width, min(cap, child.width() + pad))
+        self._bubble.setFixedWidth(int(width))
+
+
+# ---------------------------------------------------------------------------
+# Composer
+# ---------------------------------------------------------------------------
+class _ComposerEdit(QPlainTextEdit):
+    submit = Signal()
+    image_received = Signal(str, bytes)
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setObjectName("Composer")
+        self.setTabChangesFocus(True)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.document().setDocumentMargin(2)
+        self.document().contentsChanged.connect(self._autosize)
+        self._autosize()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+                event.accept()
+                self.submit.emit()
+                return
+        super().keyPressEvent(event)
+
+    @staticmethod
+    def _image_urls(source) -> list[str]:
+        if not source.hasUrls():
+            return []
+        return [u.toLocalFile() for u in source.urls() if u.isLocalFile() and u.toLocalFile().lower().endswith(_IMAGE_EXT)]
+
+    def canInsertFromMimeData(self, source) -> bool:  # noqa: N802
+        return source.hasImage() or bool(self._image_urls(source)) or super().canInsertFromMimeData(source)
+
+    def insertFromMimeData(self, source) -> None:  # noqa: N802
+        files = self._image_urls(source)
+        if files:
+            path = files[0]
+            try:
+                with open(path, "rb") as fh:
+                    self.image_received.emit(os.path.basename(path), fh.read())
+            except OSError:
+                pass
+            return
+        if source.hasImage():
+            image = source.imageData()
+            if isinstance(image, QPixmap):
+                image = image.toImage()
+            if isinstance(image, QImage) and not image.isNull():
+                self.image_received.emit("pasted_image.png", _image_to_png_bytes(image))
+                return
+        if source.hasText():
+            self.insertPlainText(source.text())
+
+    def _autosize(self) -> None:
+        lines = max(1, int(self.document().size().height()))
+        line_h = self.fontMetrics().lineSpacing()
+        height = min(132, max(40, lines * line_h + 26))
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded if height >= 132 else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        if self.height() != height:
+            self.setFixedHeight(height)
+
+
+class _MicButton(QPushButton):
+    """Round mic button; pulses with expanding rings while recording."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setFixedSize(38, 38)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet("QPushButton { background: transparent; border: none; }")
+        self._recording = False
+        self._hover = False
+        self._clock = QElapsedTimer()
+        self._clock.start()
+        self._timer = QTimer(self)
+        self._timer.setInterval(16)
+        self._timer.timeout.connect(self.update)
+
+    def set_recording(self, recording: bool) -> None:
+        self._recording = bool(recording)
+        if self._recording:
+            self._clock.restart()
+            self._timer.start()
+        else:
+            self._timer.stop()
+        self.update()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        c = QPointF(self.width() / 2, self.height() / 2)
+        p.setPen(Qt.PenStyle.NoPen)
+        if self._recording:
+            t = self._clock.elapsed() / 1000.0
+            for k in range(2):
+                u = (t / 1.1 + k * 0.5) % 1.0
+                col = QColor(COLORS["danger"])
+                col.setAlphaF(0.32 * (1 - u))
+                p.setBrush(col)
+                rad = 13 + 6 * u
+                p.drawEllipse(c, rad, rad)
+            p.setBrush(QColor(COLORS["danger"]))
+            p.drawEllipse(c, 15, 15)
+            p.drawPixmap(int(c.x() - 9), int(c.y() - 9), icon_pixmap("mic", "#FFFFFF", 18))
+        else:
+            p.setBrush(QColor("#E2EEEA" if self._hover else COLORS["soft"]))
+            p.drawEllipse(c, 17, 17)
+            p.drawPixmap(int(c.x() - 9), int(c.y() - 9),
+                         icon_pixmap("mic", COLORS["brand"] if self._hover else COLORS["muted"], 18))
+        if not self.isEnabled():
+            p.setBrush(QColor(255, 255, 255, 120))
+            p.drawEllipse(c, 18, 18)
+
+
+class MultimodalInputBar(QFrame):
+    send_text = Signal(str)
+    voice_record_toggled = Signal(bool)
+    voice_sample_requested = Signal()
+    image_attached = Signal(str, bytes, str)
+    quick_signal_clicked = Signal(str, dict)
+
+    def __init__(self, lang: str = "zh", parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setObjectName("Card")
+        self._lang = normalize_lang(lang)
+        self._busy = False
+        self._recording = False
+        self._status_text = ""
+        self._attachment: tuple[str, bytes] | None = None
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 10, 12, 10)
+        root.setSpacing(8)
+
+        # quick strip
+        strip_host = QWidget(self)
+        strip_host.setObjectName("Transparent")
+        strip = FlowLayout(strip_host, 6, 6)
+        self._prompt_btns: dict[str, QPushButton] = {}
+        for key in ("p_plan", "p_next", "p_split"):
+            btn = make_button("", "ChipButton", icon="sparkle", icon_color=COLORS["brand"], icon_size=12)
+            btn.clicked.connect(lambda _=False, k=key: self.prefill_text(_t(f"{k}_text", self._lang)))
+            self._prompt_btns[key] = btn
+            strip.addWidget(btn)
+        self._sample_btn = make_button("", "ChipButton", icon="wave", icon_color=COLORS["info"], icon_size=12)
+        self._sample_btn.clicked.connect(self.voice_sample_requested)
+        strip.addWidget(self._sample_btn)
+        sig_specs = [
+            ("running_late", "q_late", "clock", COLORS["warning"]),
+            ("low_energy", "q_low", "battery", COLORS["violet"]),
+            ("urgent_dropin", "q_urgent", "bolt", COLORS["danger"]),
+            ("finished_early", "q_early", "check", COLORS["brand"]),
+            ("push_tomorrow", "q_tomorrow", "moon", COLORS["info"]),
+        ]
+        self._signal_btns: dict[str, tuple[QPushButton, str]] = {}
+        for signal, key, icon, color in sig_specs:
+            btn = make_button("", "ChipButton", icon=icon, icon_color=color, icon_size=12)
+            btn.clicked.connect(lambda _=False, s=signal: self._on_signal(s))
+            self._signal_btns[signal] = (btn, key)
+            strip.addWidget(btn)
+        root.addWidget(strip_host)
+
+        # recording status
+        self._rec_row = QFrame(self)
+        self._rec_row.setStyleSheet(f"QFrame {{ background: {COLORS['danger_soft']}; border-radius: 10px; }}"
+                                    " QLabel { background: transparent; }")
+        rl = QHBoxLayout(self._rec_row)
+        rl.setContentsMargins(10, 5, 6, 5)
+        rl.setSpacing(8)
+        dot = QLabel(self._rec_row)
+        dot.setFixedSize(8, 8)
+        dot.setStyleSheet(f"background: {COLORS['danger']}; border-radius: 4px;")
+        self._rec_label = QLabel(self._rec_row)
+        self._rec_label.setStyleSheet(f"color: #C23B33; font-size: 12px; font-weight: 600;")
+        self._rec_sample = make_button("", "LinkButton")
+        self._rec_sample.clicked.connect(self.voice_sample_requested)
+        rl.addWidget(dot)
+        rl.addWidget(self._rec_label, 1)
+        rl.addWidget(self._rec_sample)
+        self._rec_row.hide()
+        root.addWidget(self._rec_row)
+
+        # attachment chip
+        self._attach_row = QFrame(self)
+        self._attach_row.setObjectName("SoftCard")
+        al = QHBoxLayout(self._attach_row)
+        al.setContentsMargins(6, 6, 6, 6)
+        al.setSpacing(10)
+        self._attach_thumb = QLabel(self._attach_row)
+        self._attach_thumb.setFixedSize(40, 40)
+        self._attach_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._attach_thumb.setStyleSheet("background: #FFFFFF; border-radius: 8px;")
+        names = QVBoxLayout()
+        names.setSpacing(0)
+        self._attach_name = ElidedLabel("", "H3", self._attach_row)
+        self._attach_meta = make_label("", "Subtle")
+        names.addWidget(self._attach_name)
+        names.addWidget(self._attach_meta)
+        self._attach_remove = make_icon_button("close", size=14)
+        self._attach_remove.clicked.connect(self.clear_attachment)
+        al.addWidget(self._attach_thumb)
+        al.addLayout(names, 1)
+        al.addWidget(self._attach_remove)
+        self._attach_row.hide()
+        root.addWidget(self._attach_row)
+
+        # composer row
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self._photo_btn = make_icon_button("image", size=18)
+        self._photo_btn.setFixedSize(38, 38)
+        self._photo_btn.clicked.connect(self._pick_photo)
+        self._mic_btn = _MicButton(self)
+        self._mic_btn.clicked.connect(self._on_mic)
+        self._edit = _ComposerEdit(self)
+        self._edit.submit.connect(self._on_send)
+        self._edit.image_received.connect(self._set_attachment)
+        self._edit.textChanged.connect(self._sync_send)
+        self._send_btn = QPushButton(self)
+        self._send_btn.setObjectName("SendButton")
+        self._send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._send_btn.setIcon(make_icon("send", "#FFFFFF", 18))
+        self._send_btn.setIconSize(QSize(18, 18))
+        self._send_btn.clicked.connect(self._on_send)
+        row.addWidget(self._photo_btn, 0, Qt.AlignmentFlag.AlignBottom)
+        row.addWidget(self._mic_btn, 0, Qt.AlignmentFlag.AlignBottom)
+        row.addWidget(self._edit, 1, Qt.AlignmentFlag.AlignBottom)
+        row.addWidget(self._send_btn, 0, Qt.AlignmentFlag.AlignBottom)
+        root.addLayout(row)
+
+        self.setAcceptDrops(True)
+        apply_shadow(self, blur=28, y_offset=6, alpha=14)
+        self.set_language(self._lang)
+
+    # -------------------------------------------------------------- public
+    def set_language(self, lang: str) -> None:
+        lang = self._lang = normalize_lang(lang)
+        for key, btn in self._prompt_btns.items():
+            btn.setText(_t(key, lang))
+            btn.setToolTip(_t(f"{key}_text", lang))
+        self._sample_btn.setText(_t("voice_sample", lang))
+        self._sample_btn.setToolTip(_t("voice_sample_tip", lang))
+        for _signal, (btn, key) in self._signal_btns.items():
+            btn.setText(_t(key, lang))
+        self._photo_btn.setToolTip(_t("photo", lang))
+        self._send_btn.setToolTip(_t("send", lang))
+        self._attach_remove.setToolTip(_t("remove", lang))
+        self._rec_sample.setText(_t("use_sample", lang))
+        self._refresh_state()
+
+    def set_recording(self, recording: bool, status_text: str = "") -> None:
+        self._recording = bool(recording)
+        self._status_text = status_text or ""
+        self._refresh_state()
+
+    def set_busy(self, busy: bool) -> None:
+        self._busy = bool(busy)
+        self._refresh_state()
+
+    def prefill_text(self, text: str) -> None:
+        self._edit.setPlainText(text or "")
+        cursor = self._edit.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        self._edit.setTextCursor(cursor)
+        self._edit.setFocus()
+
+    def text(self) -> str:
+        return self._edit.toPlainText()
+
+    def attachment(self) -> tuple[str, bytes] | None:
+        return self._attachment
+
+    def attach_image(self, filename: str, raw: bytes) -> None:
+        """Programmatic attach (same as paste/drop/pick)."""
+        self._set_attachment(filename, raw)
+
+    def clear_attachment(self) -> None:
+        self._attachment = None
+        self._attach_row.hide()
+        self._refresh_state()
+
+    # ------------------------------------------------------------- private
+    def _refresh_state(self) -> None:
+        lang = self._lang
+        self._mic_btn.set_recording(self._recording)
+        self._mic_btn.setToolTip(_t("mic_stop" if self._recording else "mic", lang))
+        self._rec_row.setVisible(self._recording)
+        self._rec_label.setText(self._status_text or _t("listening", lang))
+        if self._busy:
+            self._edit.setPlaceholderText(_t("ph_busy", lang))
+        elif self._attachment:
+            self._edit.setPlaceholderText(_t("ph_image", lang))
+        else:
+            self._edit.setPlaceholderText(_t("ph", lang))
+        for btn, _key in self._signal_btns.values():
+            btn.setEnabled(not self._busy)
+        self._sync_send()
+
+    def _sync_send(self) -> None:
+        has_content = bool(self._edit.toPlainText().strip()) or self._attachment is not None
+        self._send_btn.setEnabled(has_content and not self._busy)
+
+    def _on_send(self) -> None:
+        if self._busy:
+            return
+        text = self._edit.toPlainText().strip()
+        if self._attachment is not None:
+            name, raw = self._attachment
+            self.image_attached.emit(name, raw, text)
+            self._edit.clear()
+            self.clear_attachment()
+            return
+        if text:
+            self.send_text.emit(text)
+            self._edit.clear()
+
+    def _on_mic(self) -> None:
+        new_state = not self._recording
+        self.set_recording(new_state)
+        self.voice_record_toggled.emit(new_state)
+
+    def _on_signal(self, signal: str) -> None:
+        if signal == "urgent_dropin":
+            dlg = UrgentDropInDialog(self._lang, self.window())
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self.quick_signal_clicked.emit(signal, dlg.get_payload())
+            return
+        payload = {"minutes_delta": 45} if signal == "running_late" else {}
+        self.quick_signal_clicked.emit(signal, payload)
+
+    def _pick_photo(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, _t("pick_title", self._lang), "", _t("pick_filter", self._lang))
+        if not path:
+            return
+        try:
+            with open(path, "rb") as fh:
+                self._set_attachment(os.path.basename(path), fh.read())
+        except OSError:
+            return
+
+    def _set_attachment(self, filename: str, raw: bytes) -> None:
+        if not raw:
+            return
+        self._attachment = (filename or "image.png", bytes(raw))
+        pm = QPixmap()
+        if pm.loadFromData(bytes(raw)):
+            dpr = self.devicePixelRatioF()
+            thumb = pm.scaled(QSize(40, 40) * dpr, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                              Qt.TransformationMode.SmoothTransformation)
+            thumb = thumb.copy(int((thumb.width() - 40 * dpr) / 2), int((thumb.height() - 40 * dpr) / 2),
+                               int(40 * dpr), int(40 * dpr))
+            thumb.setDevicePixelRatio(dpr)
+            rounded = QPixmap(thumb.size())
+            rounded.setDevicePixelRatio(dpr)
+            rounded.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(rounded)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            clip = QPainterPath()
+            clip.addRoundedRect(QRectF(0, 0, 40, 40), 8, 8)
+            painter.setClipPath(clip)
+            painter.drawPixmap(0, 0, thumb)
+            painter.end()
+            self._attach_thumb.setPixmap(rounded)
+            dims = f" · {pm.width()}×{pm.height()}"
+        else:
+            self._attach_thumb.setPixmap(icon_pixmap("image", COLORS["brand"], 20))
+            dims = ""
+        kb = len(raw) / 1024
+        size_txt = f"{kb / 1024:.1f} MB" if kb > 1024 else f"{kb:.0f} KB"
+        self._attach_name.set_full_text(self._attachment[0])
+        self._attach_meta.setText(size_txt + dims)
+        self._attach_row.show()
+        self._refresh_state()
+        self._edit.setFocus()
+
+    # drag & drop onto the whole bar
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        md = event.mimeData()
+        if md.hasImage() or _ComposerEdit._image_urls(md):
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        md = event.mimeData()
+        if md.hasImage() or _ComposerEdit._image_urls(md):
+            self._edit.insertFromMimeData(md)
+            event.acceptProposedAction()
+        else:
+            super().dropEvent(event)
+
+
+# ---------------------------------------------------------------------------
+# Chat page
+# ---------------------------------------------------------------------------
+class AIChatPage(QWidget):
+    send_text = Signal(str)
+    voice_record_toggled = Signal(bool)
+    voice_sample_requested = Signal()
+    image_attached = Signal(str, bytes, str)
+    quick_signal_clicked = Signal(str, dict)
+    proposal_apply_clicked = Signal(str)
+    proposal_dismiss_clicked = Signal(str)
+    open_agents_requested = Signal()
+    clear_chat_requested = Signal()
+
+    def __init__(self, lang: str = "zh", parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setObjectName("Canvas")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._lang = normalize_lang(lang)
+        self._messages: list[dict] = []
+        self._signatures: list[tuple] = []
+        self._bubbles: list[ChatBubbleWidget] = []
+        self._pet: dict = {}
+        self._agent: dict | None = None
+        self._busy = False
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(28, 18, 28, 18)
+        root.setSpacing(10)
+
+        header = QHBoxLayout()
+        header.setSpacing(12)
+        self.pet = MotePetWidget("compact", self)
+        header.addWidget(self.pet, 0, Qt.AlignmentFlag.AlignVCenter)
+        titles = QVBoxLayout()
+        titles.setSpacing(2)
+        self._title = make_label("", "H1")
+        self._whisper = ElidedLabel("", "Muted", self)
+        titles.addStretch(1)
+        titles.addWidget(self._title)
+        titles.addWidget(self._whisper)
+        titles.addStretch(1)
+        header.addLayout(titles, 1)
+        self._agent_btn = make_button("", "SecondaryButton", icon="nodes", icon_color=COLORS["brand"])
+        self._agent_btn.clicked.connect(self.open_agents_requested)
+        self._strict_badge = make_badge("", "brand")
+        self._clear_btn = make_icon_button("broom", size=18)
+        self._clear_btn.setFixedSize(38, 38)
+        self._clear_btn.clicked.connect(self.clear_chat_requested)
+        header.addWidget(self._strict_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        header.addWidget(self._agent_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        header.addWidget(self._clear_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        root.addLayout(header)
+
+        self._busy_bar = BusyIndicator(self)
+        root.addWidget(self._busy_bar)
+
+        self._scroll = QScrollArea(self)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        content = QWidget()
+        content.setObjectName("ScrollContent")
+        self._list = QVBoxLayout(content)
+        self._list.setContentsMargins(2, 6, 10, 10)
+        self._list.setSpacing(16)
+        self._scroll.setWidget(content)
+        root.addWidget(self._scroll, 1)
+
+        # empty state
+        self._empty = QWidget(content)
+        self._empty.setObjectName("Transparent")
+        el = QVBoxLayout(self._empty)
+        el.setContentsMargins(60, 40, 60, 20)
+        el.setSpacing(10)
+        self.hero_pet = MotePetWidget("hero", self._empty)
+        el.addWidget(self.hero_pet, 0, Qt.AlignmentFlag.AlignHCenter)
+        self._empty_title = make_label("", "Display")
+        self._empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_body = make_label("", "Muted", wrap=True)
+        self._empty_body.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        el.addWidget(self._empty_title)
+        el.addWidget(self._empty_body)
+        sug = QHBoxLayout()
+        sug.setSpacing(8)
+        sug.addStretch(1)
+        self._empty_chips: dict[str, QPushButton] = {}
+        for key in ("p_plan", "p_next", "p_split"):
+            chip = make_button("", "ChipButton", icon="sparkle", icon_color=COLORS["brand"], icon_size=12)
+            chip.clicked.connect(lambda _=False, k=key: self.input_bar.prefill_text(_t(f"{k}_text", self._lang)))
+            self._empty_chips[key] = chip
+            sug.addWidget(chip)
+        sug.addStretch(1)
+        el.addSpacing(6)
+        el.addLayout(sug)
+
+        # typing indicator
+        self._typing = QWidget(content)
+        self._typing.setObjectName("Transparent")
+        tl = QHBoxLayout(self._typing)
+        tl.setContentsMargins(0, 0, 0, 0)
+        tl.setSpacing(10)
+        self._typing_orb = MoteOrbAvatar(30, "thinking", self._typing)
+        tbubble = QFrame(self._typing)
+        tbubble.setObjectName("AssistantBubble")
+        tbl = QHBoxLayout(tbubble)
+        tbl.setContentsMargins(14, 10, 16, 10)
+        tbl.setSpacing(8)
+        tbl.addWidget(TypingDots(COLORS["brand"], tbubble))
+        self._typing_label = make_label("", "Subtle")
+        tbl.addWidget(self._typing_label)
+        tl.addWidget(self._typing_orb, 0, Qt.AlignmentFlag.AlignTop)
+        tl.addWidget(tbubble)
+        tl.addStretch(1)
+        self._typing.hide()
+
+        self.input_bar = MultimodalInputBar(self._lang, self)
+        self.input_bar.send_text.connect(self.send_text)
+        self.input_bar.voice_record_toggled.connect(self.voice_record_toggled)
+        self.input_bar.voice_sample_requested.connect(self.voice_sample_requested)
+        self.input_bar.image_attached.connect(self.image_attached)
+        self.input_bar.quick_signal_clicked.connect(self.quick_signal_clicked)
+        root.addWidget(self.input_bar)
+
+        self._retranslate()
+        self._rebuild()
+
+    # ------------------------------------------------------------ public
+    def set_messages(self, messages: list[dict]) -> None:
+        new = [dict(m) for m in (messages or [])]
+        sigs = [self._signature(m) for m in new]
+        old = self._signatures
+        if old and len(sigs) >= len(old) and sigs[: len(old)] == old:
+            self._messages = new
+            self._signatures = sigs
+            self._detach_tail()
+            for m in new[len(old):]:
+                self._list.addWidget(self._make_bubble(m))
+            self._attach_tail()
+        else:
+            self._messages, self._signatures = new, sigs
+            self._rebuild()
+        scroll_to_bottom_later(self._scroll)
+
+    def set_pet(self, pet: dict) -> None:
+        self._pet = dict(pet or {})
+        mood = self._pet.get("mood") or "calm"
+        if not self._busy:
+            self.pet.set_mood(mood)
+        self.hero_pet.set_mood(mood)
+        self._update_whisper()
+
+    def set_active_agent(self, agent: dict | None) -> None:
+        self._agent = dict(agent) if agent else None
+        self._update_agent()
+
+    def set_language(self, lang: str) -> None:
+        self._lang = normalize_lang(lang)
+        self.input_bar.set_language(self._lang)
+        self._retranslate()
+        for b in self._bubbles:
+            b.set_language(self._lang)
+
+    def set_recording(self, recording: bool, status_text: str = "") -> None:
+        self.input_bar.set_recording(recording, status_text)
+
+    def set_busy(self, busy: bool) -> None:
+        self._busy = bool(busy)
+        self._busy_bar.set_running(self._busy)
+        self.input_bar.set_busy(self._busy)
+        self._typing.setVisible(self._busy)
+        self._clear_btn.setEnabled(not self._busy)
+        self.pet.set_mood("thinking" if self._busy else (self._pet.get("mood") or "calm"))
+        if self._busy:
+            scroll_to_bottom_later(self._scroll)
+
+    def prefill_text(self, text: str) -> None:
+        self.input_bar.prefill_text(text)
+
+    # ----------------------------------------------------------- private
+    @staticmethod
+    def _signature(m: dict) -> tuple:
+        prop = m.get("proposal") or {}
+        return (m.get("id"), len(str(m.get("content") or "")), prop.get("status") if isinstance(prop, dict) else None)
+
+    def _make_bubble(self, m: dict) -> ChatBubbleWidget:
+        b = ChatBubbleWidget(m, self._lang)
+        b.proposal_apply_clicked.connect(self.proposal_apply_clicked)
+        b.proposal_dismiss_clicked.connect(self.proposal_dismiss_clicked)
+        self._bubbles.append(b)
+        return b
+
+    def _detach_tail(self) -> None:
+        """Remove trailing typing row + stretch (kept alive) before appending bubbles."""
+        for _ in range(2):
+            idx = self._list.count() - 1
+            if idx < 0:
+                break
+            item = self._list.itemAt(idx)
+            if item.widget() is self._typing or item.spacerItem() is not None:
+                self._list.takeAt(idx)
+
+    def _attach_tail(self) -> None:
+        self._list.addWidget(self._typing)
+        self._list.addStretch(1)
+
+    def _rebuild(self) -> None:
+        # keep persistent widgets (empty state + typing row) alive while clearing bubbles
+        for w in (self._empty, self._typing):
+            idx = self._list.indexOf(w)
+            if idx >= 0:
+                self._list.takeAt(idx)
+        clear_layout(self._list)
+        self._bubbles = []
+        self._empty.setVisible(not self._messages)
+        if not self._messages:
+            self._list.addWidget(self._empty)
+        for m in self._messages:
+            self._list.addWidget(self._make_bubble(m))
+        self._attach_tail()
+
+    def _retranslate(self) -> None:
+        lang = self._lang
+        self._title.setText(_t("page_title", lang))
+        self._clear_btn.setToolTip(_t("clear", lang))
+        self._typing_label.setText(_t("thinking", lang))
+        self._empty_title.setText(_t("empty_title", lang))
+        self._empty_body.setText(_t("empty_body", lang))
+        for key, chip in self._empty_chips.items():
+            chip.setText(_t(key, lang))
+        self.pet.setToolTip("Mote")
+        self._update_whisper()
+        self._update_agent()
+
+    def _update_whisper(self) -> None:
+        pet, lang = self._pet, self._lang
+        whisper = pet.get("whisper_en") if lang == "en" else pet.get("whisper")
+        self._whisper.set_full_text(str(whisper or pet.get("whisper") or _t("page_sub", lang)))
+
+    def _update_agent(self) -> None:
+        lang, agent = self._lang, self._agent
+        if not agent:
+            self._agent_btn.setText(_t("agent_none", lang))
+            self._agent_btn.setToolTip(_t("agents", lang))
+            self._strict_badge.hide()
+            return
+        name = str(agent.get("name") or agent.get("id") or "Agent")
+        self._agent_btn.setText(name if len(name) <= 28 else name[:26] + "…")
+        tip = f"{name}\n{agent.get('provider', '')} · {agent.get('model_name') or ''}"
+        self._agent_btn.setToolTip(tip.strip())
+        strict = bool(agent.get("strict_constraints", True))
+        set_badge(self._strict_badge, _t("strict" if strict else "loose", lang), "brand" if strict else "warning")
+        self._strict_badge.show()
+
+
+__all__ = ["ProposalDiffCard", "ChatBubbleWidget", "MultimodalInputBar", "AIChatPage", "RoundedImage"]
