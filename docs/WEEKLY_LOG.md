@@ -130,6 +130,15 @@ To maximize engineering quality across distinct domains, development followed a 
   - Added warm persona-aware `_natural_chat_reply()` for offline built-in & local CLI chat (greetings, feelings/venting, food/rest, jokes, study/coding, compliments, farewells) and softened chat UI copy in `desktop/ui/chat_widgets.py`.
 - **Verification**: `49 / 49` backend pytest passed (`0` WebView imports), standalone `dist\MotePlanner.exe` rebuilt and live-verified.
 
+### v6.2 Chat UX Polish, Strict Avatar-to-API Routing & Impersonation Indicator (2026-11-28)
+- **Auto-Scroll to Latest Message**: Entering the AI Chat page (`switch_page(1)` / `showEvent`) now reliably scrolls straight to the bottom (`914/914` verified on overflowing message history).
+- **Chinese IME Pre-Edit Placeholder Fix (`_ComposerEdit`)**: Overrode `inputMethodEvent()` and `keyPressEvent()` so typing Chinese pinyin pre-edit immediately hides placeholder text ("小白字") without overlap and prevents premature Enter submit while composing.
+- **Strict Avatar ↔ Connected API/Quota Routing & Startup Persistence (`MoteMainWindow`)**:
+  - **1 connected external/local agent** (e.g., Gemini): launches directly as that brand (`Gemini 娘` + Gemini API) instead of defaulting to DeepSeek.
+  - **2+ connected agents**: preserves the user's last selected avatar & model across restarts.
+  - **Clicking any avatar**: strictly activates that brand's connected API & quota when connected; if unconnected, keeps the last selected model active and appends **`(由{model}假扮)`** directly to the AI Chat header title (e.g., `ChatGPT 助手 (由gemini-2.5-flash假扮)`).
+- **Verification**: `49 / 49` backend pytest passed, `6 / 6` v6.2 native Qt GUI E2E checks passed & visually audited (`22_chat_impersonation_label_v62.png`), standalone `dist\MotePlanner.exe` rebuilt and live-verified.
+
 ---
 
 ## Week 4 Plan (Upcoming)

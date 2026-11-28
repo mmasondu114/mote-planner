@@ -666,10 +666,31 @@ class _ComposerEdit(QPlainTextEdit):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.document().setDocumentMargin(2)
+        self._saved_placeholder = ""
+        self._ime_composing = False
         self.document().contentsChanged.connect(self._autosize)
+        self.textChanged.connect(self._sync_placeholder)
         self._autosize()
 
+    def setPlaceholderText(self, placeholderText: str) -> None:  # noqa: N802
+        self._saved_placeholder = str(placeholderText or "")
+        self._sync_placeholder()
+
+    def _sync_placeholder(self) -> None:
+        want = "" if (self._ime_composing or bool(self.toPlainText())) else self._saved_placeholder
+        if self.placeholderText() != want:
+            super().setPlaceholderText(want)
+
+    def inputMethodEvent(self, event) -> None:  # noqa: N802
+        # Hide placeholder text immediately when Chinese/CJK IME starts composing pinyin pre-edit text!
+        self._ime_composing = bool(event.preeditString())
+        super().inputMethodEvent(event)
+        self._sync_placeholder()
+
     def keyPressEvent(self, event) -> None:  # noqa: N802
+        if self._ime_composing:
+            super().keyPressEvent(event)
+            return
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             if not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
                 event.accept()
@@ -1085,6 +1106,7 @@ class AIChatPage(QWidget):
         self._agent: dict | None = None
         self._persona_zh = "DeepSeek"
         self._persona_en = "DeepSeek"
+        self._impersonated_by = ""
         self._busy = False
 
         root = QVBoxLayout(self)
@@ -1220,10 +1242,23 @@ class AIChatPage(QWidget):
         self._agent = dict(agent) if agent else None
         self._update_agent()
 
-    def set_persona_name(self, call_zh: str, call_en: str) -> None:
+    def set_persona_name(self, call_zh: str, call_en: str, impersonated_by: str = "") -> None:
         self._persona_zh = str(call_zh or "DeepSeek")
         self._persona_en = str(call_en or self._persona_zh)
+        self._impersonated_by = str(impersonated_by or "").strip()
         self._retranslate()
+
+    def scroll_to_bottom(self) -> None:
+        """Scroll message list cleanly to the very bottom (handles deferred layout heights on page switch)."""
+        scroll_to_bottom_later(self._scroll)
+        QTimer.singleShot(
+            60,
+            lambda: self._scroll.verticalScrollBar().setValue(self._scroll.verticalScrollBar().maximum()),
+        )
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self.scroll_to_bottom()
 
     def set_language(self, lang: str) -> None:
         self._lang = normalize_lang(lang)
@@ -1293,7 +1328,12 @@ class AIChatPage(QWidget):
     def _retranslate(self) -> None:
         lang = self._lang
         name = self._persona_en if lang == "en" else self._persona_zh
-        self._title.setText(f"{name} Assistant" if lang == "en" else f"{name} 助手")
+        base_title = f"{name} Assistant" if lang == "en" else f"{name} 助手"
+        if self._impersonated_by:
+            suffix = f" (roleplayed by {self._impersonated_by})" if lang == "en" else f" (由{self._impersonated_by}假扮)"
+            self._title.setText(base_title + suffix)
+        else:
+            self._title.setText(base_title)
         self._clear_btn.setToolTip(_t("clear", lang))
         self._typing_label.setText(f"{name} is thinking…" if lang == "en" else f"{name} 正在思考…")
         self._empty_title.setText(f"Hi, I'm {name}-tan" if lang == "en" else f"嗨，我是 {name} 娘")

@@ -110,6 +110,7 @@ class MoteMainWindow(QMainWindow):
         self._persona_en = "DeepSeek"
         self._manual_persona_override: str | None = None
         self._welcome_shown = False
+        self._initial_startup_synced = False
 
         self._workers: list[ApiWorker] = []
         self._voice_worker: VoiceDictationWorker | None = None
@@ -386,6 +387,8 @@ class MoteMainWindow(QMainWindow):
         self._stack.setCurrentIndexAnimated(index)
         self._tab_tasks_btn.setChecked(index == 0)
         self._tab_chat_btn.setChecked(index == 1)
+        if index == 1:
+            self.chat_page.scroll_to_bottom()
 
     def show_toast(self, message: str, tone: str = "brand", duration_ms: int = 4200) -> None:
         bg = COLORS["coral_soft"] if tone == "danger" else COLORS["lemon_soft"]
@@ -413,6 +416,7 @@ class MoteMainWindow(QMainWindow):
         self._apply_nav_texts()
         self._sync_pet(self._pet)
         self._update_agent_badge()
+        self._sync_persona_from_agent(auto_switch_avatar=False)
 
     def _apply_nav_texts(self) -> None:
         lang = self._lang
@@ -456,8 +460,98 @@ class MoteMainWindow(QMainWindow):
             self._agents_btn.setText(base)
             self.task_page.set_active_agent(None)
 
+    def _connected_real_agents(self) -> list[dict[str, Any]]:
+        """All user-connected external or local agents (excluding the 2 built-in demo agents)."""
+        return [ag for ag in self._agents if ag.get("id") not in ("agent_builtin", "agent_noisy")]
+
+    def _find_connected_agent_for_avatar(self, avatar_id: str) -> dict[str, Any] | None:
+        """Strictly find the connected agent belonging to ``avatar_id`` (preferring active / real API key)."""
+        aid = str(avatar_id or "")
+        candidates: list[dict[str, Any]] = []
+        for ag in self._connected_real_agents():
+            matched_aid, _, _ = detect_agent_persona(ag, fallback_avatar_id=None)
+            if matched_aid == aid:
+                candidates.append(ag)
+        if not candidates:
+            return None
+
+        def _rank(a: dict[str, Any]) -> tuple:
+            is_real_api = a.get("provider") in ("openai_compatible", "anthropic_compatible", "webhook_macp")
+            return (
+                bool(a.get("is_active")),
+                is_real_api and bool(a.get("has_api_key")),
+                is_real_api,
+                bool(a.get("has_api_key")),
+            )
+
+        candidates.sort(key=_rank, reverse=True)
+        return candidates[0]
+
+    def _active_model_display_name(self, agent: dict[str, Any] | None) -> str:
+        """Human-readable model name for '(由xxx假扮)' when an unconnected AI-chan is selected."""
+        if not agent or agent.get("id") == "agent_builtin":
+            return "Mote Built-in" if self._lang == "en" else "Mote内置模型"
+        if agent.get("id") == "agent_noisy":
+            return "Demo Model" if self._lang == "en" else "演示模型"
+        mn = str(agent.get("model_name") or "").strip()
+        friendly = {
+            "codex-local": "Codex",
+            "chatgpt-local": "ChatGPT",
+            "claude-local": "Claude Code",
+            "claude-code-cli": "Claude Code",
+            "gemini-local": "Gemini",
+        }.get(mn.lower())
+        if friendly:
+            return friendly
+        if mn and mn not in ("reference-v1", "noisy-demo-v1"):
+            return mn
+        return str(agent.get("name") or "Agent").strip()
+
+    def _impersonated_by_label(self, avatar_id: str) -> str:
+        """Empty string when ``avatar_id`` genuinely uses its own connected API; otherwise last selected model name."""
+        active = self._active_agent()
+        is_real = bool(active and active.get("id") not in ("agent_builtin", "agent_noisy"))
+        active_brand_aid, _, _ = detect_agent_persona(active, fallback_avatar_id=None)
+        if is_real and active_brand_aid == avatar_id:
+            return ""
+        return self._active_model_display_name(active)
+
+    def _route_agent_for_avatar(self, avatar_id: str, *, show_notice: bool = False) -> dict[str, Any] | None:
+        """Strictly route API & quota to the connected agent matching ``avatar_id`` when available."""
+        matching = self._find_connected_agent_for_avatar(avatar_id)
+        if not matching:
+            return None
+        was_active = bool(matching.get("is_active"))
+        target_id = str(matching["id"])
+        for ag in self._agents:
+            ag["is_active"] = (ag.get("id") == target_id)
+        if self._agent_dlg:
+            self._agent_dlg.set_agents(self._agents)
+        self._update_agent_badge()
+        if not was_active:
+            self._run_api(
+                lambda aid=target_id: self.api.activate_agent(aid),
+                lambda res: self._on_silent_agent_synced(res.get("agents") or []),
+                set_busy=False,
+            )
+            if show_notice:
+                nm = str(matching.get("name") or matching.get("model_name") or target_id)
+                self.show_toast(
+                    f"Switched API to {nm}" if self._lang == "en" else f"已同步切换至 {nm} 接口",
+                    duration_ms=2800,
+                )
+        return matching
+
+    def _on_silent_agent_synced(self, agents: list[dict[str, Any]]) -> None:
+        if agents:
+            self._agents = list(agents)
+            if self._agent_dlg:
+                self._agent_dlg.set_agents(self._agents)
+            self._update_agent_badge()
+            self._sync_persona_from_agent(auto_switch_avatar=False)
+
     def _sync_persona_from_agent(self, *, auto_switch_avatar: bool = False) -> None:
-        """Auto-match connected Agent -> ZipZipPipe 2D AI-chan & '一键告诉 XXX' persona."""
+        """Keep AI-chan avatar, '一键告诉 XXX', and '(由xxx假扮)' strictly in sync with connected APIs."""
         active = self._active_agent()
         cur_aid = str(self._preferences.get("avatar_id") or "ai_deepseek")
 
@@ -466,12 +560,12 @@ class MoteMainWindow(QMainWindow):
             call_zh = avatar_call_name(aid, "zh")
             call_en = avatar_call_name(aid, "en")
             self._persona_zh, self._persona_en = call_zh, call_en
+            imp = self._impersonated_by_label(aid)
             self.task_page.set_persona_name(call_zh, call_en)
-            self.chat_page.set_persona_name(call_zh, call_en)
+            self.chat_page.set_persona_name(call_zh, call_en, impersonated_by=imp)
             return
 
         matched_aid, call_zh, call_en = detect_agent_persona(active, fallback_avatar_id=cur_aid)
-        self._persona_zh, self._persona_en = call_zh, call_en
 
         if auto_switch_avatar and matched_aid and matched_aid != cur_aid:
             self._preferences["avatar_id"] = matched_aid
@@ -482,8 +576,10 @@ class MoteMainWindow(QMainWindow):
                 self._pet["whisper"] = persona_whisper_text(matched_aid, mood, "zh")
                 self._pet["whisper_en"] = persona_whisper_text(matched_aid, mood, "en")
                 self._sync_pet(self._pet)
+            self._persona_zh, self._persona_en = call_zh, call_en
+            imp = self._impersonated_by_label(matched_aid)
             self.task_page.set_persona_name(call_zh, call_en)
-            self.chat_page.set_persona_name(call_zh, call_en)
+            self.chat_page.set_persona_name(call_zh, call_en, impersonated_by=imp)
             self.task_page.trigger_avatar_switch_anim()
             self._mini_pet.trigger_bounce()
             self._run_api(
@@ -495,25 +591,36 @@ class MoteMainWindow(QMainWindow):
             )
             return
 
-        self.task_page.set_persona_name(call_zh, call_en)
-        self.chat_page.set_persona_name(call_zh, call_en)
+        # Display the currently selected avatar's call name, with '(由xxx假扮)' if its brand isn't active
+        shown_aid = cur_aid
+        shown_zh = avatar_call_name(shown_aid, "zh")
+        shown_en = avatar_call_name(shown_aid, "en")
+        self._persona_zh, self._persona_en = shown_zh, shown_en
+        imp = self._impersonated_by_label(shown_aid)
+        self.task_page.set_persona_name(shown_zh, shown_en)
+        self.chat_page.set_persona_name(shown_zh, shown_en, impersonated_by=imp)
 
     def _on_quick_avatar_select(self, avatar_id: str) -> None:
-        """Clicking any ZipZipPipe AI-chan in Right Rail 2 switches immediately with animation & persona voice."""
+        """Clicking any ZipZipPipe AI-chan switches avatar AND strictly routes to that brand's connected API."""
         self._manual_persona_override = avatar_id
         self._preferences["avatar_id"] = avatar_id
         self._preferences["custom_avatar_path"] = None
         set_active_avatar(avatar_id, None, style=self._preferences.get("avatar_style"))
+
+        # Strictly switch active backend Agent to this brand's connected API/quota if available!
+        self._route_agent_for_avatar(avatar_id, show_notice=True)
+
         call_zh = avatar_call_name(avatar_id, "zh")
         call_en = avatar_call_name(avatar_id, "en")
         self._persona_zh, self._persona_en = call_zh, call_en
+        imp = self._impersonated_by_label(avatar_id)
         mood = str((self._pet or {}).get("mood") or "calm")
         if self._pet is not None:
             self._pet["whisper"] = persona_whisper_text(avatar_id, mood, "zh")
             self._pet["whisper_en"] = persona_whisper_text(avatar_id, mood, "en")
             self._sync_pet(self._pet)
         self.task_page.set_persona_name(call_zh, call_en)
-        self.chat_page.set_persona_name(call_zh, call_en)
+        self.chat_page.set_persona_name(call_zh, call_en, impersonated_by=imp)
         self.task_page.trigger_avatar_switch_anim()
         self._mini_pet.trigger_bounce()
         self._run_api(
@@ -533,9 +640,36 @@ class MoteMainWindow(QMainWindow):
         self._agents = list(data.get("agents") or [])
         self._can_undo = bool(data.get("can_undo", False))
 
+        # Initial startup routing rule:
+        # - Exactly 1 connected external/local agent (e.g. Gemini) -> enter directly as that brand, never DeepSeek!
+        # - 2+ connected agents -> preserve the user's last saved choice and strictly match its API if connected.
+        saved_aid = str(self._preferences.get("avatar_id") or "ai_deepseek")
+        if not self._initial_startup_synced:
+            self._initial_startup_synced = True
+            connected = self._connected_real_agents()
+            if len(connected) == 1:
+                only_ag = connected[0]
+                brand_aid, _, _ = detect_agent_persona(only_ag, fallback_avatar_id=None)
+                if brand_aid:
+                    if saved_aid != brand_aid:
+                        saved_aid = brand_aid
+                        self._preferences["avatar_id"] = brand_aid
+                        self._preferences["custom_avatar_path"] = None
+                        self._run_api(
+                            lambda aid=brand_aid: self.api.update_preferences(
+                                {"avatar_id": aid, "custom_avatar_path": None}
+                            ),
+                            lambda res: self._preferences.update(res.get("preferences") or {}),
+                            set_busy=False,
+                        )
+                    self._route_agent_for_avatar(brand_aid, show_notice=False)
+            elif len(connected) >= 2:
+                # Preserve last saved avatar choice; if that brand is connected, ensure its API is active!
+                self._route_agent_for_avatar(saved_aid, show_notice=False)
+
         # Sync global 2D AI-chan avatar, style (standard/chibi) & click particle effect everywhere
         set_active_avatar(
-            self._preferences.get("avatar_id") or "ai_deepseek",
+            saved_aid,
             self._preferences.get("custom_avatar_path"),
             style=self._preferences.get("avatar_style") or "standard",
         )
@@ -563,7 +697,8 @@ class MoteMainWindow(QMainWindow):
             QTimer.singleShot(180, self._open_quick_welcome)
 
     def _open_quick_welcome(self) -> None:
-        dlg = QuickWelcomeDialog(lang=self._lang, parent=self)
+        cur_aid = str(self._preferences.get("avatar_id") or "ai_deepseek")
+        dlg = QuickWelcomeDialog(lang=self._lang, initial_avatar_id=cur_aid, parent=self)
         dlg.completed.connect(self._on_quick_welcome_done)
         dlg.exec()
 
@@ -574,6 +709,7 @@ class MoteMainWindow(QMainWindow):
             aid = str(prefs.get("avatar_id") or "ai_deepseek")
             if "avatar_id" in patch:
                 self._manual_persona_override = aid
+                self._route_agent_for_avatar(aid, show_notice=False)
             set_active_avatar(aid, prefs.get("custom_avatar_path"), style=prefs.get("avatar_style") or "standard")
             self.task_page.set_preferences(prefs)
             self._sync_persona_from_agent(auto_switch_avatar=False)
@@ -620,6 +756,7 @@ class MoteMainWindow(QMainWindow):
             aid = str(prefs.get("avatar_id") or "ai_deepseek")
             if "avatar_id" in patch:
                 self._manual_persona_override = aid
+                self._route_agent_for_avatar(aid, show_notice=False)
             set_active_avatar(
                 aid,
                 prefs.get("custom_avatar_path"),
@@ -1179,7 +1316,17 @@ class MoteMainWindow(QMainWindow):
 
     def _on_agent_create(self, payload: dict[str, Any]) -> None:
         def _done(created: dict[str, Any]) -> None:
-            self._run_api(self.api.list_agents, lambda r: self._sync_agents(r.get("agents") or []), set_busy=False)
+            def _after_list(r: dict[str, Any]) -> None:
+                agents = r.get("agents") or []
+                self._agents = list(agents)
+                connected = self._connected_real_agents()
+                # If this is the ONLY connected agent, activate it and switch avatar to its brand immediately!
+                if len(connected) == 1 and created.get("id"):
+                    self._on_agent_activate(str(created["id"]))
+                else:
+                    self._sync_agents(agents)
+
+            self._run_api(self.api.list_agents, _after_list, set_busy=False)
             self.show_toast(_tr("toast_agent_added", self._lang, name=created.get("name", "")))
 
         self._run_api(lambda: self.api.create_agent(payload), _done)

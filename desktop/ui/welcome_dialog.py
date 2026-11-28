@@ -83,11 +83,11 @@ class QuickWelcomeDialog(QDialog):
 
     completed = Signal(dict)
 
-    def __init__(self, lang: str = "zh", parent: QWidget | None = None) -> None:
+    def __init__(self, lang: str = "zh", initial_avatar_id: str = "ai_deepseek", parent: QWidget | None = None) -> None:
         super().__init__(parent)
         ensure_styled(self)
         self._lang = normalize_lang(lang)
-        self._avatar_id = "ai_deepseek"
+        self._avatar_id = initial_avatar_id if initial_avatar_id in _FEATURED_IDS else "ai_deepseek"
         self._style = "standard"
         self._goal_idx = 0
 
