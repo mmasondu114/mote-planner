@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 from datetime import date, datetime, time, timedelta
 
 from PySide6.QtCore import QDateTime, QPoint, QRectF, QSize, Qt, Signal
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDateTimeEdit,
     QDialog,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -25,6 +27,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSpinBox,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -132,8 +135,21 @@ _T: dict[str, tuple[str, str]] = {
     "slot_evening": ("晚上", "Evening"),
     "slot_flex": ("待定时间", "Anytime"),
     "click_add_slot": ("＋ 点击空白处，在 {slot} 新建任务", "+ Click blank area to add a {slot} task"),
-    "empty_day_tip": ("这一天很清爽～ 直接点击上方任意时间段空白处新建任务，或点右上角「1-3m 速建」批量导入！",
-                      "Clean day! Click any blank time slot above to add a task, or use Quick Import."),
+    "empty_day_tip": ("这一天很清爽～ 直接点击上方任意空白时段新建任务，或在「新建任务」里用文字 / 语音 / 拍照速建！",
+                      "Clean day! Click any blank time slot above to add a task, or use Quick-Add inside New Task."),
+    "dlg_tab_single": ("单个新建", "Single Task"),
+    "dlg_tab_quick": ("文字 / 语音 / 拍照速建", "Quick-Add (Text/Voice/Photo)"),
+    "dlg_quick_hint": ("直接打字或粘贴清单（一行一件事或一句自然语言），也可以传课表/作业单照片，提取后直接作为普通任务加入日历。",
+                       "Type or paste tasks (one per line or natural language), or upload a syllabus photo — added straight as normal tasks."),
+    "dlg_quick_ph": ("例如：\n今晚十点前交统计实验报告 45分钟\n明天下午复习英语高频词 30分钟",
+                     "e.g.\nFinish statistics report by tonight 10pm 45m\nReview vocab tomorrow afternoon 30m"),
+    "dlg_quick_sample": ("填入示例语音", "Insert Voice Sample"),
+    "dlg_quick_photo": ("拍照 / 传截图", "Upload Photo"),
+    "dlg_quick_empty": ("先输入任务文字或上传一张图片吧～", "Enter some task text or attach a photo first"),
+    "act_pat": ("摸头", "Pat"),
+    "act_cheer": ("打气", "Cheer"),
+    "act_tilt": ("歪头", "Tilt"),
+    "act_sleepy": ("犯困", "Sleepy"),
     # Per-task inline buttons
     "btn_early": ("提前完成", "Done Early"),
     "btn_tomorrow": ("推到明天", "Tomorrow"),
@@ -228,13 +244,14 @@ def _time_range_text(task: dict) -> str:
 # Dialogs: TaskDialog & UrgentDropInDialog
 # ---------------------------------------------------------------------------
 class TaskDialog(QDialog):
-    """Create / Edit task dialog with optional pre-filled calendar slot start time."""
+    """Create / Edit normal task dialog, with integrated Quick-Add (Text/Voice/Photo) tab on create."""
 
     def __init__(
         self,
         task: dict | None = None,
         lang: str = "zh",
         default_start: datetime | None = None,
+        start_quick_tab: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -242,8 +259,11 @@ class TaskDialog(QDialog):
         self._lang = normalize_lang(lang)
         self._editing = task is not None
         self._task = dict(task or {})
+        self._default_start = default_start
+        self._quick_img_name = ""
+        self._quick_img_bytes: bytes | None = None
         self.setModal(True)
-        self.resize(520, 560)
+        self.resize(540, 600)
         self.setStyleSheet(f"QDialog {{ background: {COLORS['paper']}; }}")
 
         root = QVBoxLayout(self)
@@ -255,16 +275,29 @@ class TaskDialog(QDialog):
         root.addWidget(self._title_lbl)
         root.addWidget(self._sub_lbl)
 
+        # Single-task form host (lives inside Tab 0 when creating, or directly in root when editing)
+        self._tabs: QTabWidget | None = None
+        if not self._editing:
+            self._tabs = QTabWidget(self)
+            self._tabs.setDocumentMode(True)
+            single_page = QWidget(self._tabs)
+            single_page.setObjectName("Transparent")
+            form_lay = QVBoxLayout(single_page)
+            form_lay.setContentsMargins(2, 8, 2, 4)
+            form_lay.setSpacing(8)
+        else:
+            form_lay = root
+
         # Title
         self._cap_title = make_label("", "Caption")
         self._title_edit = QLineEdit(self)
         self._title_edit.setText(str(self._task.get("title") or ""))
-        root.addWidget(self._cap_title)
-        root.addWidget(self._title_edit)
+        form_lay.addWidget(self._cap_title)
+        form_lay.addWidget(self._title_edit)
 
         # Priority
         self._cap_prio = make_label("", "Caption")
-        root.addWidget(self._cap_prio)
+        form_lay.addWidget(self._cap_prio)
         prio_row = QHBoxLayout()
         prio_row.setSpacing(6)
         self._prio_btns: dict[str, QPushButton] = {}
@@ -277,11 +310,11 @@ class TaskDialog(QDialog):
             self._prio_btns[key] = btn
             prio_row.addWidget(btn)
         prio_row.addStretch(1)
-        root.addLayout(prio_row)
+        form_lay.addLayout(prio_row)
 
         # Scheduled Start Slot
         self._cap_sched = make_label("", "Caption")
-        root.addWidget(self._cap_sched)
+        form_lay.addWidget(self._cap_sched)
         sched_row = QHBoxLayout()
         sched_row.setSpacing(8)
         self._has_sched = False
@@ -301,11 +334,11 @@ class TaskDialog(QDialog):
         self._sched_toggle.toggled.connect(self._on_sched_toggled)
         sched_row.addWidget(self._sched_toggle)
         sched_row.addWidget(self._sched_edit, 1)
-        root.addLayout(sched_row)
+        form_lay.addLayout(sched_row)
 
         # Deadline
         self._cap_dl = make_label("", "Caption")
-        root.addWidget(self._cap_dl)
+        form_lay.addWidget(self._cap_dl)
         dl_row = QHBoxLayout()
         dl_row.setSpacing(6)
         self._deadline_edit = QDateTimeEdit(self)
@@ -316,7 +349,6 @@ class TaskDialog(QDialog):
         if existing_dl is not None:
             self._deadline_edit.setDateTime(QDateTime(existing_dl.astimezone(local_tz()).replace(tzinfo=None)))
         elif default_start is not None:
-            # Default deadline at end of clicked day if user wants one, kept optional
             end_of_day = default_start.replace(hour=23, minute=30, second=0, microsecond=0)
             self._deadline_edit.setDateTime(QDateTime(end_of_day.replace(tzinfo=None)))
         else:
@@ -330,7 +362,7 @@ class TaskDialog(QDialog):
             b.clicked.connect(lambda _=False, k=pk: self._apply_dl_preset(k))
             self._preset_btns[pk] = b
             dl_row.addWidget(b)
-        root.addLayout(dl_row)
+        form_lay.addLayout(dl_row)
 
         # Duration / Energy / Category
         grid = QGridLayout()
@@ -369,15 +401,15 @@ class TaskDialog(QDialog):
         grid.addWidget(self._category, 1, 1)
         grid.addWidget(self._cap_energy, 2, 0, 1, 2)
         grid.addLayout(e_row, 3, 0, 1, 2)
-        root.addLayout(grid)
+        form_lay.addLayout(grid)
 
         # Notes & Lock
         self._cap_notes = make_label("", "Caption")
         self._notes = QPlainTextEdit(self)
-        self._notes.setFixedHeight(64)
+        self._notes.setFixedHeight(56)
         self._notes.setPlainText(str(self._task.get("notes") or ""))
-        root.addWidget(self._cap_notes)
-        root.addWidget(self._notes)
+        form_lay.addWidget(self._cap_notes)
+        form_lay.addWidget(self._notes)
 
         lock_box = QFrame(self)
         lock_box.setObjectName("SoftCard")
@@ -392,7 +424,45 @@ class TaskDialog(QDialog):
         self._locked = ToggleSwitch(bool(self._task.get("locked", False)), lock_box)
         ll.addLayout(lt, 1)
         ll.addWidget(self._locked)
-        root.addWidget(lock_box)
+        form_lay.addWidget(lock_box)
+
+        # Integrated Tab 1: Quick-Add (Text / Voice / Photo) as normal tasks!
+        self._quick_edit: QPlainTextEdit | None = None
+        self._quick_hint_lbl: QLabel | None = None
+        self._quick_sample_btn: QPushButton | None = None
+        self._quick_photo_btn: QPushButton | None = None
+        self._quick_photo_lbl: QLabel | None = None
+        if self._tabs is not None:
+            quick_page = QWidget(self._tabs)
+            quick_page.setObjectName("Transparent")
+            ql = QVBoxLayout(quick_page)
+            ql.setContentsMargins(4, 10, 4, 6)
+            ql.setSpacing(10)
+
+            self._quick_hint_lbl = make_label("", "Muted", wrap=True)
+            ql.addWidget(self._quick_hint_lbl)
+
+            self._quick_edit = QPlainTextEdit(quick_page)
+            self._quick_edit.setMinimumHeight(170)
+            ql.addWidget(self._quick_edit, 1)
+
+            qrow = QHBoxLayout()
+            qrow.setSpacing(8)
+            self._quick_sample_btn = make_button("", "ChipButton", icon="wave", icon_color=COLORS["info"], icon_size=13)
+            self._quick_sample_btn.clicked.connect(self._fill_voice_sample)
+            self._quick_photo_btn = make_button("", "SecondaryButton", icon="image", icon_color=COLORS["brand"], icon_size=14)
+            self._quick_photo_btn.clicked.connect(self._pick_quick_photo)
+            self._quick_photo_lbl = make_label("", "Subtle")
+            qrow.addWidget(self._quick_sample_btn)
+            qrow.addWidget(self._quick_photo_btn)
+            qrow.addWidget(self._quick_photo_lbl, 1)
+            ql.addLayout(qrow)
+
+            self._tabs.addTab(single_page, "")
+            self._tabs.addTab(quick_page, "")
+            if start_quick_tab:
+                self._tabs.setCurrentIndex(1)
+            root.addWidget(self._tabs, 1)
 
         # Footer
         self._error = make_label("", "ErrorText")
@@ -409,7 +479,37 @@ class TaskDialog(QDialog):
         self._select_prio(cur_p)
         self._select_energy(cur_e)
         self.set_language(self._lang)
-        self._title_edit.setFocus()
+        if start_quick_tab and self._quick_edit is not None:
+            self._quick_edit.setFocus()
+        else:
+            self._title_edit.setFocus()
+
+    def _fill_voice_sample(self) -> None:
+        if self._quick_edit is None:
+            return
+        sample = (
+            "Finish AP Statistics report tonight 9pm 45m; Review English vocab tomorrow afternoon 30m"
+            if self._lang == "en"
+            else "今晚九点前写完统计实验报告 45分钟；明天下午复习英语高频词 30分钟"
+        )
+        self._quick_edit.setPlainText(sample)
+
+    def _pick_quick_photo(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            _t("dlg_quick_photo", self._lang),
+            "",
+            "Images (*.png *.jpg *.jpeg *.webp)",
+        )
+        if path and os.path.isfile(path):
+            try:
+                with open(path, "rb") as fh:
+                    self._quick_img_bytes = fh.read()
+                self._quick_img_name = os.path.basename(path)
+                if self._quick_photo_lbl is not None:
+                    self._quick_photo_lbl.setText(f"✓ {self._quick_img_name}")
+            except OSError:
+                pass
 
     def _on_sched_toggled(self, checked: bool) -> None:
         self._has_sched = checked
@@ -457,6 +557,13 @@ class TaskDialog(QDialog):
         self._deadline_edit.setDateTime(QDateTime(dt.astimezone(local_tz()).replace(tzinfo=None)))
 
     def _on_accept(self) -> None:
+        if self._tabs is not None and self._tabs.currentIndex() == 1:
+            txt = self._quick_edit.toPlainText().strip() if self._quick_edit is not None else ""
+            if not txt and not self._quick_img_bytes:
+                self._error.setText(_t("dlg_quick_empty", self._lang))
+                return
+            self.accept()
+            return
         if not self._title_edit.text().strip():
             self._error.setText(_t("title_required", self._lang))
             set_prop(self._title_edit, "error", True)
@@ -465,6 +572,14 @@ class TaskDialog(QDialog):
         self.accept()
 
     def get_payload(self) -> dict:
+        if self._tabs is not None and self._tabs.currentIndex() == 1:
+            return {
+                "_quick_batch": True,
+                "text": self._quick_edit.toPlainText().strip() if self._quick_edit is not None else "",
+                "image_filename": self._quick_img_name,
+                "image_bytes": self._quick_img_bytes,
+                "default_start": to_iso(self._default_start) if self._default_start is not None else None,
+            }
         priority = next((k for k, b in self._prio_btns.items() if b.isChecked()), "P2")
         energy = next((k for k, b in self._energy_btns.items() if b.isChecked()), "medium")
         sched = None
@@ -516,6 +631,17 @@ class TaskDialog(QDialog):
         self._lock_hint.setText(_t("f_locked_hint", self._lang))
         self._cancel_btn.setText(_t("cancel", self._lang))
         self._ok_btn.setText(_t("save" if self._editing else "create", self._lang))
+        if self._tabs is not None:
+            self._tabs.setTabText(0, _t("dlg_tab_single", self._lang))
+            self._tabs.setTabText(1, _t("dlg_tab_quick", self._lang))
+            if self._quick_hint_lbl is not None:
+                self._quick_hint_lbl.setText(_t("dlg_quick_hint", self._lang))
+            if self._quick_edit is not None:
+                self._quick_edit.setPlaceholderText(_t("dlg_quick_ph", self._lang))
+            if self._quick_sample_btn is not None:
+                self._quick_sample_btn.setText(_t("dlg_quick_sample", self._lang))
+            if self._quick_photo_btn is not None:
+                self._quick_photo_btn.setText(_t("dlg_quick_photo", self._lang))
 
 
 class UrgentDropInDialog(QDialog):
@@ -1278,6 +1404,7 @@ class TaskListPage(PaperCanvas):
     task_push_later_clicked = Signal(str)
     task_lock_clicked = Signal(str)
     task_create_requested = Signal(dict)
+    task_quick_batch_requested = Signal(dict)
     task_edit_requested = Signal(str, dict)
     task_delete_requested = Signal(str)
     task_focus_requested = Signal(str)
@@ -1306,6 +1433,7 @@ class TaskListPage(PaperCanvas):
         self._week_start = "sunday"
         self._cal_orient = "vertical"
         self._tt_orient = "vertical"
+        self._layout_preset = "balanced"
         self._selected_date: date = now_local().date()
 
         self._root = QVBoxLayout(self)
@@ -1381,6 +1509,7 @@ class TaskListPage(PaperCanvas):
         ws = str(prefs.get("week_start") or "sunday")
         co = str(prefs.get("calendar_orientation") or "vertical")
         to = str(prefs.get("timetable_orientation") or "vertical")
+        lp = str(prefs.get("layout_preset") or "balanced")
         pinned = prefs.get("pinned_avatars")
         if isinstance(pinned, list) and pinned:
             valid_ids = {m["id"] for m in AVATAR_CATALOG}
@@ -1388,14 +1517,19 @@ class TaskListPage(PaperCanvas):
             self._pinned_avatars = filtered if filtered else [m["id"] for m in AVATAR_CATALOG]
         else:
             self._pinned_avatars = [m["id"] for m in AVATAR_CATALOG]
-        need_rebuild = (co != self._cal_orient)
+        new_lp = lp if lp in ("balanced", "compact", "companion_left", "focus_wide") else "balanced"
+        need_rebuild = (co != self._cal_orient) or (new_lp != self._layout_preset)
         self._week_start = ws if ws in ("sunday", "monday") else "sunday"
         self._cal_orient = co if co in ("vertical", "horizontal") else "vertical"
         self._tt_orient = to if to in ("vertical", "horizontal") else "vertical"
+        self._layout_preset = new_lp
         if need_rebuild:
             self._build_layout_shell()
             self._apply_current_scale_dims()
         self._refresh_all()
+
+    def open_quick_add(self) -> None:
+        self._open_create_dialog(None, start_quick_tab=True)
 
     def apply_screen_scale(self, win_width: int, _win_height: int = 900) -> None:
         """Responsively enlarge companion stage & rails for 1K (1080p) and 2K (1440p) monitors."""
@@ -1412,7 +1546,7 @@ class TaskListPage(PaperCanvas):
             wk_w, rc1_w, pet_sz, rc2_w = 154, 272, 224, 224
         else:
             wk_w, rc1_w, pet_sz, rc2_w = 144, 252, 204, 210
-        if self._cal_orient != "horizontal":
+        if self._cal_orient != "horizontal" and self._layout_preset != "focus_wide":
             self._week_frame.setFixedWidth(wk_w)
         self._right_col.setFixedWidth(rc1_w)
         self._pet_widget.setFixedSize(pet_sz, pet_sz)
@@ -1441,7 +1575,7 @@ class TaskListPage(PaperCanvas):
             f" border-bottom: 4px solid {COLORS['depth']}; border-radius: 18px; }}"
             "QLabel { border: none; background: transparent; }"
         )
-        horiz_cal = self._cal_orient == "horizontal"
+        horiz_cal = (self._cal_orient == "horizontal") or (self._layout_preset == "focus_wide")
         wf_lay: QHBoxLayout | QVBoxLayout = QHBoxLayout(self._week_frame) if horiz_cal else QVBoxLayout(self._week_frame)
         wf_lay.setContentsMargins(8, 6, 8, 6)
         wf_lay.setSpacing(5)
@@ -1518,13 +1652,9 @@ class TaskListPage(PaperCanvas):
         ch1.addWidget(self._center_today_pill)
         ch1.addStretch(1)
 
-        self._quick_import_btn = make_button("", "SecondaryButton", icon="sparkle", icon_size=14)
-        self._quick_import_btn.clicked.connect(self.open_onboarding_requested.emit)
-        install_motion(self._quick_import_btn, rest_y=1.5, hover_y=4.5, press_y=0.0)
         self._add_btn = make_button("", "PrimaryButton", icon="plus", icon_size=14)
         self._add_btn.clicked.connect(lambda: self._open_create_dialog(None))
         install_motion(self._add_btn, rest_y=1.5, hover_y=4.8, press_y=0.0, shadow_color=COLORS["line"])
-        ch1.addWidget(self._quick_import_btn)
         ch1.addWidget(self._add_btn)
         cc_lay.addLayout(ch1)
 
@@ -1603,6 +1733,29 @@ class TaskListPage(PaperCanvas):
         self._pet_widget.setFixedSize(224, 224)
         self._pet_widget.clicked.connect(self.pet_patted.emit)
         pc_lay.addWidget(self._pet_widget, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        # Cute 1-line differential expression & body-action play strip!
+        act_row = QHBoxLayout()
+        act_row.setSpacing(4)
+        self._pet_action_btns: dict[str, QPushButton] = {}
+        for act_key, lbl_key, tint in (
+            ("shy_blush", "act_pat", COLORS["coral_soft"]),
+            ("cheer_wiggle", "act_cheer", COLORS["mint_soft"]),
+            ("head_tilt", "act_tilt", COLORS["lemon_soft"]),
+            ("sleepy_nod", "act_sleepy", COLORS["lavender_soft"]),
+        ):
+            ab = QPushButton("", self._pet_card)
+            ab.setCursor(Qt.CursorShape.PointingHandCursor)
+            ab.setStyleSheet(
+                f"QPushButton {{ background: {tint}; color: {COLORS['ink']}; border: 1.3px solid {COLORS['line']};"
+                f" border-bottom: 2px solid {COLORS['line']}; border-radius: 8px; padding: 2px 5px; font-size: 10px; font-weight: 800; }}"
+                f"QPushButton:hover {{ background: {COLORS['surface']}; }}"
+            )
+            ab.clicked.connect(lambda _=False, a=act_key: self._trigger_pet_expr(a))
+            install_motion(ab, rest_y=0.8, hover_y=3.2, press_y=0.0)
+            self._pet_action_btns[act_key] = ab
+            act_row.addWidget(ab, 1)
+        pc_lay.addLayout(act_row)
 
         # Comic speech bubble
         self._speech = QFrame(self._pet_card)
@@ -1796,22 +1949,42 @@ class TaskListPage(PaperCanvas):
 
         r2_lay.addWidget(self._radar_card, 1)
 
-        # Assemble according to calendar_orientation (Left Rail + Center + Right Rail 1 + Right Rail 2)
-        if self._cal_orient == "horizontal":
+        # Assemble according to layout_preset & calendar_orientation
+        show_rail2 = self._layout_preset in ("balanced", "companion_left")
+        self._right_rail2.setVisible(show_rail2)
+        if horiz_cal:
             self._shell_lay.addWidget(self._week_frame)
             bottom_row = QHBoxLayout()
             bottom_row.setSpacing(10)
-            bottom_row.addWidget(self._center_card, 1)
-            bottom_row.addWidget(self._right_col)
-            bottom_row.addWidget(self._right_rail2)
+            if self._layout_preset == "companion_left":
+                bottom_row.addWidget(self._right_col)
+                bottom_row.addWidget(self._center_card, 1)
+                if show_rail2:
+                    bottom_row.addWidget(self._right_rail2)
+            else:
+                bottom_row.addWidget(self._center_card, 1)
+                bottom_row.addWidget(self._right_col)
+                if show_rail2:
+                    bottom_row.addWidget(self._right_rail2)
             self._shell_lay.addLayout(bottom_row, 1)
         else:
             main_row = QHBoxLayout()
             main_row.setSpacing(10)
-            main_row.addWidget(self._week_frame)
-            main_row.addWidget(self._center_card, 1)
-            main_row.addWidget(self._right_col)
-            main_row.addWidget(self._right_rail2)
+            if self._layout_preset == "companion_left":
+                main_row.addWidget(self._right_col)
+                main_row.addWidget(self._center_card, 1)
+                main_row.addWidget(self._week_frame)
+                if show_rail2:
+                    main_row.addWidget(self._right_rail2)
+            elif self._layout_preset == "compact":
+                main_row.addWidget(self._week_frame)
+                main_row.addWidget(self._center_card, 1)
+                main_row.addWidget(self._right_col)
+            else:
+                main_row.addWidget(self._week_frame)
+                main_row.addWidget(self._center_card, 1)
+                main_row.addWidget(self._right_col)
+                main_row.addWidget(self._right_rail2)
             self._shell_lay.addLayout(main_row, 1)
 
     # ------------------------------------------------------------------ Rendering
@@ -1849,7 +2022,7 @@ class TaskListPage(PaperCanvas):
         days = self._week_days()
         mid = days[3]
         week_num = (mid.day - 1) // 7 + 1
-        horiz = self._cal_orient == "horizontal"
+        horiz = (self._cal_orient == "horizontal") or (self._layout_preset == "focus_wide")
         self._prev_wk_zone.set_hint(_t("prev_week_h" if horiz else "prev_week", lang))
         self._next_wk_zone.set_hint(_t("next_week_h" if horiz else "next_week", lang))
         self._wk_title.setText(
@@ -1893,7 +2066,6 @@ class TaskListPage(PaperCanvas):
         self._center_today_pill.setVisible(sel == today)
 
         self._tt_toggle_btn.setText(_t("tt_horizontal" if self._tt_orient == "vertical" else "tt_vertical", lang))
-        self._quick_import_btn.setText(_t("quick_import", lang))
         self._add_btn.setText(_t("add_task", lang))
 
         for fk, fb in self._filter_btns.items():
@@ -1999,6 +2171,15 @@ class TaskListPage(PaperCanvas):
         aid, _ = active_avatar()
         self._pet_name_lbl.setText(avatar_display_name(aid, lang))
         self._switch_avatar_btn.setText(_t("change_avatar", lang))
+        for act_key, lbl_key in (
+            ("shy_blush", "act_pat"),
+            ("cheer_wiggle", "act_cheer"),
+            ("head_tilt", "act_tilt"),
+            ("sleepy_nod", "act_sleepy"),
+        ):
+            btn = self._pet_action_btns.get(act_key)
+            if btn is not None:
+                btn.setText(_t(lbl_key, lang))
 
         # Prefer server persona whisper (includes pat/completed reactions); fallback to local persona table
         whisper = pet.get("whisper_en") if lang == "en" else pet.get("whisper")
@@ -2128,7 +2309,12 @@ class TaskListPage(PaperCanvas):
             play_slide_transition(self._tt_scroll, before_pm, direction="fade", duration_ms=220)
         self.timetable_orientation_toggled.emit(self._tt_orient)
 
-    def _open_create_dialog(self, hour: int | None) -> None:
+    def _trigger_pet_expr(self, action: str) -> None:
+        self._pet_widget.play_action(action)
+        if action == "shy_blush":
+            self.pet_patted.emit()
+
+    def _open_create_dialog(self, hour: int | None, start_quick_tab: bool = False) -> None:
         sel = self._selected_date
         if hour is None:
             now = now_local()
@@ -2136,9 +2322,19 @@ class TaskListPage(PaperCanvas):
         else:
             hr = hour
         default_start = datetime.combine(sel, time(hr, 0), tzinfo=local_tz())
-        dlg = TaskDialog(task=None, lang=self._lang, default_start=default_start, parent=self)
+        dlg = TaskDialog(
+            task=None,
+            lang=self._lang,
+            default_start=default_start,
+            start_quick_tab=start_quick_tab,
+            parent=self,
+        )
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            self.task_create_requested.emit(dlg.get_payload())
+            payload = dlg.get_payload()
+            if payload.get("_quick_batch"):
+                self.task_quick_batch_requested.emit(payload)
+            else:
+                self.task_create_requested.emit(payload)
 
     def _open_edit_dialog(self, task: dict) -> None:
         dlg = TaskDialog(task=task, lang=self._lang, parent=self)

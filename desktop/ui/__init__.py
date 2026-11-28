@@ -5,13 +5,16 @@ Every widget exposes ``set_language('zh' | 'en')`` and communicates only through
 """
 from .animations import (
     CLICK_EFFECT_CATALOG,
+    CLICK_INTENSITY_CATALOG,
     AnimatedStackedWidget,
     ClickSparkleOverlay,
     HoverPressMotion,
     active_click_effect,
+    active_click_intensity,
     install_motion,
     play_slide_transition,
     set_active_click_effect,
+    set_active_click_intensity,
 )
 from .theme import (
     APP_QSS,
@@ -53,13 +56,16 @@ from .welcome_dialog import QuickWelcomeDialog
 
 __all__ = [
     "CLICK_EFFECT_CATALOG",
+    "CLICK_INTENSITY_CATALOG",
     "AnimatedStackedWidget",
     "ClickSparkleOverlay",
     "HoverPressMotion",
     "active_click_effect",
+    "active_click_intensity",
     "install_motion",
     "play_slide_transition",
     "set_active_click_effect",
+    "set_active_click_intensity",
     "APP_QSS",
     "COLORS",
     "MOOD_PALETTES",

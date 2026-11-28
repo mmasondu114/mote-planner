@@ -293,12 +293,18 @@ def quick_operations(tasks, prefs, request, now=None):
             # Leave other commitments in place when only one block was requested.
             occupied = [t if t.id == target.id else t.model_copy(update={"locked": True}) for t in tasks]
             if signal == "push_tomorrow":
-                tomorrow = now.date() + timedelta(days=1)
+                base_day = target.scheduled_start.astimezone(now.tzinfo).date() if target.scheduled_start else now.date()
+                tomorrow = max(now.date() + timedelta(days=1), base_day + timedelta(days=1))
                 start = _window(tomorrow, prefs.preferred_window, now.tzinfo)[0]
                 return schedule_tasks(occupied, prefs, now, earliest={target.id: start})
             if signal == "push_later":
-                base = target.scheduled_end or target.scheduled_start or now
-                start = max(now, base) + max(delta, 60) * MINUTE
+                cur_start = target.scheduled_start or now
+                step_mins = max(delta, 30)
+                start = max(now, cur_start + step_mins * MINUTE)
+                if target.deadline:
+                    latest_ok = target.deadline - target.estimated_minutes * MINUTE
+                    if start > latest_ok and latest_ok > cur_start:
+                        start = latest_ok
                 return schedule_tasks(occupied, prefs, now, earliest={target.id: start})
             if target.scheduled_start and target.scheduled_start <= now:
                 continue

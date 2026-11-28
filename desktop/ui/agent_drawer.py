@@ -49,12 +49,13 @@ _T: dict[str, tuple[str, str]] = {
     "subtitle": ("接入任意 AI，统一经过 MACP 约束，输出一样可靠、可撤销。",
                  "Plug in any AI — MACP constraints make every agent equally reliable and undoable."),
     "tab_agents": ("已连接 Agent 与基准", "Agents && parity benchmark"),
-    "tab_connect": ("接入自定义 Agent", "Connect custom agent"),
+    "tab_connect": ("自动发现与接入", "Auto-Discover && Connect"),
     "tab_spec": ("MACP v1.0 协议", "MACP v1.0 spec"),
     "close": ("关闭", "Close"),
     # agent card
     "prov_builtin_reference": ("内置参考", "Built-in reference"),
     "prov_mock_noisy_agent": ("噪声演示", "Noisy demo"),
+    "prov_local_cli": ("本地自动接入", "Local auto-connect"),
     "prov_openai_compatible": ("OpenAI 兼容", "OpenAI-compatible"),
     "prov_anthropic_compatible": ("Anthropic 兼容", "Anthropic-compatible"),
     "prov_webhook_macp": ("Webhook · MACP", "Webhook · MACP"),
@@ -87,9 +88,14 @@ _T: dict[str, tuple[str, str]] = {
     "b_pass": ("通过", "Passed"),
     "b_fail": ("未通过", "Failed"),
     # connect form
-    "c_title": ("接入一个外部 Agent", "Connect an external agent"),
-    "c_sub": ("无论接入哪家模型，Mote 都会用同一套 MACP 护栏约束它的输出。",
-              "Whichever model you connect, Mote constrains its output with the same MACP guardrails."),
+    "c_title": ("本机 AI 一键识别与接入", "Auto-Detected Local AI Tools"),
+    "c_sub": ("自动识别本机已装的 Claude Code / Codex / ChatGPT / Gemini / DeepSeek，免填地址与密钥，一键接入或直接打开。",
+              "Auto-detects local Claude Code, Codex, ChatGPT, Gemini & DeepSeek — connect or jump in 1 click."),
+    "auto_connect": ("一键接入", "1-Click Connect"),
+    "auto_open": ("打开 / 跳转", "Open App"),
+    "auto_manual_show": ("高级：手动填写 API / Webhook ▾", "Advanced: Manual API / Webhook ▾"),
+    "auto_manual_hide": ("收起手动填写 ▴", "Hide manual form ▴"),
+    "auto_scanning": ("正在扫描本机 AI 工具…", "Scanning local AI tools…"),
     "c_provider": ("接入方式", "Provider"),
     "p_openai_compatible_d": ("任何兼容 /chat/completions 的服务", "Any /chat/completions-compatible service"),
     "p_anthropic_compatible_d": ("兼容 Messages API 的服务", "Messages API-compatible service"),
@@ -122,11 +128,13 @@ _T: dict[str, tuple[str, str]] = {
 _PROVIDER_TONES = {
     "builtin_reference": ("#1B6654", "#E9F7F3"),
     "mock_noisy_agent": ("#B45F06", "#FEF4E4"),
+    "local_cli": ("#16795A", "#E6FBF3"),
     "openai_compatible": ("#2464A3", "#EAF3FC"),
     "anthropic_compatible": ("#5F4BB0", "#F0EDFC"),
     "webhook_macp": ("#4F5D70", "#F1F5F9"),
 }
 _CUSTOM_PROVIDERS = ("openai_compatible", "anthropic_compatible", "webhook_macp")
+_DELETABLE_PROVIDERS = ("local_cli", "openai_compatible", "anthropic_compatible", "webhook_macp")
 _PLACEHOLDERS = {
     "openai_compatible": ("https://api.openai.com/v1", "gpt-4o-mini"),
     "anthropic_compatible": ("https://api.anthropic.com", "claude-sonnet-4"),
@@ -309,7 +317,7 @@ class _AgentCard(QFrame):
         actions.addWidget(self.activate_btn)
         actions.addWidget(self.bench_btn)
         actions.addStretch(1)
-        if provider in _CUSTOM_PROVIDERS:
+        if provider in _DELETABLE_PROVIDERS:
             self.delete_btn = make_icon_button("trash", _t("delete", lang), size=16)
             self.delete_btn.setProperty("tone", "danger")
             self.delete_btn.clicked.connect(lambda: self.delete.emit(aid))
@@ -327,12 +335,15 @@ class AgentHubDialog(QDialog):
     agent_benchmark_requested = Signal(str)
     agent_create_requested = Signal(dict)
     agent_delete_requested = Signal(str)
+    agent_quick_connect_requested = Signal(str)
+    agent_launch_requested = Signal(str)
 
     def __init__(self, lang: str = "zh", parent: QWidget | None = None):
         super().__init__(parent)
         ensure_styled(self)
         self._lang = normalize_lang(lang)
         self._agents: list[dict] = []
+        self._discovered: list[dict] = []
         self._cards: list[_AgentCard] = []
         self._result: dict | None = None
         self._spec: dict = {}
@@ -439,9 +450,33 @@ class AgentHubDialog(QDialog):
         lay.addWidget(self._c_title)
         lay.addWidget(self._c_sub)
 
+        # Auto-discovered local AI tools (1-click connect OR direct launch — zero manual typing!)
+        self._discover_host = QWidget()
+        self._discover_host.setObjectName("Transparent")
+        self._discover_grid = QGridLayout(self._discover_host)
+        self._discover_grid.setContentsMargins(0, 2, 0, 4)
+        self._discover_grid.setHorizontalSpacing(10)
+        self._discover_grid.setVerticalSpacing(10)
+        lay.addWidget(self._discover_host)
+
+        # Collapsible manual API form (hidden by default so user never sees tedious empty boxes!)
+        self._manual_toggle = make_button("", "GhostButton")
+        self._manual_toggle.setCheckable(True)
+        self._manual_toggle.setChecked(False)
+        self._manual_toggle.clicked.connect(self._toggle_manual_form)
+        install_motion(self._manual_toggle, rest_y=0.5, hover_y=3.0, press_y=0.0)
+        lay.addWidget(self._manual_toggle, 0, Qt.AlignmentFlag.AlignLeft)
+
+        self._manual_box = QFrame()
+        self._manual_box.setObjectName("Card")
+        self._manual_box.setVisible(False)
+        mlay = QVBoxLayout(self._manual_box)
+        mlay.setContentsMargins(14, 12, 14, 12)
+        mlay.setSpacing(10)
+
         self._c_provider_cap = make_label("", "Caption")
-        lay.addWidget(self._c_provider_cap)
-        # Quick 1-click presets for all 10 ZipZipPipe AI-chan brands (auto-switches persona & avatar on activation!)
+        mlay.addWidget(self._c_provider_cap)
+        # Quick 1-click presets for all 10 ZipZipPipe AI-chan brands
         presets = [
             ("DeepSeek", "DeepSeek Agent", "openai_compatible", "https://api.deepseek.com/v1", "deepseek-chat"),
             ("Claude", "Claude Agent", "anthropic_compatible", "https://api.anthropic.com", "claude-opus-4-5"),
@@ -465,7 +500,7 @@ class AgentHubDialog(QDialog):
                 lambda _=False, n=pname, pr=pprov, u=purl, m=pmodel: self._apply_brand_preset(n, pr, u, m)
             )
             pflow.addWidget(pb)
-        lay.addWidget(preset_wrap)
+        mlay.addWidget(preset_wrap)
 
         prow = QHBoxLayout()
         prow.setSpacing(10)
@@ -484,7 +519,7 @@ class AgentHubDialog(QDialog):
             self._prov_group.addButton(btn)
             self._prov_btns[prov] = btn
             prow.addWidget(btn)
-        lay.addLayout(prow)
+        mlay.addLayout(prow)
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(14)
@@ -510,13 +545,13 @@ class AgentHubDialog(QDialog):
         grid.addWidget(self._c_key, 5, 0, 1, 2)
         for r in (2, 4):
             grid.setRowMinimumHeight(r, 24)
-        lay.addLayout(grid)
+        mlay.addLayout(grid)
 
         self._c_desc_cap = make_label("", "Caption")
         self._c_desc = QPlainTextEdit()
-        self._c_desc.setFixedHeight(70)
-        lay.addWidget(self._c_desc_cap)
-        lay.addWidget(self._c_desc)
+        self._c_desc.setFixedHeight(64)
+        mlay.addWidget(self._c_desc_cap)
+        mlay.addWidget(self._c_desc)
 
         strict = QFrame()
         strict.setObjectName("SoftCard")
@@ -535,7 +570,7 @@ class AgentHubDialog(QDialog):
         sl.addWidget(sic, 0, Qt.AlignmentFlag.AlignVCenter)
         sl.addLayout(scol, 1)
         sl.addWidget(self._c_strict, 0, Qt.AlignmentFlag.AlignVCenter)
-        lay.addWidget(strict)
+        mlay.addWidget(strict)
 
         foot = QHBoxLayout()
         self._c_error = make_label("", "ErrorText")
@@ -546,7 +581,9 @@ class AgentHubDialog(QDialog):
         self._c_submit.clicked.connect(self._submit)
         foot.addWidget(self._c_reset)
         foot.addWidget(self._c_submit)
-        lay.addLayout(foot)
+        mlay.addLayout(foot)
+
+        lay.addWidget(self._manual_box)
         lay.addStretch(1)
         scroll.setWidget(content)
         return scroll
@@ -568,6 +605,71 @@ class AgentHubDialog(QDialog):
     def set_agents(self, agents: list[dict]) -> None:
         self._agents = [dict(a) for a in (agents or [])]
         self._render_cards()
+
+    def set_discovered_tools(self, tools: list[dict]) -> None:
+        self._discovered = [dict(t) for t in (tools or [])]
+        self._render_discovered()
+
+    def _toggle_manual_form(self, checked: bool) -> None:
+        self._manual_box.setVisible(bool(checked))
+        self._manual_toggle.setText(_t("auto_manual_hide" if checked else "auto_manual_show", self._lang))
+
+    def _render_discovered(self) -> None:
+        lang = self._lang
+        clear_layout(self._discover_grid)
+        if not self._discovered:
+            self._discover_grid.addWidget(make_label(_t("auto_scanning", lang), "Muted"), 0, 0)
+            return
+        for idx, tool in enumerate(self._discovered):
+            card = QFrame(self._discover_host)
+            detected = bool(tool.get("detected"))
+            bg = "#F2FDF9" if detected else COLORS["surface"]
+            border = COLORS["line"] if detected else "#DCCEC2"
+            depth = COLORS["brand"] if detected else "#E5D6C8"
+            card.setStyleSheet(
+                f"QFrame {{ background: {bg}; border: {'2px' if detected else '1.4px'} solid {border};"
+                f" border-bottom: {'3.5px' if detected else '2px'} solid {depth}; border-radius: 14px; }}"
+                "QLabel { border: none; background: transparent; }"
+            )
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(12, 10, 12, 10)
+            cl.setSpacing(6)
+
+            top = QHBoxLayout()
+            top.setSpacing(8)
+            orb = MoteOrbAvatar(36, "cheering" if detected else "calm", avatar_id=tool.get("brand_avatar_id"), parent=card)
+            tcol = QVBoxLayout()
+            tcol.setSpacing(1)
+            nm = str(tool.get("name_en") if lang == "en" else tool.get("name"))
+            tcol.addWidget(make_label(nm, "H3"))
+            badge_txt = str(tool.get("badge_en") if lang == "en" else tool.get("badge_zh"))
+            tcol.addWidget(make_badge(badge_txt, "brand" if detected else "neutral"))
+            top.addWidget(orb)
+            top.addLayout(tcol, 1)
+            cl.addLayout(top)
+
+            det = str(tool.get("detail") or "")
+            if det:
+                cl.addWidget(make_label(det, "Subtle"))
+
+            brow = QHBoxLayout()
+            brow.setSpacing(6)
+            tid = str(tool.get("tool_id") or "")
+            c_btn = make_button(_t("auto_connect", lang), "PrimaryButton" if detected else "SecondaryButton", icon="bolt", icon_size=13)
+            c_btn.clicked.connect(lambda _=False, t=tid: self._on_quick_connect(t))
+            install_motion(c_btn, rest_y=1.2, hover_y=4.2, press_y=0.0)
+            o_btn = make_button(_t("auto_open", lang), "ChipButton", icon="play", icon_size=12)
+            o_btn.clicked.connect(lambda _=False, t=tid: self.agent_launch_requested.emit(t))
+            install_motion(o_btn, rest_y=1.0, hover_y=3.5, press_y=0.0)
+            brow.addWidget(c_btn, 1)
+            brow.addWidget(o_btn)
+            cl.addLayout(brow)
+
+            self._discover_grid.addWidget(card, idx // 2, idx % 2)
+
+    def _on_quick_connect(self, tool_id: str) -> None:
+        self.agent_quick_connect_requested.emit(tool_id)
+        self._tabs.setCurrentIndex(0)
 
     def set_benchmark_result(self, result: dict) -> None:
         self._result = dict(result or {}) or None
@@ -604,6 +706,7 @@ class AgentHubDialog(QDialog):
         # connect form
         self._c_title.setText(_t("c_title", lang))
         self._c_sub.setText(_t("c_sub", lang))
+        self._manual_toggle.setText(_t("auto_manual_hide" if self._manual_toggle.isChecked() else "auto_manual_show", lang))
         self._c_provider_cap.setText(_t("c_provider", lang))
         for prov, btn in self._prov_btns.items():
             btn.setText(f"{_provider_label(prov, lang)}\n{_t(f'p_{prov}_d', lang)}")
@@ -623,6 +726,7 @@ class AgentHubDialog(QDialog):
         self._c_error.setText("")
         self._select_provider(self._provider)
         self._render_cards()
+        self._render_discovered()
         self._render_bench(animate=False)
         self._render_spec()
 

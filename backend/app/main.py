@@ -334,6 +334,47 @@ def create_app(db_path=None):
         with database.transaction() as conn:
             return s.AgentsResponse(agents=db.agents(conn))
 
+    @app.get("/api/agents/discover")
+    def discover_agents() -> dict:
+        from .agent_framework.discovery import discover_local_agents
+
+        return {"tools": discover_local_agents()}
+
+    @app.post("/api/agents/quick-connect")
+    def quick_connect(body: s.ToolActionRequest) -> dict:
+        from .agent_framework.discovery import find_discovered_tool
+
+        tool = find_discovered_tool(body.tool_id)
+        if not tool:
+            raise db.MissingRecord("Local AI tool not found")
+        agent_id = f"agent_local_{tool['tool_id']}"
+        env_var = tool.get("env_key_var")
+        secret_ref = f"env:{env_var}" if env_var else None
+        agent = s.AgentConfig(
+            id=agent_id,
+            name=tool["name"],
+            provider=tool["provider"],
+            description=f"{tool['badge_zh']} · {tool['detail']}",
+            endpoint_url=tool["endpoint_url"],
+            model_name=tool["model_name"],
+            strict_constraints=True,
+            has_api_key=bool(secret_ref),
+        )
+        with database.transaction(write=True) as conn:
+            db.put_agent(conn, agent, secret_ref)
+            update_prefs(conn, {"active_agent_id": agent_id})
+            return {
+                "active_agent_id": agent_id,
+                "agent": agent.model_copy(update={"is_active": True}).model_dump(mode="json"),
+                "agents": [a.model_dump(mode="json") for a in db.agents(conn)],
+            }
+
+    @app.post("/api/agents/launch")
+    def launch_agent_tool(body: s.ToolActionRequest) -> dict:
+        from .agent_framework.discovery import launch_local_tool
+
+        return launch_local_tool(body.tool_id)
+
     @app.get("/api/agents/protocol")
     def protocol() -> s.ProtocolResponse:
         return s.ProtocolResponse(**get_protocol_spec())

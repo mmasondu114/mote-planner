@@ -21,9 +21,11 @@ from PySide6.QtWidgets import (
 
 from .animations import (
     CLICK_EFFECT_CATALOG,
+    CLICK_INTENSITY_CATALOG,
     ClickSparkleOverlay,
     install_motion,
     set_active_click_effect,
+    set_active_click_intensity,
 )
 from .pet_widget import (
     AVATAR_CATALOG,
@@ -59,8 +61,15 @@ _T: dict[str, tuple[str, str]] = {
     "pin_off": ("＋ 首页隐藏", "+ Hidden"),
     "custom_btn": ("导入本地 2D 图片 (PNG/JPG)", "Import Custom 2D PNG/JPG"),
     "custom_active": ("已选自定义图片", "Custom image active"),
-    "sec_fx": ("2. 点击粒子特效（点下面按钮可直接预览）", "2. Click Particle Effect (Click Any Chip to Preview)"),
-    "sec_cal": ("3. 主界面日历与时间表偏好", "3. Calendar & Timetable Layout"),
+    "sec_fx": ("2. 点击粒子特效（点击下方按钮可直接预览）", "2. Click Particle Effect (Click to Preview)"),
+    "fx_style": ("粒子样式", "Particle Style"),
+    "fx_intensity": ("粒子数量", "Particle Amount"),
+    "sec_cal": ("3. 排版布局与日历偏好", "3. Workspace Layout & Calendar"),
+    "layout_preset": ("主界面排版", "Layout Preset"),
+    "lp_balanced": ("经典四栏（默认）", "Balanced 4-Col"),
+    "lp_compact": ("三栏精简（大日程）", "Compact 3-Col"),
+    "lp_comp_left": ("AI 娘在左侧", "AI-chan on Left"),
+    "lp_focus_wide": ("顶栏周历宽屏", "Wide Focus"),
     "week_start": ("每周起始日", "Week Starts On"),
     "ws_sun": ("周日 → 周六 (默认)", "Sun → Sat (Default)"),
     "ws_mon": ("周一 → 周日", "Mon → Sun"),
@@ -284,6 +293,7 @@ class SettingsDialog(QDialog):
         self._avatar_style = _valid_avatar_style(self._prefs.get("avatar_style"))
         self._custom_path: str | None = self._prefs.get("custom_avatar_path") or None
         self._click_effect = str(self._prefs.get("click_effect") or "sparkle")
+        self._click_intensity = str(self._prefs.get("click_effect_intensity") or "medium")
 
         all_ids = [m["id"] for m in AVATAR_CATALOG]
         raw_pinned = self._prefs.get("pinned_avatars")
@@ -297,7 +307,11 @@ class SettingsDialog(QDialog):
         self.setMinimumSize(820, 620)
         self.setWindowTitle(_t("title", self._lang))
         self.setStyleSheet(f"QDialog {{ background: {COLORS['paper']}; }}")
-        self._sparkle_overlay = ClickSparkleOverlay(self, effect_override=self._click_effect)
+        self._sparkle_overlay = ClickSparkleOverlay(
+            self,
+            effect_override=self._click_effect,
+            intensity_override=self._click_intensity,
+        )
 
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 18, 22, 18)
@@ -395,28 +409,58 @@ class SettingsDialog(QDialog):
         s1.addLayout(custom_row)
         bl.addWidget(sec1)
 
-        # Section 2: Click Particle Effects (with live instant preview on click!)
+        # Section 2: Click Particle Effects (style + intensity low/medium/high with live instant preview!)
         sec_fx = self._card()
         sfx = QVBoxLayout(sec_fx)
         sfx.setContentsMargins(16, 14, 16, 14)
         sfx.setSpacing(10)
         sfx.addWidget(make_label(_t("sec_fx", self._lang), "H2"))
+
         fx_opts = [
             (item["id"], item["en" if self._lang == "en" else "zh"])
             for item in CLICK_EFFECT_CATALOG
         ]
         self._fx_row = _PillChoiceRow(fx_opts, self._click_effect, wrap=True, parent=sec_fx)
         self._fx_row.changed.connect(self._on_effect_preview)
-        sfx.addWidget(self._fx_row)
+        r_fxs = QHBoxLayout()
+        lbl_fxs = make_label(_t("fx_style", self._lang), "H3")
+        lbl_fxs.setFixedWidth(100)
+        r_fxs.addWidget(lbl_fxs, 0, Qt.AlignmentFlag.AlignTop)
+        r_fxs.addWidget(self._fx_row, 1)
+        sfx.addLayout(r_fxs)
+
+        int_opts = [
+            (item["id"], item["en" if self._lang == "en" else "zh"])
+            for item in CLICK_INTENSITY_CATALOG
+        ]
+        self._fx_int_row = _PillChoiceRow(int_opts, self._click_intensity, parent=sec_fx)
+        self._fx_int_row.changed.connect(self._on_intensity_preview)
+        r_fxi = QHBoxLayout()
+        lbl_fxi = make_label(_t("fx_intensity", self._lang), "H3")
+        lbl_fxi.setFixedWidth(100)
+        r_fxi.addWidget(lbl_fxi)
+        r_fxi.addWidget(self._fx_int_row, 1)
+        sfx.addLayout(r_fxi)
         bl.addWidget(sec_fx)
 
-        # Section 3: Calendar & Timetable Layout
+        # Section 3: Workspace Layout Preset + Calendar & Timetable Layout
         sec2 = self._card()
         s2 = QVBoxLayout(sec2)
         s2.setContentsMargins(16, 14, 16, 14)
         s2.setSpacing(10)
         s2.addWidget(make_label(_t("sec_cal", self._lang), "H2"))
 
+        self._lp_row = _PillChoiceRow(
+            [
+                ("balanced", _t("lp_balanced", self._lang)),
+                ("compact", _t("lp_compact", self._lang)),
+                ("companion_left", _t("lp_comp_left", self._lang)),
+                ("focus_wide", _t("lp_focus_wide", self._lang)),
+            ],
+            self._prefs.get("layout_preset") or "balanced",
+            wrap=True,
+            parent=sec2,
+        )
         self._ws_row = _PillChoiceRow(
             [("sunday", _t("ws_sun", self._lang)), ("monday", _t("ws_mon", self._lang))],
             self._prefs.get("week_start") or "sunday",
@@ -432,7 +476,12 @@ class SettingsDialog(QDialog):
             self._prefs.get("timetable_orientation") or "vertical",
             parent=sec2,
         )
-        for lbl_key, row_w in (("week_start", self._ws_row), ("cal_orient", self._co_row), ("tt_orient", self._to_row)):
+        for lbl_key, row_w in (
+            ("layout_preset", self._lp_row),
+            ("week_start", self._ws_row),
+            ("cal_orient", self._co_row),
+            ("tt_orient", self._to_row),
+        ):
             r = QHBoxLayout()
             lbl = make_label(_t(lbl_key, self._lang), "H3")
             lbl.setFixedWidth(155)
@@ -543,7 +592,17 @@ class SettingsDialog(QDialog):
         btn = self._fx_row.button_for(value)
         if btn is not None:
             pos = self.mapFromGlobal(btn.mapToGlobal(QPoint(btn.width() // 2, btn.height() // 2)))
-            self._sparkle_overlay.spawn_at(pos, style=fx)
+            self._sparkle_overlay.spawn_at(pos, style=fx, intensity=self._click_intensity)
+
+    def _on_intensity_preview(self, value: object) -> None:
+        iv = str(value or "medium")
+        self._click_intensity = iv
+        self._sparkle_overlay.set_intensity_level(iv)
+        btn = self._fx_int_row.button_for(value)
+        if btn is not None:
+            pos = self.mapFromGlobal(btn.mapToGlobal(QPoint(btn.width() // 2, btn.height() // 2)))
+            fx = "sparkle" if self._click_effect == "none" else self._click_effect
+            self._sparkle_overlay.spawn_at(pos, style=fx, intensity=iv)
 
     def _select_avatar(self, avatar_id: str) -> None:
         self._avatar_id = avatar_id
@@ -577,12 +636,15 @@ class SettingsDialog(QDialog):
         if not ordered_pinned:
             ordered_pinned = [AVATAR_CATALOG[0]["id"]]
         set_active_click_effect(self._click_effect)
+        set_active_click_intensity(self._click_intensity)
         payload = {
             "avatar_id": self._avatar_id,
             "avatar_style": self._avatar_style,
             "custom_avatar_path": self._custom_path if self._avatar_id == "custom" else None,
             "click_effect": self._click_effect,
+            "click_effect_intensity": self._click_intensity,
             "pinned_avatars": ordered_pinned,
+            "layout_preset": str(self._lp_row.value()),
             "week_start": str(self._ws_row.value()),
             "calendar_orientation": str(self._co_row.value()),
             "timetable_orientation": str(self._to_row.value()),

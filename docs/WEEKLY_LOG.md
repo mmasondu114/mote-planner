@@ -101,6 +101,19 @@ To maximize engineering quality across distinct domains, development followed a 
   - Window opens spaciously sized and centered for both **1K (1080p)** and **2K (1440p)** displays and adapts dynamically on resize.
 - **Verification**: `45 / 45` backend pytest passed (`0` WebView imports), all v4 GUI E2E assertions passed & visually verified across 1K (`1520×920`) and 2K (`1800×1020`) screenshots, and standalone `dist\MotePlanner.exe` rebuilt and live-verified.
 
+### v5 Local AI Auto-Discovery, Differential Expressions, Layout Presets & Unified Quick-Add (2026-11-28)
+- **Zero-Typing Local AI Auto-Discovery & Launch (`backend/app/agent_framework/discovery.py`)**:
+  - Added `GET /api/agents/discover`, `POST /api/agents/quick-connect`, `POST /api/agents/launch`, and `local_cli` provider.
+  - Automatically detects locally installed **Claude Code**, **Codex CLI**, **ChatGPT Desktop**, **Gemini / agy CLI**, and environment keys (e.g., `DEEPSEEK_API_KEY`, resolved securely via `env:` reference without storing raw keys), presenting 1-click **「一键接入」** + **「打开 / 跳转」** cards in `AgentHubDialog` while collapsing manual API entry behind an Advanced toggle.
+- **60fps 2D Differential Expressions & Body Actions (`desktop/ui/pet_widget.py`)**:
+  - Added layered manga facial expression overlays (`///` pink cheek blush, blue sweatdrop, `(( ))` alert vibration arcs, bouncing `♪ ♫` notes, curious `💡` lightbulb) and distinct body choreography (`shy_blush`, `happy_hop`, `cheer_wiggle`, `head_tilt`, `sleepy_nod`, `shock_shake` + natural idle micro-actions), plus an interactive 1-line `摸头 / 打气 / 歪头 / 犯困` play strip right below the AI-chan.
+- **Unified Quick-Add & Streamlined Welcome**:
+  - Removed the redundant quote bubble from `QuickWelcomeDialog` and eliminated standalone `1-3m 速建` buttons from the TopNav and calendar header, merging **Text / Voice / Photo Quick-Add** directly as Tab 2 of the normal `TaskDialog` (`新建任务`).
+- **Workspace Layout Presets & Click Particle Intensity**:
+  - Added 4 selectable main-screen layouts (`balanced` 经典四栏 / `compact` 三栏精简 / `companion_left` AI娘在左侧 / `focus_wide` 顶栏周历宽屏) and 3 click particle densities (`low` 少 / `medium` 中 / `high` 多) in Settings with live preview.
+- **Scheduler Hardening**: Fixed post-18:00 edge cases in `push_tomorrow` and `push_later` so both signals always produce valid forward moves at any hour of the day.
+- **Verification**: `46 / 46` backend pytest passed (`0` WebView imports), all v5 GUI E2E suites passed & visually audited across 6 screenshots, and standalone `dist\MotePlanner.exe` rebuilt and live-verified.
+
 ---
 
 ## Week 4 Plan (Upcoming)

@@ -17,27 +17,28 @@ Mote Planner is an interactive scheduling and deadline-management desktop applic
 - **Page 1 — 2D Calendar & Dual-Rail Workspace (`日历任务`)**:
   - **Left Rail (10% / 80% / 10%)**: Middle 80% displays the 7 week mini-cells (`Sun → Sat` or `Mon → Sun`); clicking the clean 10% top blank zone smoothly slides to **Previous Week**, and clicking the 10% bottom blank zone slides to **Next Week**.
   - **Giant Center Timetable**: Dot-grid 2D notebook showing `上午` / `下午` / `晚上` time segments (animated vertical ↔ horizontal toggle), blank-slot click to create a task pre-filled with that date & hour, and inline `提前完成` / `推到明天` / `推到后面` at the back of every task card.
-  - **Right Rail 1**: Large crisp HiDPI (`224px` on 1K / `248px` on 2K) **ZipZipPipe 2D AI-chan** companion stage supporting BOTH **Full-HD Standard Art (`目前立绘`)** and **Full-HD Q-Chibi (`Q版萌系`)**, with **community-lore persona voice lines** for every character and prominent **`一键告诉 {品牌}`** buttons (`晚了 45 分钟`, `有点累了`, `紧急插入`) that auto-switch when you activate a connected Agent.
+  - **Right Rail 1**: Large crisp HiDPI (`224px` on 1K / `248px` on 2K) **ZipZipPipe 2D AI-chan** companion stage supporting BOTH **Full-HD Standard Art (`目前立绘`)** and **Full-HD Q-Chibi (`Q版萌系`)**, with **60fps 2D differential expressions & body actions** (`///` cheek blush, manga sweatdrop, shock vibration lines, bouncing `♪ ♫` notes, curious `💡` lightbulb, head tilt, double-hop, sleepy nod, plus `摸头 / 打气 / 歪头 / 犯困` triggers), **community-lore persona voice lines**, and prominent **`一键告诉 {品牌}`** buttons (`晚了 45 分钟`, `有点累了`, `紧急插入`) that auto-switch when you connect an Agent.
   - **Right Rail 2**: User-customizable front-layer **ZipZipPipe AI-chan** quick-switch wall (pick which characters appear in Settings), **Upcoming DDL Radar**, and active Agent quick-switcher.
-  - **Full Tactile Motion & Selectable Click Particles**: 60fps hover-lift + click squish-rebound (`HoverPressMotion`), **6 user-selectable click particle effects** (`✦ 漫画星光` / `♥ 元气爱心` / `✿ 樱花花瓣` / `○ 蓝鲸泡泡` / `◆ 手账彩纸` / `✕ 关闭`) in Settings with instant live preview, and directional slide/fade transitions across every view switch.
+  - **4 Workspace Layout Presets**: Switch freely in Settings between **`经典四栏` (`balanced`)**, **`三栏精简` (`compact`)**, **`AI 娘在左侧` (`companion_left`)**, and **`顶栏周历宽屏` (`focus_wide`)**.
+  - **Full Tactile Motion & Selectable Click Particles**: 60fps hover-lift + click squish-rebound (`HoverPressMotion`), **6 click particle styles × 3 intensity levels (`少 / 中 / 多`)** in Settings with instant live preview, and directional slide/fade transitions across every view switch.
 - **Page 2 — AI Chat (`AI 对话`)**: Multimodal composer (Text + Voice + Image/Clipboard Paste/Drag-Drop), dynamic `{品牌} 助手` persona synced with the connected Agent, inline `ProposalDiffCard`s with **MACP Compliance Shields**, and 1-click Apply/Dismiss.
+- **Unified Normal Task Creation (`新建任务`)**: Merges **Single Task** and **Quick-Add (`文字 / 语音 / 拍照速建`)** inside the same regular task dialog — zero redundant top-bar wizards.
+- **Zero-Typing Local Agent Auto-Discovery (`Agent 中心`)**: Automatically detects locally installed **Claude Code**, **Codex**, **ChatGPT Desktop**, **Gemini / agy CLI**, and environment keys (e.g., `DEEPSEEK_API_KEY`) for **1-click Connect** or **1-click App Launch**, with manual API/Webhook configuration neatly collapsed under Advanced.
 - **Auxiliary Modals**:
-  - **3-Second First-Launch Taste Picker (`QuickWelcomeDialog`)**: Minimal 3-tap starter card (AI-chan + Standard/Chibi + primary focus) — no bloated tutorials, straight into the core calendar.
-  - **1–3 Min Fast Setup Wizard** (with live elapsed timer)
-  - **Settings Dialog** (Standard vs Q-Chibi toggle, all 10 ZipZipPipe AI-chans with front-layer `首页显示` switches, 6 click particle effects, custom PNG upload & calendar layout preferences)
-  - **Multi-Agent Hub & MACP Parity Benchmark Dialog** (10-brand 1-click presets + side-by-side Raw vs Constrained score comparison)
+  - **3-Second First-Launch Taste Picker (`QuickWelcomeDialog`)**: Minimal 3-tap starter card (AI-chan + Standard/Chibi + primary focus) — straight into the core calendar.
+  - **Settings Dialog** (Standard vs Q-Chibi toggle, all 10 ZipZipPipe AI-chans with front-layer `首页显示` switches, 6 click particle styles + `少 / 中 / 多` intensity, 4 workspace layout presets, custom PNG upload & focus rhythm)
 
-| 3-Second First-Launch Taste Picker | 1K Spacious Dual-Rail (`10%/80%/10%` Left Rail + HD DeepSeek) |
+| Local AI Auto-Discovery (`Claude Code / Codex / ChatGPT / Gemini / DeepSeek`) | Unified New Task + Quick-Add Tab |
 |---|---|
-| ![Quick Welcome](docs/screenshots/08_quick_welcome_v4.png) | ![1K HD Standard](docs/screenshots/09_1k_hd_standard_v4.png) |
+| ![Local Agent Auto-Discovery](docs/screenshots/15_agent_auto_discover_v5.png) | ![Unified New Task](docs/screenshots/14_new_task_quick_tab_v5.png) |
 
-| Settings: Standard vs Q-Chibi + Front-Layer Pins + Click FX | 2K Spacious (`248px` Q-Chibi + 4 Pinned AI-chans + Persona Lines) |
+| Settings: Particle Intensity (`少/中/多`) & Layout Presets | AI-chan on Left + Blush Expression + High FX Burst |
 |---|---|
-| ![Settings v4](docs/screenshots/10_settings_chibi_pins_fx_v4.png) | ![2K Chibi Gemini](docs/screenshots/11_2k_chibi_pinned4_v4.png) |
+| ![Settings v5](docs/screenshots/16_settings_intensity_layout_v5.png) | ![AI-chan Left Blush](docs/screenshots/17_companion_left_blush_v5.png) |
 
-| Agent Auto-Switch (`Claude 娘` + `一键告诉 Claude`) | 2K Q-Chibi Grok Persona + Hearts Click Particles |
+| Compact 3-Column Wide Calendar + Lightbulb Tilt Expression | Minimal 3-Second First-Launch Card |
 |---|---|
-| ![Claude Auto-Switch](docs/screenshots/04_agent_auto_claude_v3.png) | ![2K Chibi Grok Hearts](docs/screenshots/12_2k_grok_hearts_v4.png) |
+| ![Compact 3-Col Tilt](docs/screenshots/18_compact_3col_tilt_v5.png) | ![Welcome Clean](docs/screenshots/13_welcome_clean_v5.png) |
 
 ---
 

@@ -13,7 +13,7 @@ EnergyLevel = Literal["low", "medium", "high"]
 RiskFlag = Literal["none", "tight", "overdue", "conflict"]
 PetMood = Literal["calm", "focused", "cheering", "cozy_tired", "alert", "thinking"]
 QuickSignal = Literal["running_late", "low_energy", "urgent_dropin", "finished_early", "push_tomorrow", "push_later"]
-AgentProvider = Literal["builtin_reference", "mock_noisy_agent", "openai_compatible", "anthropic_compatible", "webhook_macp"]
+AgentProvider = Literal["builtin_reference", "mock_noisy_agent", "local_cli", "openai_compatible", "anthropic_compatible", "webhook_macp"]
 InputMode = Literal["text", "voice", "image", "quick_signal"]
 OpName = Literal["CREATE_TASK", "UPDATE_TASK", "RESCHEDULE_TASK", "SPLIT_TASK", "COMPLETE_TASK",
                  "DELETE_TASK", "SET_ENERGY_MODE", "FLAG_CONFLICT"]
@@ -104,7 +104,9 @@ class OnboardingRequest(Rhythm):
 
 
 ClickEffect = Literal["sparkle", "hearts", "petals", "bubbles", "confetti", "none"]
+ClickIntensity = Literal["low", "medium", "high"]
 AvatarStyle = Literal["standard", "chibi"]
+LayoutPreset = Literal["balanced", "compact", "companion_left", "focus_wide"]
 DEFAULT_PINNED_AVATARS = (
     "ai_deepseek", "ai_claude", "ai_chatgpt", "ai_gemini", "ai_grok",
     "ai_kimi", "ai_glm", "ai_qwen", "ai_doubao", "ai_minimax",
@@ -123,10 +125,12 @@ class UserPreferences(Rhythm):
     week_start: Literal["sunday", "monday"] = "sunday"
     calendar_orientation: Literal["vertical", "horizontal"] = "vertical"
     timetable_orientation: Literal["vertical", "horizontal"] = "vertical"
+    layout_preset: LayoutPreset = "balanced"
     avatar_id: Nonblank = "ai_deepseek"
     avatar_style: AvatarStyle = "standard"
     custom_avatar_path: str | None = None
     click_effect: ClickEffect = "sparkle"
+    click_effect_intensity: ClickIntensity = "medium"
     pinned_avatars: list[str] = Field(default_factory=lambda: list(DEFAULT_PINNED_AVATARS))
 
 
@@ -142,11 +146,17 @@ class PreferencesPatch(Model):
     week_start: Literal["sunday", "monday"] | None = None
     calendar_orientation: Literal["vertical", "horizontal"] | None = None
     timetable_orientation: Literal["vertical", "horizontal"] | None = None
+    layout_preset: LayoutPreset | None = None
     avatar_id: Nonblank | None = None
     avatar_style: AvatarStyle | None = None
     custom_avatar_path: str | None = None
     click_effect: ClickEffect | None = None
+    click_effect_intensity: ClickIntensity | None = None
     pinned_avatars: list[str] | None = None
+
+
+class ToolActionRequest(Model):
+    tool_id: Nonblank
 
 
 class SuggestedAction(Model):

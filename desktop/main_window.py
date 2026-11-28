@@ -31,6 +31,7 @@ from desktop.ui import (
     make_icon,
     set_active_avatar,
     set_active_click_effect,
+    set_active_click_intensity,
 )
 from desktop.ui.animations import AnimatedStackedWidget, ClickSparkleOverlay, install_motion
 from desktop.ui.pet_widget import avatar_call_name, detect_agent_persona, persona_whisper_text
@@ -204,10 +205,7 @@ class MoteMainWindow(QMainWindow):
 
         h_lay.addStretch(1)
 
-        # Right Action Pills
-        self._quick_start_btn = make_button("", "ChipButton", icon="bolt", icon_color=COLORS["brand"], icon_size=14)
-        self._quick_start_btn.clicked.connect(self.open_onboarding)
-
+        # Right Action Pills (速建已融入普通「新建任务」，顶栏更清爽)
         self._agents_btn = make_button("", "ChipButton", icon="shield", icon_color=COLORS["brand"], icon_size=14)
         self._agents_btn.clicked.connect(self.open_agent_hub)
 
@@ -233,7 +231,6 @@ class MoteMainWindow(QMainWindow):
         self._lang_btn.clicked.connect(self._toggle_language)
 
         for btn in (
-            self._quick_start_btn,
             self._agents_btn,
             self._settings_btn,
             self._undo_btn,
@@ -311,6 +308,7 @@ class MoteMainWindow(QMainWindow):
         self.task_page.task_push_later_clicked.connect(self._on_task_push_later)
         self.task_page.task_lock_clicked.connect(self._on_task_lock_toggle)
         self.task_page.task_create_requested.connect(self._on_task_create)
+        self.task_page.task_quick_batch_requested.connect(self._on_task_quick_batch)
         self.task_page.task_edit_requested.connect(self._on_task_edit)
         self.task_page.task_delete_requested.connect(self._on_task_delete)
         self.task_page.task_focus_requested.connect(self._on_task_focus)
@@ -430,7 +428,6 @@ class MoteMainWindow(QMainWindow):
         c_lbl = _tr("tab_chat", lang)
         self._tab_tasks_btn.setText(f"{t_lbl} ({open_cnt})" if open_cnt else t_lbl)
         self._tab_chat_btn.setText(f"{c_lbl} · {pending_cnt}" if pending_cnt else c_lbl)
-        self._quick_start_btn.setText(_tr("quick_start", lang))
         self._settings_btn.setText(_tr("settings", lang))
         self._undo_btn.setText(_tr("undo", lang))
         self._demo_btn.setText(_tr("demo", lang))
@@ -543,6 +540,7 @@ class MoteMainWindow(QMainWindow):
             style=self._preferences.get("avatar_style") or "standard",
         )
         set_active_click_effect(self._preferences.get("click_effect") or "sparkle")
+        set_active_click_intensity(self._preferences.get("click_effect_intensity") or "medium")
 
         self._undo_btn.setEnabled(self._can_undo)
         self.task_page.set_energy_mode(str(self._preferences.get("energy_mode") or "normal"))
@@ -628,6 +626,7 @@ class MoteMainWindow(QMainWindow):
                 style=prefs.get("avatar_style") or "standard",
             )
             set_active_click_effect(prefs.get("click_effect") or "sparkle")
+            set_active_click_intensity(prefs.get("click_effect_intensity") or "medium")
             self.task_page.set_preferences(prefs)
             self._sync_persona_from_agent(auto_switch_avatar=False)
             if res.get("pet"):
@@ -669,6 +668,56 @@ class MoteMainWindow(QMainWindow):
             self._refresh_all_state()
 
         self._run_api(lambda: self.api.create_task(clean), _done)
+
+    def _on_task_quick_batch(self, payload: dict[str, Any]) -> None:
+        """Quick-Add merged inside normal New Task dialog: extracts text/voice/photo and creates normal tasks."""
+        text = str(payload.get("text") or "").strip()
+        img_bytes = payload.get("image_bytes")
+        img_name = str(payload.get("image_filename") or "capture.png")
+        default_start = payload.get("default_start")
+
+        def _run() -> dict[str, Any]:
+            drafts: list[dict[str, Any]] = []
+            if img_bytes:
+                res = self.api.intake_image(img_name, bytes(img_bytes), hint=text, language=self._lang, auto_propose=False)
+                drafts = list(res.get("extracted_tasks") or [])
+            elif text:
+                res = self.api.intake_text(text, language=self._lang, auto_propose=False)
+                drafts = list(res.get("extracted_tasks") or [])
+            created_n = 0
+            for d in drafts:
+                title = str(d.get("title") or "").strip()
+                if not title:
+                    continue
+                self.api.create_task(
+                    {
+                        "title": title,
+                        "category": str(d.get("category") or "study"),
+                        "priority": str(d.get("priority") or "P2"),
+                        "scheduled_start": d.get("scheduled_start") or default_start,
+                        "deadline": d.get("deadline"),
+                        "estimated_minutes": max(5, int(d.get("estimated_minutes") or 45)),
+                        "energy_required": str(d.get("energy_required") or "medium"),
+                        "notes": str(d.get("notes") or ""),
+                        "locked": False,
+                        "source": "image" if img_bytes else "text",
+                    }
+                )
+                created_n += 1
+            return {"count": created_n, "boot": self.api.bootstrap()}
+
+        def _done(res: dict[str, Any]) -> None:
+            self._apply_bootstrap_payload(res["boot"])
+            self._mini_pet.trigger_bounce()
+            cnt = int(res.get("count") or 0)
+            msg = (
+                f"已速建并添加 {cnt} 项普通任务到日历！"
+                if self._lang == "zh"
+                else f"Quick-added {cnt} task(s) to your calendar!"
+            )
+            self.show_toast(msg)
+
+        self._run_api(_run, _done, thinking_pet=True)
 
     def _on_task_edit(self, task_id: str, payload: dict[str, Any]) -> None:
         def _done(_task: dict[str, Any]) -> None:
@@ -774,7 +823,7 @@ class MoteMainWindow(QMainWindow):
         kind = str(action.get("action_type") or "")
         payload = action.get("payload") or {}
         if kind in ("intake", "start_onboarding"):
-            self.open_onboarding()
+            self.task_page.open_quick_add()
         elif kind == "focus_next":
             task_id = payload.get("task_id")
             if task_id:
@@ -1038,6 +1087,7 @@ class MoteMainWindow(QMainWindow):
         dlg = AgentHubDialog(lang=self._lang, parent=self)
         self._agent_dlg = dlg
         dlg.set_agents(self._agents)
+        self._run_api(self.api.discover_agents, self._on_agents_discovered, set_busy=False)
         if self._protocol_spec:
             dlg.set_protocol_spec(self._protocol_spec)
         else:
@@ -1048,8 +1098,34 @@ class MoteMainWindow(QMainWindow):
         dlg.agent_benchmark_requested.connect(self._on_agent_benchmark)
         dlg.agent_create_requested.connect(self._on_agent_create)
         dlg.agent_delete_requested.connect(self._on_agent_delete)
+        dlg.agent_quick_connect_requested.connect(self._on_agent_quick_connect)
+        dlg.agent_launch_requested.connect(self._on_agent_launch)
         dlg.exec()
         self._agent_dlg = None
+
+    def _on_agents_discovered(self, data: dict[str, Any]) -> None:
+        if self._agent_dlg:
+            self._agent_dlg.set_discovered_tools(list(data.get("tools") or []))
+
+    def _on_agent_quick_connect(self, tool_id: str) -> None:
+        def _done(res: dict[str, Any]) -> None:
+            self._manual_persona_override = None
+            self._sync_agents(res.get("agents") or [], auto_switch_avatar=True)
+            ag = res.get("agent") or self._active_agent()
+            if ag:
+                self.show_toast(_tr("toast_agent_active", self._lang, name=ag.get("name", tool_id)))
+
+        self._run_api(lambda: self.api.quick_connect_agent(tool_id), _done)
+
+    def _on_agent_launch(self, tool_id: str) -> None:
+        def _done(res: dict[str, Any]) -> None:
+            if res.get("launched"):
+                nm = str(res.get("name") or tool_id)
+                self.show_toast(f"正在打开 {nm}…" if self._lang == "zh" else f"Opening {nm}…")
+            else:
+                self.show_toast(str(res.get("detail") or "Launch failed"), tone="danger")
+
+        self._run_api(lambda: self.api.launch_local_agent(tool_id), _done, set_busy=False)
 
     def _on_protocol_loaded(self, spec: dict[str, Any]) -> None:
         self._protocol_spec = spec

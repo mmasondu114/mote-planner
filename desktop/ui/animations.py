@@ -146,8 +146,15 @@ CLICK_EFFECT_CATALOG: list[dict] = [
     {"id": "confetti", "zh": "◆ 手账彩纸", "en": "◆ Pastel Confetti"},
     {"id": "none", "zh": "✕ 关闭特效", "en": "✕ Off"},
 ]
+CLICK_INTENSITY_CATALOG: list[dict] = [
+    {"id": "low", "zh": "少（轻盈克制）", "en": "Low (Subtle)"},
+    {"id": "medium", "zh": "中（推荐默认）", "en": "Medium (Balanced)"},
+    {"id": "high", "zh": "多（华丽爆发）", "en": "High (Burst)"},
+]
 _VALID_CLICK_EFFECTS = {item["id"] for item in CLICK_EFFECT_CATALOG}
+_VALID_INTENSITIES = {item["id"] for item in CLICK_INTENSITY_CATALOG}
 _ACTIVE_CLICK_EFFECT: str = "sparkle"
+_ACTIVE_CLICK_INTENSITY: str = "medium"
 
 
 def active_click_effect() -> str:
@@ -158,6 +165,16 @@ def set_active_click_effect(effect_id: str | None) -> None:
     global _ACTIVE_CLICK_EFFECT
     eid = str(effect_id or "sparkle").strip().lower()
     _ACTIVE_CLICK_EFFECT = eid if eid in _VALID_CLICK_EFFECTS else "sparkle"
+
+
+def active_click_intensity() -> str:
+    return _ACTIVE_CLICK_INTENSITY
+
+
+def set_active_click_intensity(intensity: str | None) -> None:
+    global _ACTIVE_CLICK_INTENSITY
+    iv = str(intensity or "medium").strip().lower()
+    _ACTIVE_CLICK_INTENSITY = iv if iv in _VALID_INTENSITIES else "medium"
 
 
 class ClickSparkleOverlay(QWidget):
@@ -171,10 +188,16 @@ class ClickSparkleOverlay(QWidget):
         "confetti": ("#FF5E7E", "#FFD84D", "#2EB897", "#4B9EFF", "#8B6EFF", "#FF9838"),
     }
 
-    def __init__(self, host_window: QWidget, effect_override: str | None = None) -> None:
+    def __init__(
+        self,
+        host_window: QWidget,
+        effect_override: str | None = None,
+        intensity_override: str | None = None,
+    ) -> None:
         super().__init__(host_window)
         self._host = host_window
         self._effect_override = effect_override
+        self._intensity_override = intensity_override
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -201,16 +224,41 @@ class ClickSparkleOverlay(QWidget):
     def set_effect_style(self, style: str | None) -> None:
         self._effect_override = style
 
-    def spawn_at(self, local_pos: QPoint, style: str | None = None) -> None:
+    def intensity_level(self) -> str:
+        return self._intensity_override if self._intensity_override is not None else _ACTIVE_CLICK_INTENSITY
+
+    def set_intensity_level(self, level: str | None) -> None:
+        self._intensity_override = level
+
+    def spawn_at(self, local_pos: QPoint, style: str | None = None, intensity: str | None = None) -> None:
         kind = style or self.effect_style()
         if kind == "none":
             return
         if kind not in self._PALETTES:
             kind = "sparkle"
+        lvl = intensity or self.intensity_level()
+        if lvl not in _VALID_INTENSITIES:
+            lvl = "medium"
         pal = self._PALETTES[kind]
         t0 = self._clock.elapsed() / 1000.0
         color = self._rng.choice(pal)
-        count = {"sparkle": 5, "hearts": 6, "petals": 6, "bubbles": 7, "confetti": 8}.get(kind, 5)
+        base_cnt = {"sparkle": 5, "hearts": 6, "petals": 6, "bubbles": 7, "confetti": 8}.get(kind, 5)
+        if lvl == "low":
+            count = 3
+            dist_lo, dist_hi = 13.0, 22.0
+            sz_lo, sz_hi = 3.2, 4.8
+            ring_max, alpha_mul = 15.0, 0.58
+        elif lvl == "high":
+            count = min(14, base_cnt * 2)
+            dist_lo, dist_hi = 22.0, 48.0
+            sz_lo, sz_hi = 4.6, 7.8
+            ring_max, alpha_mul = 32.0, 0.95
+        else:
+            count = base_cnt
+            dist_lo, dist_hi = 18.0, 34.0
+            sz_lo, sz_hi = 4.0, 6.6
+            ring_max, alpha_mul = 22.0, 0.78
+
         particles = []
         base_ang = self._rng.uniform(0, math.tau)
         for i in range(count):
@@ -218,8 +266,8 @@ class ClickSparkleOverlay(QWidget):
             particles.append(
                 {
                     "ang": ang,
-                    "dist": self._rng.uniform(18.0, 34.0),
-                    "size": self._rng.uniform(4.0, 6.8),
+                    "dist": self._rng.uniform(dist_lo, dist_hi),
+                    "size": self._rng.uniform(sz_lo, sz_hi),
                     "color": self._rng.choice(pal),
                     "spin": self._rng.uniform(-180.0, 180.0),
                     "rot0": self._rng.uniform(0.0, 360.0),
@@ -229,10 +277,13 @@ class ClickSparkleOverlay(QWidget):
         self._bursts.append(
             {
                 "kind": kind,
+                "lvl": lvl,
                 "x": float(local_pos.x()),
                 "y": float(local_pos.y()),
                 "t0": t0,
-                "life": 0.42 if kind in ("petals", "bubbles", "hearts") else 0.36,
+                "life": 0.46 if lvl == "high" else (0.30 if lvl == "low" else 0.38),
+                "ring_max": ring_max,
+                "alpha_mul": alpha_mul,
                 "color": color,
                 "particles": particles,
             }
@@ -279,13 +330,18 @@ class ClickSparkleOverlay(QWidget):
             eased = 1.0 - (1.0 - u) ** 3
             alpha = max(0.0, 1.0 - u)
 
-            # Expanding 2D comic ring
-            ring_r = 4.0 + eased * 22.0
+            # Expanding 2D comic ring (+ second echo ring on 'high' intensity!)
+            ring_r = 4.0 + eased * b.get("ring_max", 22.0)
             c = QColor(b["color"])
-            c.setAlphaF(alpha * 0.78)
+            c.setAlphaF(alpha * b.get("alpha_mul", 0.78))
             p.setPen(QPen(c, max(1.2, 2.6 * (1.0 - u))))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawEllipse(QPointF(b["x"], b["y"]), ring_r, ring_r)
+            if b.get("lvl") == "high":
+                c2 = QColor(b["color"])
+                c2.setAlphaF(alpha * 0.45)
+                p.setPen(QPen(c2, 1.5))
+                p.drawEllipse(QPointF(b["x"], b["y"]), ring_r * 0.62, ring_r * 0.62)
 
             for pt in b["particles"]:
                 sx = b["x"] + math.cos(pt["ang"]) * pt["dist"] * eased
@@ -429,8 +485,11 @@ class AnimatedStackedWidget(QStackedWidget):
 
 __all__ = [
     "CLICK_EFFECT_CATALOG",
+    "CLICK_INTENSITY_CATALOG",
     "active_click_effect",
     "set_active_click_effect",
+    "active_click_intensity",
+    "set_active_click_intensity",
     "HoverPressMotion",
     "install_motion",
     "ClickSparkleOverlay",

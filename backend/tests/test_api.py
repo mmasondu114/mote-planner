@@ -182,7 +182,8 @@ def test_quick_preview_apply_exact_undo(client, signal):
     elif signal == "push_later":
         assert stamp(new[target["id"]]["scheduled_start"]) > stamp(target["scheduled_start"])
     else:
-        assert stamp(new[target["id"]]["scheduled_start"]).date() == datetime.now().astimezone().date() + timedelta(days=1)
+        expected_day = max(datetime.now().astimezone().date(), stamp(target["scheduled_start"]).date()) + timedelta(days=1)
+        assert stamp(new[target["id"]]["scheduled_start"]).date() == expected_day
     assert post(client, url + "/apply") == after
     restored = post(client, "schedule/undo")
     assert restored["undone"] and not restored["can_undo"] and restored["tasks"] == initial["tasks"]

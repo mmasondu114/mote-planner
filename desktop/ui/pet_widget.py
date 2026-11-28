@@ -45,7 +45,7 @@ AVATAR_CATALOG: list[dict] = [
         "name_zh": "ChatGPT 娘", "name_en": "ChatGPT-tan",
         "tag_zh": "ZipZipPipe · 白龙前辈", "tag_en": "ZipZipPipe · White Dragon",
         "accent": "#2EB897", "soft_bg": "#E8FBF4", "filename": "ai_chatgpt.png",
-        "keywords": ("chatgpt", "openai", "gpt", "astra", "o1", "o3", "o4"),
+        "keywords": ("chatgpt", "openai", "codex", "gpt", "astra", "o1", "o3", "o4"),
     },
     {
         "id": "ai_gemini", "call_zh": "Gemini", "call_en": "Gemini",
@@ -474,6 +474,11 @@ class MotePetWidget(QWidget):
         self._sq = 0.0
         self._sq_v = 0.0
         self._jump_t = -1.0
+        self._action_kind = ""
+        self._action_t = -1.0
+        self._action_dur = 0.9
+        self._next_idle_action = self._rng.uniform(6.5, 10.5)
+        self._pat_cycle = 0
         self._particles: list[dict] = []
         self._next_ambient = 0.6
 
@@ -533,11 +538,41 @@ class MotePetWidget(QWidget):
         self.update()
 
     def trigger_bounce(self) -> None:
-        """Click-to-pat: spring squash & stretch hop with floating cute hearts and ✦ sparkles."""
-        self._sq = 0.14
-        self._sq_v = -2.2
-        self._jump_t = 0.0
-        self._burst(4 if self._size_mode == "mini" else 9, hearts=True)
+        """Click-to-pat: alternates cute differential expression & body actions with hearts/sparkles."""
+        seq = ("shy_blush", "happy_hop", "cheer_wiggle", "head_tilt")
+        act = seq[self._pat_cycle % len(seq)]
+        self._pat_cycle += 1
+        self.play_action(act)
+
+    def play_action(self, action: str) -> None:
+        """Trigger a named 2D differential expression & body motion action on the AI-chan."""
+        kind = str(action or "shy_blush")
+        self._action_kind = kind
+        self._action_t = 0.0
+        self._action_dur = {
+            "shy_blush": 1.45,
+            "happy_hop": 1.15,
+            "cheer_wiggle": 1.35,
+            "head_tilt": 1.40,
+            "sleepy_nod": 1.55,
+            "shock_shake": 1.05,
+        }.get(kind, 1.2)
+        if kind in ("happy_hop", "cheer_wiggle", "shy_blush"):
+            self._sq = 0.14
+            self._sq_v = -2.3
+            self._jump_t = 0.0
+            self._burst(4 if self._size_mode == "mini" else 9, hearts=(kind != "happy_hop"))
+        elif kind == "head_tilt":
+            self._sq = 0.06
+            self._sq_v = -1.1
+            self._burst(3 if self._size_mode == "mini" else 5, hearts=False)
+        elif kind == "shock_shake":
+            self._sq = -0.10
+            self._sq_v = 1.8
+            self._jump_t = 0.0
+        elif kind == "sleepy_nod":
+            self._sq = 0.08
+            self._sq_v = 0.4
         self.update()
 
     def set_animated(self, animated: bool) -> None:
@@ -582,6 +617,10 @@ class MotePetWidget(QWidget):
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.RightButton and self.rect().contains(event.position().toPoint()):
+            self.play_action(self._rng.choice(("head_tilt", "happy_hop", "cheer_wiggle", "sleepy_nod")))
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton and self._pressed:
             self._pressed = False
             if self.rect().contains(event.position().toPoint()):
@@ -661,6 +700,21 @@ class MotePetWidget(QWidget):
             if self._jump_t >= _JUMP:
                 self._jump_t = -1.0
                 self._sq_v += 2.2  # landing squash
+
+        if self._action_t >= 0:
+            self._action_t += dt
+            if self._action_t >= self._action_dur:
+                self._action_t = -1.0
+                self._action_kind = ""
+        elif self._size_mode == "stage" and now >= self._next_idle_action:
+            idle_pool = {
+                "cozy_tired": ("sleepy_nod",),
+                "alert": ("shock_shake", "head_tilt"),
+                "cheering": ("happy_hop", "cheer_wiggle"),
+                "thinking": ("head_tilt",),
+            }.get(self._mood, ("head_tilt", "happy_hop", "cheer_wiggle"))
+            self.play_action(self._rng.choice(idle_pool))
+            self._next_idle_action = now + self._rng.uniform(7.5, 12.0)
 
         if self._size_mode != "mini" and now >= self._next_ambient:
             self._ambient()
@@ -776,13 +830,56 @@ class MotePetWidget(QWidget):
         pm = self._scaled_pixmap(pix_h_logical)
         dpr = pm.devicePixelRatio()
         pw, ph = pm.width() / dpr, pm.height() / dpr
-        fx, _fy, _fr = _face_geometry(self._avatar_id, self._pix)
+        fx, fy, fr = _face_geometry(self._avatar_id, self._pix)
         face_x_frac = fx / max(1, self._pix.width())
-        bob = -amp * bob_mul * (0.5 + 0.5 * math.sin(self._bob)) - self._hover * 2.0 + jump * h * 0.06
+        face_y_frac = fy / max(1, self._pix.height())
+        face_r_frac = fr / max(1, self._pix.height())
+
+        # Differential body motion choreography (tilt, wiggle, double-hop, sleepy nod, alert tremble)
+        tilt_deg = 0.0
+        extra_dx = 0.0
+        extra_dy = 0.0
+        if self._mood == "calm":
+            tilt_deg += math.sin(self._now * 1.45) * 2.2
+        elif self._mood == "focused":
+            tilt_deg -= 2.4
+        elif self._mood == "cheering":
+            tilt_deg += math.sin(self._now * 5.2) * 4.8
+            extra_dy -= abs(math.sin(self._now * 5.2)) * h * 0.018
+        elif self._mood == "cozy_tired":
+            tilt_deg += math.sin(self._now * 0.9) * 3.6 - 2.0
+            extra_dy += h * 0.018
+        elif self._mood == "alert":
+            extra_dx += math.sin(self._now * 34.0) * 1.5
+            tilt_deg += math.sin(self._now * 17.0) * 1.8
+        elif self._mood == "thinking":
+            tilt_deg += 4.5 * (0.5 + 0.5 * math.sin(self._now * 1.6))
+
+        if self._action_t >= 0 and self._action_dur > 0:
+            au = min(1.0, self._action_t / self._action_dur)
+            env = math.sin(math.pi * au)
+            if self._action_kind == "shy_blush":
+                tilt_deg -= 6.5 * env
+            elif self._action_kind == "happy_hop":
+                extra_dy -= abs(math.sin(au * math.pi * 2.0)) * h * 0.045
+                tilt_deg += math.sin(au * math.pi * 4.0) * 6.0 * env
+            elif self._action_kind == "cheer_wiggle":
+                tilt_deg += math.sin(au * math.pi * 5.0) * 7.2 * env
+                extra_dy -= abs(math.sin(au * math.pi * 2.5)) * h * 0.025
+            elif self._action_kind == "head_tilt":
+                tilt_deg += 8.8 * env
+            elif self._action_kind == "sleepy_nod":
+                extra_dy += h * 0.028 * env
+                tilt_deg -= 5.2 * env
+            elif self._action_kind == "shock_shake":
+                extra_dx += math.sin(au * math.pi * 14.0) * 3.8 * (1.0 - au)
+                tilt_deg += math.sin(au * math.pi * 10.0) * 3.2 * (1.0 - au)
+
+        bob = -amp * bob_mul * (0.5 + 0.5 * math.sin(self._bob)) - self._hover * 2.0 + jump * h * 0.06 + extra_dy
         top = h * 0.035 + amp * 0.5 + bob
         if visible >= 1.0:
             top = (cy + R) - ph + R * 0.06 + bob
-        x = cx - face_x_frac * pw
+        x = cx - face_x_frac * pw + extra_dx
         bsx = 1 + 0.010 * breath + sq * 0.7
         bsy = 1 + 0.016 * breath - sq
         anchor = QPointF(cx, cy + R)
@@ -796,9 +893,19 @@ class MotePetWidget(QWidget):
         p.save()
         p.setClipPath(clip)
         p.translate(anchor)
+        p.rotate(tilt_deg)
         p.scale(bsx, bsy)
         p.translate(-anchor.x(), -anchor.y())
         p.drawPixmap(QPointF(x, top), pm)
+
+        # ---- Differential 2D manga expression overlays right on her face!
+        if self._size_mode != "mini":
+            self._paint_expression_overlay(
+                p,
+                x + face_x_frac * pw,
+                top + face_y_frac * ph,
+                max(10.0, face_r_frac * ph),
+            )
         p.restore()
 
         # crisp lower arc redrawn over the character body (sticker cut line)
@@ -850,6 +957,96 @@ class MotePetWidget(QWidget):
         size = int(r * 1.15)
         pm = icon_pixmap(pal.get("icon", "sparkle"), pal["accent"], size)
         p.drawPixmap(QRectF(x - size / 2, y - size / 2, size, size), pm, QRectF(pm.rect()))
+        p.restore()
+
+    def _paint_expression_overlay(self, p: QPainter, face_x: float, face_y: float, face_r: float) -> None:
+        """Crisp 2D anime differential expressions (blush ///, sweatdrop, shock lines, notes, lightbulb)."""
+        t = self._now
+        act = self._action_kind if self._action_t >= 0 else ""
+        blush_on = (act in ("shy_blush", "happy_hop", "cheer_wiggle")) or (self._mood == "cheering")
+        sweat_on = (act in ("sleepy_nod", "shock_shake")) or (self._mood in ("cozy_tired", "alert"))
+        shock_on = (act == "shock_shake") or (self._mood == "alert")
+        notes_on = (act in ("happy_hop", "cheer_wiggle")) or (self._mood == "cheering")
+        bulb_on = (act == "head_tilt")
+
+        p.save()
+        # 1. Twin pink anime cheek blushes (soft oval + crisp /// manga hatch lines)
+        if blush_on:
+            alpha = 0.85 if act == "shy_blush" else 0.58
+            for side in (-1.0, 1.0):
+                bx = face_x + side * face_r * 0.46
+                by = face_y + face_r * 0.22
+                rw, rh = face_r * 0.22, face_r * 0.11
+                pink = QColor("#FF6E91")
+                pink.setAlphaF(alpha * 0.48)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(pink)
+                p.drawEllipse(QPointF(bx, by), rw, rh)
+                stroke = QColor("#FF4778")
+                stroke.setAlphaF(alpha * 0.85)
+                p.setPen(QPen(stroke, max(1.1, face_r * 0.045), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                for k in (-1, 0, 1):
+                    ox = bx + k * rw * 0.42
+                    p.drawLine(QPointF(ox - rw * 0.14, by + rh * 0.55), QPointF(ox + rw * 0.14, by - rh * 0.55))
+
+        # 2. Classic 2D manga blue sweatdrop near temple
+        if sweat_on:
+            sx = face_x + face_r * 0.78
+            sy = face_y - face_r * 0.22 + math.sin(t * 4.5) * 1.6
+            dr = max(4.2, face_r * 0.20)
+            drop = QPainterPath()
+            drop.moveTo(sx, sy - dr * 1.15)
+            drop.cubicTo(sx + dr * 0.9, sy, sx + dr * 0.85, sy + dr, sx, sy + dr)
+            drop.cubicTo(sx - dr * 0.85, sy + dr, sx - dr * 0.9, sy, sx, sy - dr * 1.15)
+            p.setPen(QPen(QColor("#2D4F85"), 1.3))
+            p.setBrush(QColor("#82D4FF"))
+            p.drawPath(drop)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, 230))
+            p.drawEllipse(QPointF(sx - dr * 0.22, sy + dr * 0.22), dr * 0.22, dr * 0.28)
+
+        # 3. Manga shock vibration lines (( )) flanking head
+        if shock_on:
+            p.setPen(QPen(QColor(COLORS["coral"]), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for side in (-1.0, 1.0):
+                for ring_i in (0, 1):
+                    rad = face_r * (1.02 + ring_i * 0.18)
+                    rect = QRectF(face_x - rad, face_y - rad * 0.65, rad * 2, rad * 1.3)
+                    start_deg = 152 if side < 0 else -28
+                    p.drawArc(rect, start_deg * 16, 56 * 16)
+
+        # 4. Bouncing manga ♪ ♫ music notes when cheering / happy
+        if notes_on:
+            f = QFont(self.font())
+            f.setBold(True)
+            f.setPixelSize(max(11, int(face_r * 0.42)))
+            p.setFont(f)
+            for idx, (sym, ox, oy, col) in enumerate((
+                ("♪", -face_r * 0.98, -face_r * 0.55, "#FF5E7E"),
+                ("♫", face_r * 0.82, -face_r * 0.72, "#2EB897"),
+            )):
+                dy = math.sin(t * 6.0 + idx * 1.8) * 3.0
+                p.setPen(QColor(col))
+                p.drawText(QPointF(face_x + ox, face_y + oy + dy), sym)
+
+        # 5. Curious manga lightbulb pop on head-tilt
+        if bulb_on:
+            lx = face_x + face_r * 0.82
+            ly = face_y - face_r * 0.92
+            lr = max(5.5, face_r * 0.22)
+            p.setPen(QPen(QColor(COLORS["line"]), 1.4))
+            p.setBrush(QColor(COLORS["lemon"]))
+            p.drawEllipse(QPointF(lx, ly), lr, lr)
+            p.setBrush(QColor("#CBD5E1"))
+            p.drawRoundedRect(QRectF(lx - lr * 0.45, ly + lr * 0.75, lr * 0.9, lr * 0.45), 1.5, 1.5)
+            p.setPen(QPen(QColor("#FFB800"), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            for ang in (-135, -90, -45):
+                rad_a = math.radians(ang)
+                p.drawLine(
+                    QPointF(lx + math.cos(rad_a) * lr * 1.3, ly + math.sin(rad_a) * lr * 1.3),
+                    QPointF(lx + math.cos(rad_a) * lr * 1.85, ly + math.sin(rad_a) * lr * 1.85),
+                )
         p.restore()
 
     def _paint_mood_extras(self, p: QPainter, cx: float, cy: float, R: float) -> None:

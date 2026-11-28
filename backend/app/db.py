@@ -159,9 +159,9 @@ def planning_signature(task_list, prefs):
     # Agent selection, onboarding timing, and UI layout/avatar prefs do not alter a reviewed schedule.
     rhythm = prefs.model_dump(exclude={
         "active_agent_id", "onboarding_seconds", "onboarding_completed",
-        "week_start", "calendar_orientation", "timetable_orientation",
+        "week_start", "calendar_orientation", "timetable_orientation", "layout_preset",
         "avatar_id", "avatar_style", "custom_avatar_path",
-        "click_effect", "pinned_avatars",
+        "click_effect", "click_effect_intensity", "pinned_avatars",
     })
     payload = [[task.model_dump(mode="json") for task in task_list], rhythm]
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()

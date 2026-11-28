@@ -129,20 +129,6 @@ class QuickWelcomeDialog(QDialog):
             grid.addWidget(card, idx // 3, idx % 3)
         root.addLayout(grid)
 
-        # Live community persona greeting bubble!
-        bubble = QFrame(self)
-        bubble.setStyleSheet(
-            f"QFrame {{ background: {COLORS['surface']}; border: 1.8px solid {COLORS['line']}; border-radius: 12px; }}"
-            "QLabel { border: none; background: transparent; }"
-        )
-        bl = QVBoxLayout(bubble)
-        bl.setContentsMargins(12, 8, 12, 8)
-        self._quote = QLabel("", bubble)
-        self._quote.setWordWrap(True)
-        self._quote.setStyleSheet(f"color: {COLORS['ink']}; font-size: 12px; font-weight: 700;")
-        bl.addWidget(self._quote)
-        root.addWidget(bubble)
-
         # 2. Standard vs Q-Chibi Style
         root.addWidget(make_label("2. 喜欢哪种画风？" if self._lang == "zh" else "2. Preferred style?", "H3"))
         st_row = QHBoxLayout()
@@ -223,10 +209,6 @@ class QuickWelcomeDialog(QDialog):
             self._style_choice_btn(btn, key == self._style)
         for idx, btn in enumerate(self._goal_btns):
             self._style_choice_btn(btn, idx == self._goal_idx)
-        meta = avatar_meta(self._avatar_id)
-        name = meta["name_en"] if self._lang == "en" else meta["name_zh"]
-        line = persona_whisper_text(self._avatar_id, "thinking", self._lang)
-        self._quote.setText(f"{name}：「{line}」")
 
     def _on_skip(self) -> None:
         self.completed.emit({"onboarding_completed": True})

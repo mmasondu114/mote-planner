@@ -166,3 +166,34 @@ def test_community_personas_and_v4_preferences_preserve_planning_signature():
                 assert zh and en
     finally:
         database.close()
+
+
+def test_local_agent_discovery_quick_connect_and_v5_prefs():
+    from fastapi.testclient import TestClient
+    from backend.app.main import create_app
+
+    client = TestClient(create_app(":memory:"))
+    try:
+        disc = client.get("/api/agents/discover")
+        assert disc.status_code == 200
+        tools = disc.json()["tools"]
+        tool_ids = {t["tool_id"] for t in tools}
+        assert {"claude_code", "codex", "chatgpt", "gemini", "deepseek"}.issubset(tool_ids)
+
+        qc = client.post("/api/agents/quick-connect", json={"tool_id": "codex"})
+        assert qc.status_code == 200
+        data = qc.json()
+        assert data["active_agent_id"] == "agent_local_codex"
+        assert any(a["id"] == "agent_local_codex" and a["is_active"] for a in data["agents"])
+
+        # v5 click intensity & layout preset preferences persist cleanly
+        patch = client.patch(
+            "/api/preferences",
+            json={"click_effect_intensity": "high", "layout_preset": "companion_left"},
+        )
+        assert patch.status_code == 200
+        prefs = patch.json()["preferences"]
+        assert prefs["click_effect_intensity"] == "high"
+        assert prefs["layout_preset"] == "companion_left"
+    finally:
+        client.close()
