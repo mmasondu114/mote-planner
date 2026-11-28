@@ -1,0 +1,235 @@
+"""SQLite unit of work. JSON columns store the same typed documents as MACP."""
+
+import hashlib
+import json
+import os
+import sqlite3
+from contextlib import contextmanager
+from datetime import timedelta
+from pathlib import Path
+from threading import Lock
+
+from .schemas import AgentConfig, ChatMessage, ScheduleProposal, Task, UserPreferences, local_now, new_id
+
+
+DEFAULT_PATH = Path(__file__).resolve().parents[1] / "data" / "mote_planner.db"
+
+TABLES = """
+CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS preferences (id INTEGER PRIMARY KEY CHECK (id=1), data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, data TEXT NOT NULL, api_key TEXT);
+CREATE TABLE IF NOT EXISTS proposals (
+    id TEXT PRIMARY KEY, data TEXT NOT NULL, baseline TEXT NOT NULL, source TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY, data TEXT NOT NULL, proposal_id TEXT REFERENCES proposals(id)
+);
+CREATE TABLE IF NOT EXISTS snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, proposal_id TEXT NOT NULL REFERENCES proposals(id),
+    tasks_json TEXT NOT NULL, preferences_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pet_meta (id INTEGER PRIMARY KEY CHECK (id=1), data TEXT NOT NULL);
+"""
+
+
+class MissingRecord(LookupError):
+    pass
+
+
+class StateChanged(ValueError):
+    pass
+
+
+class Database:
+    def __init__(self, path=None):
+        self.path = str(path or os.environ.get("MOTE_DB_PATH") or DEFAULT_PATH)
+        self.memory = self.path == ":memory:"
+        if self.memory:
+            self.path = f"file:{new_id('mote')}?mode=memory&cache=shared"
+        self._keeper = None
+        self._initialized = False
+        self._lock = Lock()
+
+    def connect(self):
+        conn = sqlite3.connect(self.path, timeout=10, isolation_level=None, uri=self.memory,
+                               check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    def initialize(self):
+        with self._lock:
+            if self._initialized:
+                return
+            if not self.memory:
+                Path(self.path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+            conn = self.connect()
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.executescript(TABLES)
+                conn.execute("BEGIN IMMEDIATE")
+                if not conn.execute("SELECT 1 FROM preferences").fetchone():
+                    seed(conn, "realistic_week")
+                conn.commit()
+                self._initialized = True
+            finally:
+                if self.memory and self._initialized:
+                    self._keeper = conn
+                else:
+                    conn.close()
+
+    @contextmanager
+    def transaction(self, *, write=False):
+        self.initialize()
+        conn = self.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield conn
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def close(self):
+        with self._lock:
+            if self._keeper is not None:
+                self._keeper.close()
+                self._keeper = None
+            self._initialized = False
+
+
+def tasks(conn):
+    return [Task.model_validate_json(row[0]) for row in conn.execute("SELECT data FROM tasks ORDER BY rowid")]
+
+
+def get_task(conn, task_id):
+    row = conn.execute("SELECT data FROM tasks WHERE id=?", (task_id,)).fetchone()
+    if not row:
+        raise MissingRecord("Task not found")
+    return Task.model_validate_json(row[0])
+
+
+def put_task(conn, task):
+    conn.execute("INSERT INTO tasks VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+                 (task.id, task.model_dump_json()))
+
+
+def preferences(conn):
+    return UserPreferences.model_validate_json(conn.execute("SELECT data FROM preferences WHERE id=1").fetchone()[0])
+
+
+def put_preferences(conn, prefs):
+    conn.execute("INSERT OR REPLACE INTO preferences VALUES (1, ?)", (prefs.model_dump_json(),))
+
+
+def pet_meta(conn):
+    return json.loads(conn.execute("SELECT data FROM pet_meta WHERE id=1").fetchone()[0])
+
+
+def put_pet_meta(conn, values):
+    conn.execute("INSERT OR REPLACE INTO pet_meta VALUES (1, ?)", (json.dumps(values),))
+
+
+def agent_with_key(conn, agent_id=None):
+    active = preferences(conn).active_agent_id
+    row = conn.execute("SELECT data,api_key FROM agents WHERE id=?", (agent_id or active,)).fetchone()
+    if not row:
+        raise MissingRecord("Agent not found")
+    agent = AgentConfig.model_validate_json(row["data"])
+    return agent.model_copy(update={"is_active": agent.id == active, "has_api_key": bool(row["api_key"])}), row["api_key"]
+
+
+def agents(conn):
+    active = preferences(conn).active_agent_id
+    configs = []
+    for row in conn.execute("SELECT data,api_key FROM agents ORDER BY rowid"):
+        agent = AgentConfig.model_validate_json(row["data"])
+        configs.append(agent.model_copy(update={"is_active": agent.id == active, "has_api_key": bool(row["api_key"])}))
+    return configs
+
+
+def put_agent(conn, agent, key):
+    conn.execute("""INSERT INTO agents VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET
+                    data=excluded.data, api_key=excluded.api_key""", (agent.id, agent.model_dump_json(), key))
+
+
+def planning_signature(task_list, prefs):
+    # Agent selection and onboarding timing have no effect on a reviewed schedule.
+    rhythm = prefs.model_dump(exclude={"active_agent_id", "onboarding_seconds", "onboarding_completed"})
+    payload = [[task.model_dump(mode="json") for task in task_list], rhythm]
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def get_proposal(conn, proposal_id):
+    row = conn.execute("SELECT data FROM proposals WHERE id=?", (proposal_id,)).fetchone()
+    if not row:
+        raise MissingRecord("Proposal not found")
+    return ScheduleProposal.model_validate_json(row[0])
+
+
+def put_proposal(conn, proposal, baseline="", source="text"):
+    document = proposal.model_dump(mode="json")
+    # Omission means "leave unchanged"; explicit null can clear a proposed slot.
+    document["operations"] = [op.model_dump(mode="json", exclude_unset=True) for op in proposal.operations]
+    conn.execute("""INSERT INTO proposals VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data""",
+                 (proposal.id, json.dumps(document), baseline, source))
+
+
+def put_message(conn, message):
+    conn.execute("INSERT INTO messages VALUES (?,?,?)", (message.id, message.model_dump_json(exclude={"proposal"}),
+                 message.proposal.id if message.proposal else None))
+
+
+def messages(conn):
+    rows = conn.execute("""SELECT m.data, p.data FROM messages m
+                          LEFT JOIN proposals p ON p.id=m.proposal_id ORDER BY m.rowid""")
+    return [ChatMessage.model_validate_json(row[0]).model_copy(update={
+        "proposal": ScheduleProposal.model_validate_json(row[1]) if row[1] else None}) for row in rows]
+
+
+def can_undo(conn):
+    return bool(conn.execute("SELECT 1 FROM snapshots LIMIT 1").fetchone())
+
+
+def seed(conn, mode):
+    for table in ("messages", "snapshots", "proposals", "tasks", "preferences", "agents", "pet_meta"):
+        conn.execute(f"DELETE FROM {table}")
+    realistic = mode == "realistic_week"
+    prefs = UserPreferences(onboarding_completed=realistic)
+    put_preferences(conn, prefs)
+    put_agent(conn, AgentConfig(id="agent_builtin", name="Mote Reference Planner", provider="builtin_reference",
+                                description="Deterministic deadline and time-block planner.",
+                                model_name="mote-deterministic-v1", last_benchmark_score=100), None)
+    put_agent(conn, AgentConfig(id="agent_noisy", name="Unconstrained Noisy Agent (Demo)", provider="mock_noisy_agent",
+                                description="Demonstrates MACP repairs on an unreliable planner.",
+                                model_name="mock-noisy-v1"), None)
+    now = local_now()
+    meta = {}
+    if realistic:
+        from .scheduler import evaluate_risk
+
+        start = now.replace(hour=18, minute=0, second=0, microsecond=0)
+        if start < now:
+            start += timedelta(days=1)
+        # Evening slots include breaks, a fixed commitment and lighter work to pivot to.
+        items = [
+            ("tsk_lab", "Finish Statistics Lab Report", "study", "P0", "high", 15, 45, 1),
+            ("tsk_piano", "Piano Practice", "life", "P2", "medium", 75, 30, 3),
+            ("tsk_slides", "Draft Design Review Slides", "project", "P1", "high", 120, 45, 2),
+            ("tsk_read", "Read Chapter 7", "study", "P3", "low", 180, 25, 4),
+        ]
+        for tid, title, category, priority, energy, offset, length, days in items:
+            slot = start + timedelta(minutes=offset)
+            deadline = max(slot + timedelta(hours=1), now + timedelta(days=days))
+            task = Task(id=tid, title=title, category=category, priority=priority, energy_required=energy,
+                        estimated_minutes=length, locked=tid == "tsk_piano", source="text",
+                        scheduled_start=slot, scheduled_end=slot+timedelta(minutes=length),
+                        deadline=deadline, created_at=now, updated_at=now)
+            put_task(conn, evaluate_risk(task, now))
+        meta = {"affinity": 120, "streak_days": 3, "last_activity_date": now.date().isoformat()}
+    put_pet_meta(conn, meta)
+    welcome = ("欢迎回来！实验报告快到期了。我已经帮你留好了钢琴练习的时间。" if realistic else
+               "你好，我是 Mote。把挂心的几件事告诉我，我们一起安排第一天吧。")
+    put_message(conn, ChatMessage(role="assistant", content=welcome, created_at=now))

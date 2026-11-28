@@ -1,0 +1,136 @@
+import asyncio
+import base64
+from datetime import datetime, timedelta
+from io import BytesIO
+
+import pytest
+from PIL import Image, PngImagePlugin
+
+from backend.app import db, intake, pet_engine
+from backend.app.schemas import AgentConfig, Task
+
+
+NOW = datetime.fromisoformat("2026-11-28T10:00:00+08:00")
+
+
+def test_bilingual_intake_preserves_qualifiers_and_weekday():
+    drafts = intake.parse_tasks(
+        "明天晚上十点前交实验报告，1.5小时；下周二复习期末考试四十五分钟；"
+        "Urgent project slides by Friday at 3 pm, for 2h and buy groceries in 2 days 30min", now=NOW)
+    assert [d.title for d in drafts] == ["交实验报告", "复习期末考试", "project slides", "buy groceries"]
+    assert [d.category for d in drafts] == ["study", "exam", "project", "life"]
+    assert [d.estimated_minutes for d in drafts] == [90, 45, 120, 30]
+    assert [d.deadline.strftime("%m-%d %H:%M") for d in drafts] == [
+        "11-29 22:00", "12-01 23:59", "12-04 15:00", "11-30 23:59"]
+    assert drafts[1].priority == "P1" and drafts[2].priority == "P0"
+    assert drafts[1].energy_required == "high" and drafts[-1].energy_required == "low"
+
+
+def test_time_priority_and_missing_deadline():
+    drafts = intake.parse_tasks("P3 read tonight 10pm 45m, 周日打扫房间30分钟和后天买菜，复习考试", now=NOW)
+    assert [(d.priority, d.deadline and d.deadline.day) for d in drafts] == [
+        ("P3", 28), ("P2", 29), ("P2", 30), ("P1", None)]
+    assert drafts[0].deadline.hour == 22
+    assert drafts[0].confidence > drafts[-1].confidence
+
+
+def image_bytes(fmt="PNG", **kwargs):
+    with BytesIO() as output:
+        Image.new("RGB", (16, 11), "white").save(output, fmt, **kwargs)
+        return output.getvalue()
+
+
+@pytest.mark.parametrize("fmt", ["PNG", "JPEG"])
+def test_image_embedded_task_text(fmt):
+    text = "Review lecture tomorrow 45m; Buy notebooks today 15m"
+    if fmt == "PNG":
+        info = PngImagePlugin.PngInfo()
+        info.add_text("Description", text)
+        data = image_bytes(pnginfo=info)
+    else:
+        exif = Image.Exif()
+        exif[270] = text
+        data = image_bytes(fmt, exif=exif)
+    extracted, tasks = asyncio.run(intake.extract_tasks_from_image("IMG_0024", data, now=NOW))
+    assert extracted == text
+    assert [task.estimated_minutes for task in tasks] == [45, 15]
+    assert [task.title for task in tasks] == ["Review lecture", "Buy notebooks"]
+
+
+def test_image_validation_and_editable_suggestions():
+    image = image_bytes()
+    encoded = "data:image/png;base64," + base64.b64encode(image).decode()
+    assert intake.decode_image_base64(encoded) == image
+    with pytest.raises(ValueError):
+        intake.decode_image_base64("invalid?")
+    with pytest.raises(ValueError):
+        asyncio.run(intake.extract_tasks_from_image("broken.png", b"bad data"))
+    text, drafts = asyncio.run(intake.extract_tasks_from_image("syllabus.png", image, language="en"))
+    assert "PNG 16×11" in text and "Suggested checklist" in text
+    assert len(drafts) == 3 and all(d.confidence < .5 and d.deadline is None for d in drafts)
+    text, drafts = asyncio.run(intake.extract_tasks_from_image("read_chapter_4_tomorrow.png", now=NOW))
+    assert drafts[0].deadline.day == 29 and drafts[0].title == "read chapter 4"
+
+
+def test_external_vision_and_offline_fallback(monkeypatch):
+    from backend.app.agent_framework import adapters
+
+    data = image_bytes()
+    config = AgentConfig(id="vision", name="Vision", provider="openai_compatible", endpoint_url="https://vision.test")
+    async def vision(agent, key, image, mime, hint, language):
+        assert agent.id == config.id and key == "key" and image == data and mime == "image/png"
+        return "Read Chapter 9 by Friday 45m"
+
+    monkeypatch.setattr(adapters, "extract_vision_text", vision)
+    text, drafts = asyncio.run(intake.extract_tasks_from_image("scan.png", data, agent=config, api_key="key", now=NOW))
+    assert "Chapter 9" in text and drafts[0].title == "Read Chapter 9"
+
+    async def offline(*args):
+        raise adapters.AgentError("Offline")
+
+    monkeypatch.setattr(adapters, "extract_vision_text", offline)
+    _, drafts = asyncio.run(intake.extract_tasks_from_image("scan.png", data, "明天复习 45分钟", agent=config, now=NOW))
+    assert drafts[0].title == "复习" and drafts[0].deadline.day == 29
+
+
+def test_pet_events_stats_and_streak_are_persistent():
+    database = db.Database(":memory:")
+    try:
+        with database.transaction(write=True) as conn:
+            db.seed(conn, "fresh_onboarding")
+            assert pet_engine.get_pet_state(conn, NOW).mood == "thinking"
+            db.put_task(conn, Task(id="work", title="Report", deadline=NOW+timedelta(hours=3)))
+            db.put_task(conn, Task(id="old", title="Essay", deadline=NOW-timedelta(days=1)))
+            db.put_task(conn, Task(id="finished", title="Laundry", status="done", updated_at=NOW))
+            state = pet_engine.get_pet_state(conn, NOW)
+            assert state.mood == "alert" and state.stats.model_dump() == {
+                "total_open": 2, "due_within_24h": 1, "overdue": 1, "completed_today": 1}
+            assert pet_engine.interact(conn, "pat", NOW).mood == "cheering"
+            assert pet_engine.interact(conn, "nudge", NOW).mood == "thinking"
+            focused = pet_engine.interact(conn, "focus_start", NOW)
+            assert focused.mood == "focused" and focused.suggested_action.action_type == "focus_end"
+            assert pet_engine.interact(conn, "focus_start", NOW).affinity == focused.affinity
+        with database.transaction(write=True) as conn:
+            ended = pet_engine.interact(conn, "focus_end", NOW + timedelta(days=1))
+            assert ended.mood == "cheering" and ended.streak_days == 2
+            assert pet_engine.interact(conn, "focus_end", NOW + timedelta(days=1)).affinity == ended.affinity
+            assert pet_engine.get_pet_state(conn, NOW + timedelta(days=3)).streak_days == 0
+            db.put_preferences(conn, db.preferences(conn).model_copy(update={"energy_mode": "low_energy"}))
+            assert pet_engine.get_pet_state(conn, NOW + timedelta(days=3)).mood == "cozy_tired"
+    finally:
+        database.close()
+
+
+def test_completed_today_uses_completion_time_after_edit():
+    database = db.Database(":memory:")
+    try:
+        with database.transaction(write=True) as conn:
+            db.seed(conn, "fresh_onboarding")
+            tomorrow = NOW + timedelta(days=1)
+            item = Task(title="Submit report", status="done", updated_at=NOW)
+            db.put_task(conn, item)
+            pet_engine.record_completion(conn, NOW, task_id=item.id)
+            db.put_task(conn, item.model_copy(update={"notes": "Reviewed", "updated_at": tomorrow}))
+            assert pet_engine.get_pet_state(conn, tomorrow).stats.completed_today == 0
+    finally:
+        database.close()

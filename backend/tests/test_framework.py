@@ -1,0 +1,145 @@
+import asyncio
+import json
+
+import httpx
+import pytest
+
+from backend.app.agent_framework import adapters
+from backend.app.agent_framework.benchmark import BASE_TIME, _fixture, run_benchmark
+from backend.app.agent_framework.enforcer import plan
+from backend.app.agent_framework.protocol import AgentActionPlan, get_protocol_spec
+from backend.app.schemas import AgentConfig, UserPreferences
+
+
+def agent(provider, strict=True):
+    return AgentConfig(id="test", name="Test adapter", provider=provider, strict_constraints=strict,
+                       endpoint_url="https://provider.invalid", model_name="demo")
+
+
+def capture_http(monkeypatch, handler):
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(adapters.httpx, "AsyncClient",
+                        lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs))
+
+
+@pytest.mark.parametrize("provider,path", [
+    ("openai_compatible", "/chat/completions"),
+    ("anthropic_compatible", "/v1/messages"),
+    ("webhook_macp", "/"),
+])
+def test_external_transport_and_schema(monkeypatch, provider, path):
+    def handle(req):
+        assert req.url.path == path and req.method == "POST"
+        body = json.loads(req.content)
+        reply = {"assistant_message": "Ready.", "pet_mood": "calm", "pet_whisper": "Ready.", "operations": []}
+        if provider == "anthropic_compatible":
+            assert req.headers["x-api-key"] == "private" and "anthropic-version" in req.headers
+            assert '"action_schema"' in body["system"]
+            envelope = json.loads(body["messages"][0]["content"])
+            response = {"content": [{"type": "text", "text": json.dumps(reply)}]}
+        else:
+            assert req.headers["Authorization"] == "Bearer private"
+            if provider == "openai_compatible":
+                assert "MACP/1.0" in body["messages"][0]["content"]
+                envelope = json.loads(body["messages"][1]["content"])
+                response = {"choices": [{"message": {"content": json.dumps(reply)}}]}
+            else:
+                envelope, response = body, reply
+        assert envelope["context"]["protocol_version"] == "MACP/1.0"
+        assert envelope["context"]["now_iso"] == BASE_TIME.isoformat()
+        assert envelope["context"]["timezone"]
+        assert envelope["context"]["intent"] == {"kind": "chat", "content": "Hello"}
+        assert envelope["request"]["content"] == "Hello"
+        assert "private" not in req.content.decode()
+        return httpx.Response(200, json=response)
+    capture_http(monkeypatch, handle)
+    summary, ops, report = asyncio.run(plan(agent(provider), "private", [], UserPreferences(),
+                                             {"kind": "chat", "content": "Hello"}, now=BASE_TIME))
+    assert summary == "Ready." and not ops and report.raw_valid_json and report.score == 100
+    assert not report.fallback_used and not report.repair_attempts
+
+
+@pytest.mark.parametrize("provider", ["openai_compatible", "anthropic_compatible"])
+def test_vision_wire_format(monkeypatch, provider):
+    def handle(req):
+        body = json.loads(req.content)
+        image = body["messages"][-1]["content"][0]
+        if provider == "openai_compatible":
+            assert image["image_url"]["url"] == "data:image/png;base64,YWJj"
+            return httpx.Response(200, json={"choices": [{"message": {"content": "Read chapter 1"}}]})
+        assert image["source"] == {"type": "base64", "media_type": "image/png", "data": "YWJj"}
+        return httpx.Response(200, json={"content": [{"type": "text", "text": "Read chapter 1"}]})
+    capture_http(monkeypatch, handle)
+    assert asyncio.run(adapters.extract_vision_text(agent(provider), "key", b"abc", "image/png")) == "Read chapter 1"
+
+
+def test_retry_then_deterministic_fallback(monkeypatch):
+    attempts = []
+    def handle(req):
+        attempts.append(json.loads(req.content))
+        if len(attempts) == 1:
+            return httpx.Response(503, json={"error": "failure"})
+        return httpx.Response(200, json={"summary": "Invalid empty plan", "operations": []})
+    capture_http(monkeypatch, handle)
+    tasks, prefs, request = _fixture("C3_LOW_ENERGY_PIVOT")
+    _, ops, report = asyncio.run(plan(agent("webhook_macp"), None, tasks, prefs, request, now=BASE_TIME))
+    assert len(attempts) == 2 and "repair_feedback" in attempts[1]
+    assert report.repair_attempts == 1 and report.fallback_used and not report.raw_valid_json
+    assert "PROVIDER_ERROR" in {v.rule_id for v in report.violations}
+    assert any(op.energy_mode == "low_energy" for op in ops)
+
+
+def test_correction_is_used_without_fallback(monkeypatch):
+    attempts = []
+    def handle(req):
+        attempts.append(json.loads(req.content))
+        reply = "Here: {'summary':'a reply','operations':[],}" if len(attempts) == 1 else {
+            "assistant_message": "Corrected.", "pet_mood": "calm", "pet_whisper": "Ready.", "operations": []}
+        return httpx.Response(200, json=reply)
+    capture_http(monkeypatch, handle)
+    summary, _, report = asyncio.run(plan(agent("webhook_macp"), None, [], UserPreferences(),
+                                          {"kind": "chat", "content": "hello"}, now=BASE_TIME))
+    assert len(attempts) == 2 and report.repair_attempts == 1 and not report.fallback_used
+    assert not report.raw_valid_json and report.violations[0].rule_id == "SCHEMA_REPAIR"
+    assert summary == "Corrected."
+
+
+def test_benchmark_scores_actual_case_results_for_both_providers():
+    for provider in ("builtin_reference", "mock_noisy_agent"):
+        result = asyncio.run(run_benchmark(agent(provider)))
+        assert all(c.passed and c.constrained_score == 100 for c in result.cases)
+        assert result.raw_average_score == sum(c.raw_score for c in result.cases) / 5
+        if provider == "mock_noisy_agent":
+            assert 25 <= result.raw_average_score <= 45
+            assert result.parity_delta == result.constrained_average_score - result.raw_average_score
+        else:
+            assert result.raw_average_score == 100
+
+
+def test_protocol_exposes_strict_schema():
+    spec = get_protocol_spec()
+    assert len(spec["layers"]) == 5
+    assert spec["action_schema"]["additionalProperties"] is False
+    assert set(spec["action_schema"]["required"]) == {"assistant_message", "pet_mood", "pet_whisper", "operations"}
+    assert len(spec["action_schema"]["$defs"]["AgentOperation"]["allOf"]) >= 8
+    with pytest.raises(ValueError, match="needs a task_id"):
+        AgentActionPlan(assistant_message="Delete", pet_mood="alert", pet_whisper="Check the task",
+                       operations=[{"op": "DELETE_TASK", "reason": "explicit"}])
+
+
+def test_urgent_request_keeps_its_deadline_and_open_tasks(monkeypatch):
+    from backend.app.scheduler import project_operations
+
+    tasks, prefs, request = _fixture("C2_URGENT_DROPIN")
+    payload = {"assistant_message": "Make room.", "pet_mood": "thinking", "pet_whisper": "Let's plan.",
+               "operations": [
+                   {"op": "COMPLETE_TASK", "task_id": "lab", "reason": "Release the slot."},
+                   {"op": "CREATE_TASK", "task_id": "new", "title": request["urgent_title"], "priority": "P0",
+                    "estimated_minutes": request["minutes_delta"], "reason": "Add the urgent work."}]}
+    capture_http(monkeypatch, lambda _: httpx.Response(200, json=payload))
+    _, ops, report = asyncio.run(plan(agent("webhook_macp"), None, tasks, prefs, request, now=BASE_TIME))
+    after = {t.id: t for t in project_operations(tasks, prefs, ops, BASE_TIME)[0]}
+    assert after["lab"].status == "todo"
+    assert after["new"].scheduled_end <= after["new"].deadline == request["urgent_deadline"]
+    assert {"DDL_PRESERVATION", "NON_DESTRUCTIVE_GUARD", "CAPACITY_GUARD"} <= {v.rule_id for v in report.violations}
+

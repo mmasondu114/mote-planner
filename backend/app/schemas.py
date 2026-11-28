@@ -1,0 +1,409 @@
+"""Shared wire types for the desktop client and the MACP planner."""
+
+from datetime import datetime
+from typing import Annotated, Any, Literal
+from uuid import uuid4
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, model_validator
+
+
+Priority = Literal["P0", "P1", "P2", "P3"]
+TaskStatus = Literal["todo", "in_progress", "done", "deferred"]
+EnergyLevel = Literal["low", "medium", "high"]
+RiskFlag = Literal["none", "tight", "overdue", "conflict"]
+PetMood = Literal["calm", "focused", "cheering", "cozy_tired", "alert", "thinking"]
+QuickSignal = Literal["running_late", "low_energy", "urgent_dropin", "finished_early", "push_tomorrow"]
+AgentProvider = Literal["builtin_reference", "mock_noisy_agent", "openai_compatible", "anthropic_compatible", "webhook_macp"]
+InputMode = Literal["text", "voice", "image", "quick_signal"]
+OpName = Literal["CREATE_TASK", "UPDATE_TASK", "RESCHEDULE_TASK", "SPLIT_TASK", "COMPLETE_TASK",
+                 "DELETE_TASK", "SET_ENERGY_MODE", "FLAG_CONFLICT"]
+Language = Literal["zh", "en"]
+Nonblank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+Minutes = Annotated[int, Field(gt=0)]
+
+
+def local_now() -> datetime:
+    return datetime.now().astimezone()
+
+
+def aware(value: datetime) -> datetime:
+    return value if value.tzinfo else value.astimezone()
+
+
+Timestamp = Annotated[datetime, AfterValidator(aware)]
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}_{uuid4().hex}"
+
+
+class Model(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+
+class TaskFields(Model):
+    title: Nonblank
+    category: Nonblank = "study"
+    priority: Priority = "P2"
+    deadline: Timestamp | None = None
+    estimated_minutes: Minutes = 30
+    energy_required: EnergyLevel = "medium"
+    notes: str = ""
+
+
+class TaskDraft(TaskFields):
+    confidence: float = Field(default=0.8, ge=0, le=1)
+
+
+class TaskCreate(TaskFields):
+    locked: bool = False
+    scheduled_start: Timestamp | None = None
+    source: str = "manual"
+
+
+class Task(TaskCreate):
+    id: Nonblank = Field(default_factory=lambda: new_id("tsk"))
+    status: TaskStatus = "todo"
+    scheduled_end: Timestamp | None = None
+    risk_flag: RiskFlag = "none"
+    risk_reason: str = ""
+    created_at: Timestamp = Field(default_factory=local_now)
+    updated_at: Timestamp = Field(default_factory=local_now)
+
+    @model_validator(mode="after")
+    def valid_interval(self):
+        if self.scheduled_end and (not self.scheduled_start or self.scheduled_end <= self.scheduled_start):
+            raise ValueError("scheduled_end must follow scheduled_start")
+        return self
+
+
+class TaskPatch(Model):
+    title: Nonblank | None = None
+    category: Nonblank | None = None
+    priority: Priority | None = None
+    status: TaskStatus | None = None
+    deadline: Timestamp | None = None
+    estimated_minutes: Minutes | None = None
+    energy_required: EnergyLevel | None = None
+    notes: str | None = None
+    locked: bool | None = None
+    source: str | None = None
+    scheduled_start: Timestamp | None = None
+    scheduled_end: Timestamp | None = None
+
+
+class Rhythm(Model):
+    daily_focus_minutes: int = Field(gt=0, le=1440)
+    preferred_window: Nonblank
+    max_block_minutes: Minutes
+    break_minutes: int = Field(ge=0, le=1440)
+
+
+class OnboardingRequest(Rhythm):
+    elapsed_seconds: float | None = Field(default=None, ge=0)
+
+
+class UserPreferences(Rhythm):
+    daily_focus_minutes: int = Field(default=240, gt=0, le=1440)
+    preferred_window: Nonblank = "evening"
+    max_block_minutes: Minutes = 60
+    break_minutes: int = Field(default=15, ge=0, le=1440)
+    energy_mode: Nonblank = "normal"
+    onboarding_completed: bool = False
+    onboarding_seconds: float | None = Field(default=None, ge=0)
+    active_agent_id: Nonblank = "agent_builtin"
+
+
+class PreferencesPatch(Model):
+    daily_focus_minutes: int | None = None
+    preferred_window: Nonblank | None = None
+    max_block_minutes: Minutes | None = None
+    break_minutes: int | None = None
+    energy_mode: Nonblank | None = None
+    onboarding_completed: bool | None = None
+    onboarding_seconds: float | None = None
+    active_agent_id: Nonblank | None = None
+
+
+class SuggestedAction(Model):
+    label: str
+    label_en: str
+    action_type: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class PetStats(Model):
+    total_open: int
+    due_within_24h: int
+    overdue: int
+    completed_today: int
+
+
+class PetState(Model):
+    name: str = "Mote"
+    mood: PetMood
+    whisper: str
+    whisper_en: str
+    energy: int = Field(ge=0, le=100)
+    affinity: int = Field(ge=0)
+    level: int = Field(ge=1)
+    streak_days: int = Field(ge=0)
+    suggested_action: SuggestedAction
+    stats: PetStats
+
+
+class AgentOperation(Model):
+    op: OpName
+    task_id: Nonblank | None = None
+    title: Nonblank | None = None
+    priority: Priority | None = None
+    deadline: Timestamp | None = None
+    scheduled_start: Timestamp | None = None
+    scheduled_end: Timestamp | None = None
+    estimated_minutes: Minutes | None = None
+    energy_required: EnergyLevel | None = None
+    category: str | None = None
+    notes: str | None = None
+    energy_mode: str | None = None
+    reason: str = ""
+
+
+class ProposalDiffItem(Model):
+    task_id: str
+    title: str
+    change_type: Literal["added", "rescheduled", "updated", "completed", "split", "conflict_flagged"]
+    before_summary: str
+    after_summary: str
+    risk_flag: RiskFlag = "none"
+
+
+class ComplianceViolation(Model):
+    rule_id: str
+    severity: Literal["blocked", "repaired", "warning"]
+    message: str
+    resolution: str
+
+
+class ComplianceReport(Model):
+    agent_id: str
+    agent_name: str
+    protocol_version: Literal["MACP/1.0"] = "MACP/1.0"
+    raw_valid_json: bool
+    repair_attempts: int = Field(ge=0)
+    fallback_used: bool
+    score: int = Field(ge=0, le=100)
+    latency_ms: int = Field(ge=0)
+    violations: list[ComplianceViolation] = Field(default_factory=list)
+
+
+class ScheduleProposal(Model):
+    id: str = Field(default_factory=lambda: new_id("prop"))
+    summary: str
+    status: Literal["pending", "applied", "dismissed", "undone"] = "pending"
+    operations: list[AgentOperation]
+    diffs: list[ProposalDiffItem]
+    compliance: ComplianceReport
+    created_at: Timestamp = Field(default_factory=local_now)
+
+
+class ChatMessage(Model):
+    id: str = Field(default_factory=lambda: new_id("msg"))
+    role: Literal["user", "assistant", "system"]
+    content: str
+    input_mode: InputMode = "text"
+    attachment_preview: str | None = None
+    proposal: ScheduleProposal | None = None
+    pet_mood: PetMood = "calm"
+    created_at: Timestamp = Field(default_factory=local_now)
+
+
+class AgentFields(Model):
+    name: Nonblank
+    provider: AgentProvider
+    description: str = ""
+    endpoint_url: str | None = None
+    model_name: str | None = None
+    strict_constraints: bool = True
+
+
+class AgentCreate(AgentFields):
+    api_key: str | None = Field(default=None, repr=False)
+
+
+class AgentPatch(Model):
+    name: Nonblank | None = None
+    provider: AgentProvider | None = None
+    description: str | None = None
+    endpoint_url: str | None = None
+    model_name: str | None = None
+    strict_constraints: bool | None = None
+    api_key: str | None = Field(default=None, repr=False)
+
+
+class AgentConfig(AgentFields):
+    id: str
+    has_api_key: bool = False
+    is_active: bool = False
+    last_benchmark_score: float | None = None
+
+
+class BenchmarkCaseResult(Model):
+    case_id: str
+    title: str
+    passed: bool
+    raw_score: float = Field(ge=0, le=100)
+    constrained_score: float = Field(ge=0, le=100)
+    violations_caught: int = Field(ge=0)
+    details: str
+
+
+class BenchmarkResult(Model):
+    agent_id: str
+    agent_name: str
+    protocol_version: Literal["MACP/1.0"] = "MACP/1.0"
+    raw_average_score: float
+    constrained_average_score: float
+    parity_delta: float
+    cases: list[BenchmarkCaseResult]
+    ran_at: Timestamp = Field(default_factory=local_now)
+
+
+class AgentRequest(Model):
+    agent_id: str | None = None
+    language: Language = "zh"
+
+
+class TextRequest(AgentRequest):
+    text: Nonblank
+    auto_propose: bool = True
+
+
+class VoiceRequest(AgentRequest):
+    transcript: Nonblank
+    duration_sec: float | None = Field(default=None, ge=0)
+    auto_propose: bool = True
+
+
+class ImageRequest(AgentRequest):
+    filename: Nonblank
+    image_base64: str | None = None
+    hint: str | None = None
+    auto_propose: bool = True
+
+
+class QuickRequest(AgentRequest):
+    signal: QuickSignal
+    minutes_delta: Minutes | None = None
+    urgent_title: Nonblank | None = None
+    urgent_deadline: Timestamp | None = None
+    task_id: str | None = None
+    note: str | None = None
+
+
+class ChatRequest(AgentRequest):
+    content: Nonblank
+    input_mode: InputMode = "text"
+
+
+class PetRequest(Model):
+    action: Literal["pat", "nudge", "focus_start", "focus_end"]
+
+
+class ResetRequest(Model):
+    mode: Literal["fresh_onboarding", "realistic_week"]
+
+
+class TaskList(Model):
+    tasks: list[Task]
+
+
+class PetPreferences(Model):
+    preferences: UserPreferences
+    pet: PetState
+
+
+class Bootstrap(PetPreferences, TaskList):
+    messages: list[ChatMessage]
+    agents: list[AgentConfig]
+    can_undo: bool
+
+
+class IntakeResponse(Model):
+    extracted_tasks: list[TaskDraft]
+    proposal: ScheduleProposal | None
+    message: ChatMessage
+    pet: PetState
+
+
+class ImageResponse(IntakeResponse):
+    extracted_text: str
+
+
+class ChatResponse(Model):
+    user_message: ChatMessage
+    assistant_message: ChatMessage
+    proposal: ScheduleProposal | None
+    pet: PetState
+
+
+class QuickResponse(ChatResponse):
+    proposal: ScheduleProposal
+
+
+class ProposalResponse(Model):
+    proposal: ScheduleProposal
+
+
+class ApplyResponse(TaskList, ProposalResponse):
+    pet: PetState
+    can_undo: bool
+
+
+class UndoResponse(TaskList):
+    pet: PetState
+    can_undo: bool
+    undone: bool
+
+
+class TaskResponse(Model):
+    task: Task
+
+
+class CompleteResponse(TaskResponse):
+    pet: PetState
+
+
+class DeletedResponse(Model):
+    deleted: bool
+    id: str
+
+
+class MessagesResponse(Model):
+    messages: list[ChatMessage]
+
+
+class ClearedResponse(Model):
+    cleared: bool
+
+
+class AgentsResponse(Model):
+    agents: list[AgentConfig]
+    protocol_version: Literal["MACP/1.0"] = "MACP/1.0"
+
+
+class ActivatedResponse(Model):
+    active_agent_id: str
+    agents: list[AgentConfig]
+
+
+class HealthResponse(Model):
+    status: Literal["ok"] = "ok"
+    version: Literal["1.0.0"] = "1.0.0"
+    protocol: Literal["MACP/1.0"] = "MACP/1.0"
+
+
+class ProtocolResponse(Model):
+    protocol_version: Literal["MACP/1.0"]
+    layers: list[Any]
+    action_schema: dict[str, Any]
+    invariants: list[Any]

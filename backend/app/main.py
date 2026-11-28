@@ -1,0 +1,393 @@
+"""REST entry point for Uvicorn and the embedded desktop backend."""
+
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from typing import Literal
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import ValidationError
+from starlette.datastructures import UploadFile
+
+from . import db, intake, pet_engine, scheduler
+from . import schemas as s
+from .agent_framework.adapters import AgentError
+from .agent_framework.benchmark import run_benchmark
+from .agent_framework.enforcer import plan
+from .agent_framework.protocol import get_protocol_spec
+
+
+def visible_tasks(conn):
+    now = s.local_now()
+    return [scheduler.evaluate_risk(task, now) for task in db.tasks(conn)]
+
+
+def bootstrap(conn):
+    return s.Bootstrap(tasks=visible_tasks(conn), preferences=db.preferences(conn),
+                       pet=pet_engine.get_pet_state(conn), messages=db.messages(conn),
+                       agents=db.agents(conn), can_undo=db.can_undo(conn))
+
+
+def update_prefs(conn, changes):
+    prefs = s.UserPreferences.model_validate({**db.preferences(conn).model_dump(), **changes})
+    db.agent_with_key(conn, prefs.active_agent_id)
+    db.put_preferences(conn, prefs)
+    return s.PetPreferences(preferences=prefs, pet=pet_engine.get_pet_state(conn))
+
+
+def save_manual_edit(conn, task):
+    # A full-list undo would otherwise discard an intervening manual edit.
+    conn.execute("DELETE FROM snapshots")
+    task = scheduler.evaluate_risk(task)
+    db.put_task(conn, task)
+    return task
+
+
+def apply_task_patch(conn, existing, changes):
+    if all(getattr(existing, key) == value for key, value in changes.items()):
+        return scheduler.evaluate_risk(existing)
+    values = {**existing.model_dump(), **changes}
+    if "scheduled_end" not in changes and {"scheduled_start", "estimated_minutes"} & changes.keys():
+        start = values["scheduled_start"]
+        if values["estimated_minutes"] is not None:
+            values["scheduled_end"] = start + timedelta(minutes=values["estimated_minutes"]) if start else None
+    if {"deadline", "scheduled_start", "scheduled_end", "estimated_minutes"} & changes.keys():
+        values.update(risk_flag="none", risk_reason="")
+    task = s.Task.model_validate({**values, "updated_at": s.local_now()})
+    task = save_manual_edit(conn, task)
+    if task.status == "done" and existing.status != "done":
+        pet_engine.record_completion(conn, task_id=task.id)
+    return task
+
+
+def create_app(db_path=None):
+    database = db.Database(db_path)
+
+    @asynccontextmanager
+    async def lifespan(_):
+        database.initialize()
+        try:
+            yield
+        finally:
+            database.close()
+
+    app = FastAPI(title="Mote Planner", version="1.0.0", lifespan=lifespan)
+    app.state.database = database
+    app.add_middleware(CORSMiddleware, allow_origin_regex=r"https?://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?",
+                       allow_methods=["*"], allow_headers=["*"])
+
+    @app.exception_handler(db.MissingRecord)
+    async def missing(_, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=404)
+
+    @app.exception_handler(db.StateChanged)
+    async def changed(_, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=409)
+
+    @app.exception_handler(AgentError)
+    async def provider_failure(_, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=502)
+
+    @app.exception_handler(ValidationError)
+    async def invalid_model(_, exc):
+        return JSONResponse({"detail": exc.errors(include_input=False, include_context=False, include_url=False)},
+                            status_code=422)
+
+    @app.exception_handler(ValueError)
+    async def invalid(_, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=422)
+
+    @app.exception_handler(OverflowError)
+    async def outside_calendar(_, exc):
+        return JSONResponse({"detail": "The requested date or duration is outside the supported calendar."},
+                            status_code=422)
+
+    @app.get("/api/health")
+    def health() -> s.HealthResponse:
+        return s.HealthResponse()
+
+    @app.get("/api/bootstrap")
+    def initial_state() -> s.Bootstrap:
+        with database.transaction() as conn:
+            return bootstrap(conn)
+
+    @app.post("/api/demo/reset")
+    def reset(body: s.ResetRequest) -> s.Bootstrap:
+        with database.transaction(write=True) as conn:
+            db.seed(conn, body.mode)
+            return bootstrap(conn)
+
+    @app.get("/api/tasks")
+    def list_tasks(sort: Literal["priority", "deadline", "scheduled"] = "priority",
+                   status: Literal["all", "open", "done"] = "all") -> s.TaskList:
+        with database.transaction() as conn:
+            items = visible_tasks(conn)
+        if status == "open":
+            items = [t for t in items if t.status in scheduler.OPEN]
+        elif status == "done":
+            items = [t for t in items if t.status == "done"]
+        if sort == "priority":
+            items.sort(key=lambda t: (t.priority, t.deadline is None, t.deadline, t.title))
+        else:
+            field = "deadline" if sort == "deadline" else "scheduled_start"
+            items.sort(key=lambda t: (getattr(t, field) is None, getattr(t, field), t.priority, t.title))
+        return s.TaskList(tasks=items)
+
+    @app.post("/api/tasks")
+    def add_task(body: s.TaskCreate) -> s.Task:
+        end = body.scheduled_start + timedelta(minutes=body.estimated_minutes) if body.scheduled_start else None
+        with database.transaction(write=True) as conn:
+            return save_manual_edit(conn, s.Task(**body.model_dump(), scheduled_end=end))
+
+    @app.patch("/api/tasks/{task_id}")
+    def edit_task(task_id: str, body: s.TaskPatch) -> s.Task:
+        with database.transaction(write=True) as conn:
+            return apply_task_patch(conn, db.get_task(conn, task_id), body.model_dump(exclude_unset=True))
+
+    @app.delete("/api/tasks/{task_id}")
+    def delete_task(task_id: str) -> s.DeletedResponse:
+        with database.transaction(write=True) as conn:
+            db.get_task(conn, task_id)
+            conn.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+            conn.execute("DELETE FROM snapshots")
+        return s.DeletedResponse(deleted=True, id=task_id)
+
+    @app.post("/api/tasks/{task_id}/complete")
+    def complete_task(task_id: str) -> s.CompleteResponse:
+        with database.transaction(write=True) as conn:
+            task = db.get_task(conn, task_id)
+            if task.status != "done":
+                task = apply_task_patch(conn, task, {"status": "done"})
+            return s.CompleteResponse(task=task, pet=pet_engine.get_pet_state(conn))
+
+    @app.post("/api/tasks/{task_id}/lock")
+    def toggle_lock(task_id: str) -> s.TaskResponse:
+        with database.transaction(write=True) as conn:
+            task = db.get_task(conn, task_id)
+            return s.TaskResponse(task=apply_task_patch(conn, task, {"locked": not task.locked}))
+
+    @app.patch("/api/preferences")
+    def change_preferences(body: s.PreferencesPatch) -> s.PetPreferences:
+        with database.transaction(write=True) as conn:
+            return update_prefs(conn, body.model_dump(exclude_unset=True))
+
+    @app.post("/api/onboarding/complete")
+    def onboard(body: s.OnboardingRequest) -> s.PetPreferences:
+        with database.transaction(write=True) as conn:
+            return update_prefs(conn, {**body.model_dump(exclude={"elapsed_seconds"}),
+                                "onboarding_completed": True, "onboarding_seconds": body.elapsed_seconds})
+
+    def read_planner_context(agent_id):
+        with database.transaction() as conn:
+            agent, key = db.agent_with_key(conn, agent_id)
+            return db.tasks(conn), db.preferences(conn), agent, key
+
+    async def conversation(context, request, content, mode, *, propose=True, attachment=None):
+        tasks, prefs, agent, key = context
+        baseline = db.planning_signature(tasks, prefs)
+        now = s.local_now()
+        proposal = None
+        if propose:
+            summary, operations, report = await plan(agent, key, tasks, prefs, request, now=now)
+            if operations or request["kind"] == "quick":
+                operations = scheduler.ensure_operation_ids(operations)
+                proposal = s.ScheduleProposal(summary=summary, operations=operations, compliance=report,
+                    diffs=scheduler.compute_proposal_diffs(tasks, prefs, operations, now), created_at=now)
+        elif request.get("language") == "en":
+            summary = f"Found {len(request['drafts'])} tasks to review."
+        else:
+            summary = f"整理出了 {len(request['drafts'])} 项任务，可以逐项修改。"
+        # No database transaction spans a provider call.
+        with database.transaction(write=True) as conn:
+            current = db.planning_signature(db.tasks(conn), db.preferences(conn))
+            if current != baseline:
+                raise db.StateChanged("Tasks or scheduling preferences changed. Please request a new plan.")
+            if proposal:
+                db.put_proposal(conn, proposal, baseline, mode)
+            pet = pet_engine.get_pet_state(conn)
+            user = s.ChatMessage(role="user", content=content, input_mode=mode, attachment_preview=attachment,
+                                 pet_mood=pet.mood)
+            answer = s.ChatMessage(role="assistant", content=summary, input_mode=mode, proposal=proposal,
+                                   pet_mood=pet.mood)
+            db.put_message(conn, user)
+            db.put_message(conn, answer)
+            return s.ChatResponse(user_message=user, assistant_message=answer, proposal=proposal, pet=pet)
+
+    async def intake_response(context, drafts, content, mode, language, *, propose=True, attachment=None):
+        if not drafts:
+            raise ValueError("No tasks could be extracted from the input.")
+        result = await conversation(context, {"kind": "intake", "drafts": drafts, "source": mode,
+                                    "language": language}, content, mode, propose=propose, attachment=attachment)
+        return s.IntakeResponse(extracted_tasks=drafts, message=result.assistant_message,
+                                proposal=result.proposal, pet=result.pet)
+
+    @app.post("/api/intake/text")
+    async def text_intake(body: s.TextRequest) -> s.IntakeResponse:
+        return await intake_response(read_planner_context(body.agent_id), intake.parse_tasks(body.text, body.language),
+                                     body.text, "text", body.language, propose=body.auto_propose)
+
+    @app.post("/api/intake/voice")
+    async def voice_intake(body: s.VoiceRequest) -> s.IntakeResponse:
+        return await intake_response(read_planner_context(body.agent_id), intake.parse_tasks(body.transcript, body.language),
+                                     body.transcript, "voice", body.language, propose=body.auto_propose)
+
+    image_types = {"requestBody": {"required": True, "content": {
+        "application/json": {"schema": s.ImageRequest.model_json_schema()},
+        "multipart/form-data": {"schema": {"type": "object", "required": ["file"], "properties": {
+            "file": {"type": "string", "format": "binary"}, "hint": {"type": "string"},
+            "language": {"type": "string", "enum": ["en", "zh"]}, "agent_id": {"type": "string"}}}}}}}
+
+    @app.post("/api/intake/image", openapi_extra=image_types)
+    async def image_intake(request: Request) -> s.ImageResponse:
+        media = request.headers.get("content-type", "").partition(";")[0].lower().strip()
+        if media == "multipart/form-data":
+            async with request.form() as fields:
+                file = fields.get("file")
+                if not isinstance(file, UploadFile):
+                    raise ValueError("Multipart image intake requires a file.")
+                body = s.ImageRequest.model_validate({"filename": file.filename,
+                     **{key: fields[key] for key in ("hint", "language", "agent_id") if key in fields}})
+                data = await file.read()
+        elif media == "application/json":
+            body = s.ImageRequest.model_validate(await request.json())
+            data = intake.decode_image_base64(body.image_base64) if body.image_base64 is not None else None
+        else:
+            raise HTTPException(415, "Send application/json or multipart/form-data.")
+        context = read_planner_context(body.agent_id)
+        extracted, drafts = await intake.extract_tasks_from_image(body.filename, data, body.hint, body.language,
+                                                                 agent=context[2], api_key=context[3])
+        result = await intake_response(context, drafts, extracted, "image", body.language,
+                                       propose=body.auto_propose, attachment=body.filename)
+        return s.ImageResponse(**{name: getattr(result, name) for name in s.IntakeResponse.model_fields},
+                               extracted_text=extracted)
+
+    @app.post("/api/chat/send")
+    async def send(body: s.ChatRequest) -> s.ChatResponse:
+        return await conversation(read_planner_context(body.agent_id), {"kind": "chat", **body.model_dump()},
+                                  body.content, body.input_mode)
+
+    @app.get("/api/chat/messages")
+    def chat_history() -> s.MessagesResponse:
+        with database.transaction() as conn:
+            return s.MessagesResponse(messages=db.messages(conn))
+
+    @app.delete("/api/chat/messages")
+    def clear_chat() -> s.ClearedResponse:
+        with database.transaction(write=True) as conn:
+            conn.execute("DELETE FROM messages")
+        return s.ClearedResponse(cleared=True)
+
+    @app.post("/api/replan/quick")
+    async def quick(body: s.QuickRequest) -> s.QuickResponse:
+        context = read_planner_context(body.agent_id)
+        if body.task_id and not any(task.id == body.task_id for task in context[0]):
+            raise db.MissingRecord("Task not found")
+        result = await conversation(context, {"kind": "quick", **body.model_dump(exclude_none=True)},
+                                    body.note or body.urgent_title or body.signal, "quick_signal")
+        return s.QuickResponse(user_message=result.user_message, assistant_message=result.assistant_message,
+                               proposal=result.proposal, pet=result.pet)
+
+    @app.post("/api/proposals/{proposal_id}/apply")
+    def apply(proposal_id: str) -> s.ApplyResponse:
+        with database.transaction(write=True) as conn:
+            proposal = db.get_proposal(conn, proposal_id)
+            if proposal.status == "pending":
+                row = conn.execute("SELECT baseline, source FROM proposals WHERE id=?", (proposal_id,)).fetchone()
+                if row["baseline"] != db.planning_signature(db.tasks(conn), db.preferences(conn)):
+                    raise db.StateChanged("This proposal is stale. Request a new preview before applying.")
+                proposal = scheduler.apply_operations_with_snapshot(conn, proposal, source=row["source"])
+            elif proposal.status != "applied":
+                raise db.StateChanged(f"The proposal is {proposal.status}.")
+            return s.ApplyResponse(proposal=proposal, tasks=visible_tasks(conn), pet=pet_engine.get_pet_state(conn),
+                                   can_undo=db.can_undo(conn))
+
+    @app.post("/api/proposals/{proposal_id}/dismiss")
+    def dismiss(proposal_id: str) -> s.ProposalResponse:
+        with database.transaction(write=True) as conn:
+            proposal = db.get_proposal(conn, proposal_id)
+            if proposal.status not in {"pending", "dismissed"}:
+                raise db.StateChanged(f"The proposal is {proposal.status}.")
+            proposal = proposal.model_copy(update={"status": "dismissed"})
+            db.put_proposal(conn, proposal)
+            return s.ProposalResponse(proposal=proposal)
+
+    @app.post("/api/schedule/undo")
+    def undo() -> s.UndoResponse:
+        with database.transaction(write=True) as conn:
+            undone = scheduler.undo_last_snapshot(conn)
+            return s.UndoResponse(undone=undone, tasks=visible_tasks(conn), pet=pet_engine.get_pet_state(conn),
+                                  can_undo=db.can_undo(conn))
+
+    @app.get("/api/pet/state")
+    def pet_state() -> s.PetState:
+        with database.transaction() as conn:
+            return pet_engine.get_pet_state(conn)
+
+    @app.post("/api/pet/interact")
+    def interact(body: s.PetRequest) -> s.PetState:
+        with database.transaction(write=True) as conn:
+            return pet_engine.interact(conn, body.action)
+
+    @app.get("/api/agents")
+    def list_agents() -> s.AgentsResponse:
+        with database.transaction() as conn:
+            return s.AgentsResponse(agents=db.agents(conn))
+
+    @app.get("/api/agents/protocol")
+    def protocol() -> s.ProtocolResponse:
+        return s.ProtocolResponse(**get_protocol_spec())
+
+    @app.post("/api/agents")
+    def add_agent(body: s.AgentCreate) -> s.AgentConfig:
+        agent = s.AgentConfig(**body.model_dump(exclude={"api_key"}), id=s.new_id("agent"),
+                              has_api_key=bool(body.api_key))
+        with database.transaction(write=True) as conn:
+            db.put_agent(conn, agent, body.api_key)
+        return agent
+
+    @app.patch("/api/agents/{agent_id}")
+    def edit_agent(agent_id: str, body: s.AgentPatch) -> s.AgentConfig:
+        with database.transaction(write=True) as conn:
+            agent, key = db.agent_with_key(conn, agent_id)
+            changes = body.model_dump(exclude_unset=True)
+            key = changes.pop("api_key", key)
+            agent = s.AgentConfig.model_validate({**agent.model_dump(), **changes, "has_api_key": bool(key)})
+            db.put_agent(conn, agent, key)
+            return agent
+
+    @app.post("/api/agents/{agent_id}/activate")
+    def activate(agent_id: str) -> s.ActivatedResponse:
+        with database.transaction(write=True) as conn:
+            update_prefs(conn, {"active_agent_id": agent_id})
+            return s.ActivatedResponse(active_agent_id=agent_id, agents=db.agents(conn))
+
+    @app.delete("/api/agents/{agent_id}")
+    def remove_agent(agent_id: str) -> s.DeletedResponse:
+        with database.transaction(write=True) as conn:
+            agent, _ = db.agent_with_key(conn, agent_id)
+            if agent_id in {"agent_builtin", "agent_noisy"}:
+                raise db.StateChanged("Demo agents are part of the built-in planner.")
+            if agent.is_active:
+                update_prefs(conn, {"active_agent_id": "agent_builtin"})
+            conn.execute("DELETE FROM agents WHERE id=?", (agent_id,))
+            return s.DeletedResponse(id=agent_id, deleted=True)
+
+    @app.post("/api/agents/{agent_id}/benchmark")
+    async def benchmark(agent_id: str) -> s.BenchmarkResult:
+        with database.transaction() as conn:
+            agent, key = db.agent_with_key(conn, agent_id)
+        result = await run_benchmark(agent, key)
+        with database.transaction(write=True) as conn:
+            current, current_key = db.agent_with_key(conn, agent_id)
+            if (current.model_dump(exclude={"is_active", "last_benchmark_score"}) !=
+                    agent.model_dump(exclude={"is_active", "last_benchmark_score"}) or key != current_key):
+                raise db.StateChanged("Agent settings changed during the benchmark.")
+            db.put_agent(conn, current.model_copy(update={"last_benchmark_score": result.constrained_average_score}),
+                         current_key)
+        return result
+
+    return app
+
+
+app = create_app()
