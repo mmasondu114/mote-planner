@@ -103,6 +103,14 @@ class OnboardingRequest(Rhythm):
     elapsed_seconds: float | None = Field(default=None, ge=0)
 
 
+ClickEffect = Literal["sparkle", "hearts", "petals", "bubbles", "confetti", "none"]
+AvatarStyle = Literal["standard", "chibi"]
+DEFAULT_PINNED_AVATARS = (
+    "ai_deepseek", "ai_claude", "ai_chatgpt", "ai_gemini", "ai_grok",
+    "ai_kimi", "ai_glm", "ai_qwen", "ai_doubao", "ai_minimax",
+)
+
+
 class UserPreferences(Rhythm):
     daily_focus_minutes: int = Field(default=240, gt=0, le=1440)
     preferred_window: Nonblank = "evening"
@@ -116,7 +124,10 @@ class UserPreferences(Rhythm):
     calendar_orientation: Literal["vertical", "horizontal"] = "vertical"
     timetable_orientation: Literal["vertical", "horizontal"] = "vertical"
     avatar_id: Nonblank = "ai_deepseek"
+    avatar_style: AvatarStyle = "standard"
     custom_avatar_path: str | None = None
+    click_effect: ClickEffect = "sparkle"
+    pinned_avatars: list[str] = Field(default_factory=lambda: list(DEFAULT_PINNED_AVATARS))
 
 
 class PreferencesPatch(Model):
@@ -132,7 +143,10 @@ class PreferencesPatch(Model):
     calendar_orientation: Literal["vertical", "horizontal"] | None = None
     timetable_orientation: Literal["vertical", "horizontal"] | None = None
     avatar_id: Nonblank | None = None
+    avatar_style: AvatarStyle | None = None
     custom_avatar_path: str | None = None
+    click_effect: ClickEffect | None = None
+    pinned_avatars: list[str] | None = None
 
 
 class SuggestedAction(Model):

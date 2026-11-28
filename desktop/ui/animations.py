@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .theme import COLORS, sparkle_path
+from .theme import COLORS, heart_path, sparkle_path
 
 
 # ---------------------------------------------------------------------------
@@ -136,16 +136,45 @@ def install_motion(
 
 
 # ---------------------------------------------------------------------------
-# 2. Global Click-Through 2D Sparkle Ripple Overlay (Every Click Pops!)
+# 2. Global Click-Through 2D Particle Overlay (User-Selectable Styles in Settings)
 # ---------------------------------------------------------------------------
+CLICK_EFFECT_CATALOG: list[dict] = [
+    {"id": "sparkle", "zh": "✦ 漫画星光", "en": "✦ Comic Sparkles"},
+    {"id": "hearts", "zh": "♥ 元气爱心", "en": "♥ Cute Hearts"},
+    {"id": "petals", "zh": "✿ 樱花花瓣", "en": "✿ Sakura Petals"},
+    {"id": "bubbles", "zh": "○ 蓝鲸泡泡", "en": "○ Whale Bubbles"},
+    {"id": "confetti", "zh": "◆ 手账彩纸", "en": "◆ Pastel Confetti"},
+    {"id": "none", "zh": "✕ 关闭特效", "en": "✕ Off"},
+]
+_VALID_CLICK_EFFECTS = {item["id"] for item in CLICK_EFFECT_CATALOG}
+_ACTIVE_CLICK_EFFECT: str = "sparkle"
+
+
+def active_click_effect() -> str:
+    return _ACTIVE_CLICK_EFFECT
+
+
+def set_active_click_effect(effect_id: str | None) -> None:
+    global _ACTIVE_CLICK_EFFECT
+    eid = str(effect_id or "sparkle").strip().lower()
+    _ACTIVE_CLICK_EFFECT = eid if eid in _VALID_CLICK_EFFECTS else "sparkle"
+
+
 class ClickSparkleOverlay(QWidget):
-    """Transparent click-through overlay painting crisp 2D comic rings & ✦ sparkles on every click."""
+    """Transparent click-through overlay painting selectable 2D anime click particles."""
 
-    _PALETTE = ("#2EB897", "#FF9838", "#FF5E7E", "#4B9EFF", "#8B6EFF", "#FFD84D")
+    _PALETTES = {
+        "sparkle": ("#2EB897", "#FF9838", "#FF5E7E", "#4B9EFF", "#8B6EFF", "#FFD84D"),
+        "hearts": ("#FF5E7E", "#FF85A1", "#FFB3C6", "#FF7A59", "#FFD166"),
+        "petals": ("#FFB7C5", "#FF9EB5", "#FFD6E0", "#FFC4D6", "#FFF0F5"),
+        "bubbles": ("#4B9EFF", "#7CC4FF", "#A8DCFF", "#6ED8C0", "#C9F0FF"),
+        "confetti": ("#FF5E7E", "#FFD84D", "#2EB897", "#4B9EFF", "#8B6EFF", "#FF9838"),
+    }
 
-    def __init__(self, host_window: QWidget) -> None:
+    def __init__(self, host_window: QWidget, effect_override: str | None = None) -> None:
         super().__init__(host_window)
         self._host = host_window
+        self._effect_override = effect_override
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -166,29 +195,46 @@ class ClickSparkleOverlay(QWidget):
         if app is not None:
             app.installEventFilter(self)
 
-    def spawn_at(self, local_pos: QPoint) -> None:
+    def effect_style(self) -> str:
+        return self._effect_override if self._effect_override is not None else _ACTIVE_CLICK_EFFECT
+
+    def set_effect_style(self, style: str | None) -> None:
+        self._effect_override = style
+
+    def spawn_at(self, local_pos: QPoint, style: str | None = None) -> None:
+        kind = style or self.effect_style()
+        if kind == "none":
+            return
+        if kind not in self._PALETTES:
+            kind = "sparkle"
+        pal = self._PALETTES[kind]
         t0 = self._clock.elapsed() / 1000.0
-        color = self._rng.choice(self._PALETTE)
-        sparks = []
+        color = self._rng.choice(pal)
+        count = {"sparkle": 5, "hearts": 6, "petals": 6, "bubbles": 7, "confetti": 8}.get(kind, 5)
+        particles = []
         base_ang = self._rng.uniform(0, math.tau)
-        for i in range(5):
-            ang = base_ang + i * (math.tau / 5) + self._rng.uniform(-0.25, 0.25)
-            sparks.append(
+        for i in range(count):
+            ang = base_ang + i * (math.tau / count) + self._rng.uniform(-0.28, 0.28)
+            particles.append(
                 {
                     "ang": ang,
-                    "dist": self._rng.uniform(16.0, 28.0),
-                    "size": self._rng.uniform(3.5, 5.5),
-                    "color": self._rng.choice(self._PALETTE),
+                    "dist": self._rng.uniform(18.0, 34.0),
+                    "size": self._rng.uniform(4.0, 6.8),
+                    "color": self._rng.choice(pal),
+                    "spin": self._rng.uniform(-180.0, 180.0),
+                    "rot0": self._rng.uniform(0.0, 360.0),
+                    "drift_y": -10.0 if kind in ("hearts", "bubbles") else (14.0 if kind == "petals" else 0.0),
                 }
             )
         self._bursts.append(
             {
+                "kind": kind,
                 "x": float(local_pos.x()),
                 "y": float(local_pos.y()),
                 "t0": t0,
-                "life": 0.34,
+                "life": 0.42 if kind in ("petals", "bubbles", "hearts") else 0.36,
                 "color": color,
-                "sparks": sparks,
+                "particles": particles,
             }
         )
         self.setGeometry(self._host.rect())
@@ -228,28 +274,54 @@ class ClickSparkleOverlay(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         ink = QColor(COLORS["line"])
         for b in self._bursts:
+            kind = b["kind"]
             u = max(0.0, min(1.0, (now - b["t0"]) / b["life"]))
             eased = 1.0 - (1.0 - u) ** 3
             alpha = max(0.0, 1.0 - u)
 
-            # Expanding 2D pastel comic ring
-            ring_r = 4.0 + eased * 20.0
+            # Expanding 2D comic ring
+            ring_r = 4.0 + eased * 22.0
             c = QColor(b["color"])
             c.setAlphaF(alpha * 0.78)
             p.setPen(QPen(c, max(1.2, 2.6 * (1.0 - u))))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawEllipse(QPointF(b["x"], b["y"]), ring_r, ring_r)
 
-            # Tiny 4-point anime sparkles flying outward
-            for sp in b["sparks"]:
-                sx = b["x"] + math.cos(sp["ang"]) * sp["dist"] * eased
-                sy = b["y"] + math.sin(sp["ang"]) * sp["dist"] * eased
-                sz = sp["size"] * (1.0 - 0.55 * u)
+            for pt in b["particles"]:
+                sx = b["x"] + math.cos(pt["ang"]) * pt["dist"] * eased
+                sy = b["y"] + math.sin(pt["ang"]) * pt["dist"] * eased + pt["drift_y"] * (u * u)
+                sz = pt["size"] * (1.0 - 0.45 * u)
                 p.save()
                 p.setOpacity(alpha)
-                p.setPen(QPen(ink, 0.9))
-                p.setBrush(QColor(sp["color"]))
-                p.drawPath(sparkle_path(sx, sy, sz, 0.22))
+                p.translate(sx, sy)
+                if kind == "sparkle":
+                    p.setPen(QPen(ink, 0.9))
+                    p.setBrush(QColor(pt["color"]))
+                    p.drawPath(sparkle_path(0.0, 0.0, sz, 0.24))
+                elif kind == "hearts":
+                    p.rotate(pt["spin"] * 0.12 * u)
+                    p.setPen(QPen(ink, 0.9))
+                    p.setBrush(QColor(pt["color"]))
+                    p.drawPath(heart_path(0.0, 0.0, sz * 1.15))
+                elif kind == "petals":
+                    p.rotate(pt["rot0"] + pt["spin"] * u)
+                    p.setPen(QPen(QColor("#D96B8A"), 0.9))
+                    p.setBrush(QColor(pt["color"]))
+                    p.drawEllipse(QRectF(-sz * 1.1, -sz * 0.55, sz * 2.2, sz * 1.1))
+                elif kind == "bubbles":
+                    bc = QColor(pt["color"])
+                    bc.setAlphaF(0.45)
+                    p.setPen(QPen(QColor("#2E78C9"), 1.1))
+                    p.setBrush(bc)
+                    p.drawEllipse(QPointF(0.0, 0.0), sz, sz)
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QColor(255, 255, 255, 220))
+                    p.drawEllipse(QPointF(-sz * 0.32, -sz * 0.32), sz * 0.26, sz * 0.26)
+                elif kind == "confetti":
+                    p.rotate(pt["rot0"] + pt["spin"] * u)
+                    p.setPen(QPen(ink, 0.8))
+                    p.setBrush(QColor(pt["color"]))
+                    p.drawRoundedRect(QRectF(-sz * 0.9, -sz * 0.5, sz * 1.8, sz), 1.5, 1.5)
                 p.restore()
         p.end()
 
@@ -356,6 +428,9 @@ class AnimatedStackedWidget(QStackedWidget):
 
 
 __all__ = [
+    "CLICK_EFFECT_CATALOG",
+    "active_click_effect",
+    "set_active_click_effect",
     "HoverPressMotion",
     "install_motion",
     "ClickSparkleOverlay",

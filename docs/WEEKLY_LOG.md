@@ -87,6 +87,20 @@ To maximize engineering quality across distinct domains, development followed a 
   - `5 / 5` native Windows Qt v3 E2E suites passed (empty dual-rail start, DDL radar, Claude Agent auto-switch to ZipZipPipe Claude-tan + `一键告诉 Claude` + `Claude 助手`, ChatGPT/Gemini quick-switch, hover/press motion & click sparkle overlay, 10-avatar Settings & 10-brand Agent Hub presets), visually audited across all 8 screenshots.
   - Rebuilt & live-verified standalone **`dist\MotePlanner.exe` (`40.05 MB`)**: child Qt `HWND` created, embedded `/api/health` OK, `/api/bootstrap` confirmed `tasks=0`, `avatar_id=ai_deepseek`.
 
+### v4 HD Art Polish, Dual Style (立绘 / Q版), Community Personas, 10/80/10 Week Rail & 1K/2K Adaptation (2026-11-28 Late Night)
+- **Full-HD Standard & Q-Chibi Dual Art Packs (`avatar_style: "standard" | "chibi"`)**:
+  - Re-extracted all 10 standard ZipZipPipe artworks at full native HD resolution (`~630×1150`, over 2× sharper than v3) and bundled all 10 unified ZipZipPipe 2-head Q-chibis (`assets/avatars/chibi/ai_*.png`), eliminating blurriness on HiDPI screens.
+  - Enlarged companion stage to **`224×224` on 1K** and **`248×248` on 2K**, with ahoge-aware face centering for crisp circular portraits.
+- **10 Authentic Community-Lore AI-chan Personas (`backend/app/pet_engine.py`)**: Wrote distinct bilingual voice lines across all 6 moods + pat + completion for every character (DeepSeek whale maid / R1 deep thinking, Claude polite literary scholar, ChatGPT white-dragon senior, Gemini million-token catgirl, Grok tsundere axe twin-tails, Kimi moonlit long-doc maid, GLM gothic lady, Qwen porcelain-fan scholar, Doubao energetic buddy, MiniMax shell director).
+- **10% / 80% / 10% Left Calendar Rail (`_WeekEdgeZone`)**: Centered the 7 day cells in the middle **80%** of the rail, turning the clean **10% top blank space** into a 1-click **Previous Week** trigger and the **10% bottom blank space** into a 1-click **Next Week** trigger with directional slide animations.
+- **Customizable Front-Layer AI-chans & 6 Click Particle Effects**:
+  - Added `pinned_avatars` toggles (`✓ 首页显示` + `全部显示` / `精选 4 款` presets) in Settings so users choose exactly which AI-chans appear on the main screen's Right Rail 2.
+  - Added 6 selectable 2D click particle effects (`sparkle`, `hearts`, `petals`, `bubbles`, `confetti`, `none`) in `ClickSparkleOverlay` with instant live preview inside Settings.
+- **3-Second Minimal First-Launch Card (`QuickWelcomeDialog`) & 1K/2K Auto-Sizing**:
+  - Added a frictionless 3-choice taste card on very first launch (AI-chan + Standard/Chibi + primary focus, with instant Skip) so users touch core scheduling immediately without lengthy guides.
+  - Window opens spaciously sized and centered for both **1K (1080p)** and **2K (1440p)** displays and adapts dynamically on resize.
+- **Verification**: `45 / 45` backend pytest passed (`0` WebView imports), all v4 GUI E2E assertions passed & visually verified across 1K (`1520×920`) and 2K (`1800×1020`) screenshots, and standalone `dist\MotePlanner.exe` rebuilt and live-verified.
+
 ---
 
 ## Week 4 Plan (Upcoming)

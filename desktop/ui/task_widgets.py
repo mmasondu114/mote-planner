@@ -37,6 +37,7 @@ from .pet_widget import (
     active_avatar,
     avatar_call_name,
     avatar_display_name,
+    persona_whisper_text,
 )
 from .theme import (
     COLORS,
@@ -114,6 +115,10 @@ _T: dict[str, tuple[str, str]] = {
     # Calendar & Timetable
     "today_tag": ("今天", "Today"),
     "back_today": ("回今天", "Today"),
+    "prev_week": ("▲ 上一周", "▲ Prev"),
+    "next_week": ("▼ 下一周", "▼ Next"),
+    "prev_week_h": ("◀ 上周", "◀ Prev"),
+    "next_week_h": ("下周 ▶", "Next ▶"),
     "week_fmt": ("{m}月 第{w}周", "{mon} · W{w}"),
     "add_task": ("新建任务", "New Task"),
     "quick_import": ("1-3m 速建", "Quick Import"),
@@ -146,8 +151,8 @@ _T: dict[str, tuple[str, str]] = {
     "btn_tired": ("有点累了", "Feeling Tired"),
     "btn_tired_on": ("轻松模式中 · 点我重排", "Low Energy · Replan"),
     "btn_urgent": ("紧急插入", "Urgent Drop-in"),
-    # Right Rail 2: 10 AI-chans + DDL Radar
-    "rail2_avatars": ("AI 娘快切 · 10款", "AI-chan Switch"),
+    # Right Rail 2: Pinned ZipZipPipe AI-chans + DDL Radar
+    "rail2_avatars": ("AI 娘快切 · {n}款", "AI-chans · {n}"),
     "rail2_auto_hint": ("随接入 Agent 自动联动", "Auto-syncs with Agent"),
     "rail2_radar": ("近期 DDL 雷达", "Upcoming DDLs"),
     "rail2_radar_empty": ("暂无紧急 DDL ✨\n放心按节奏推进～", "No urgent DDLs ✨\nSmooth sailing!"),
@@ -891,8 +896,8 @@ class _MiniDayCell(QFrame):
             self.setMinimumHeight(64)
             self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         else:
-            self.setFixedHeight(66)
-            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            self.setMinimumHeight(54)
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         if is_selected:
             bg = COLORS["lemon_soft"]
@@ -1085,11 +1090,54 @@ class _NotebookCenterCard(QFrame):
         super().paintEvent(event)
 
 
+class _WeekEdgeZone(QFrame):
+    """Minimal clickable 10% top/bottom (or left/right) blank zone to jump prev/next week."""
+
+    clicked = Signal()
+
+    def __init__(self, hint: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("WeekEdgeZone")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setStyleSheet(
+            f"QFrame#WeekEdgeZone {{ background: rgba(255, 253, 248, 0.35); border: 1.5px dashed transparent;"
+            f" border-radius: 12px; }}"
+            f"QFrame#WeekEdgeZone:hover {{ background: {COLORS['lemon_soft']}; border: 1.5px dashed {COLORS['line']}; }}"
+            "QLabel { border: none; background: transparent; }"
+        )
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(4, 2, 4, 2)
+        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl = QLabel(hint, self)
+        self._lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl.setStyleSheet(f"color: {COLORS['subtle']}; font-size: 10.5px; font-weight: 800;")
+        lay.addWidget(self._lbl)
+        install_motion(self, rest_y=0.0, hover_y=3.0, press_y=0.0, shadow_color=COLORS["depth"])
+
+    def set_hint(self, text: str) -> None:
+        self._lbl.setText(text)
+        self.setToolTip(text)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._lbl.setStyleSheet(f"color: {COLORS['ink']}; font-size: 11px; font-weight: 900;")
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._lbl.setStyleSheet(f"color: {COLORS['subtle']}; font-size: 10.5px; font-weight: 800;")
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
+
+
 # ---------------------------------------------------------------------------
-# Right Rail 2 Cards: 10 ZipZipPipe AI-chan Quick Tiles & Upcoming DDL Radar
+# Right Rail 2 Cards: Pinned ZipZipPipe AI-chan Quick Tiles & Upcoming DDL Radar
 # ---------------------------------------------------------------------------
 class _QuickAvatarTile(QFrame):
-    """Compact 2D sticker tile for one of the 10 ZipZipPipe AI-chans."""
+    """Compact 2D sticker tile for one of the ZipZipPipe AI-chans."""
 
     clicked = Signal(str)
 
@@ -1099,6 +1147,7 @@ class _QuickAvatarTile(QFrame):
         *,
         active: bool,
         lang: str,
+        tile_height: int = 54,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -1111,7 +1160,7 @@ class _QuickAvatarTile(QFrame):
 
         self.setObjectName("QuickAvatarTile")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFixedHeight(54)
+        self.setFixedHeight(tile_height)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setToolTip(f"{full_name}\n{tag}" if tag else full_name)
 
@@ -1131,13 +1180,15 @@ class _QuickAvatarTile(QFrame):
         lay.setContentsMargins(4, 4, 4, 3)
         lay.setSpacing(2)
 
-        orb = MoteOrbAvatar(28, "cheering" if active else "calm", avatar_id=self._avatar_id, parent=self)
+        orb_sz = 34 if tile_height >= 60 else 30
+        orb = MoteOrbAvatar(orb_sz, "cheering" if active else "calm", avatar_id=self._avatar_id, parent=self)
         lay.addWidget(orb, 0, Qt.AlignmentFlag.AlignHCenter)
 
         lbl = QLabel(call_txt, self)
         lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lbl.setStyleSheet(
-            f"color: {accent if active else COLORS['ink']}; font-size: 10px; font-weight: {'900' if active else '800'};"
+            f"color: {accent if active else COLORS['ink']}; font-size: {'10.5px' if tile_height >= 60 else '10px'};"
+            f" font-weight: {'900' if active else '800'};"
         )
         lay.addWidget(lbl)
 
@@ -1249,6 +1300,8 @@ class TaskListPage(PaperCanvas):
         self._persona_zh = "DeepSeek"
         self._persona_en = "DeepSeek"
         self._active_agent: dict | None = None
+        self._pinned_avatars: list[str] = [m["id"] for m in AVATAR_CATALOG]
+        self._screen_tier = "1k"
 
         self._week_start = "sunday"
         self._cal_orient = "vertical"
@@ -1328,13 +1381,42 @@ class TaskListPage(PaperCanvas):
         ws = str(prefs.get("week_start") or "sunday")
         co = str(prefs.get("calendar_orientation") or "vertical")
         to = str(prefs.get("timetable_orientation") or "vertical")
+        pinned = prefs.get("pinned_avatars")
+        if isinstance(pinned, list) and pinned:
+            valid_ids = {m["id"] for m in AVATAR_CATALOG}
+            filtered = [str(x) for x in pinned if str(x) in valid_ids]
+            self._pinned_avatars = filtered if filtered else [m["id"] for m in AVATAR_CATALOG]
+        else:
+            self._pinned_avatars = [m["id"] for m in AVATAR_CATALOG]
         need_rebuild = (co != self._cal_orient)
         self._week_start = ws if ws in ("sunday", "monday") else "sunday"
         self._cal_orient = co if co in ("vertical", "horizontal") else "vertical"
         self._tt_orient = to if to in ("vertical", "horizontal") else "vertical"
         if need_rebuild:
             self._build_layout_shell()
+            self._apply_current_scale_dims()
         self._refresh_all()
+
+    def apply_screen_scale(self, win_width: int, _win_height: int = 900) -> None:
+        """Responsively enlarge companion stage & rails for 1K (1080p) and 2K (1440p) monitors."""
+        tier = "2k" if win_width >= 1660 else ("1k" if win_width >= 1380 else "compact")
+        if tier == self._screen_tier:
+            return
+        self._screen_tier = tier
+        self._apply_current_scale_dims()
+
+    def _apply_current_scale_dims(self) -> None:
+        if self._screen_tier == "2k":
+            wk_w, rc1_w, pet_sz, rc2_w = 168, 296, 248, 240
+        elif self._screen_tier == "1k":
+            wk_w, rc1_w, pet_sz, rc2_w = 154, 272, 224, 224
+        else:
+            wk_w, rc1_w, pet_sz, rc2_w = 144, 252, 204, 210
+        if self._cal_orient != "horizontal":
+            self._week_frame.setFixedWidth(wk_w)
+        self._right_col.setFixedWidth(rc1_w)
+        self._pet_widget.setFixedSize(pet_sz, pet_sz)
+        self._right_rail2.setFixedWidth(rc2_w)
 
     def set_filters(self, _sort_by: str, status_filter: str) -> None:
         self._status_filter = status_filter
@@ -1351,7 +1433,7 @@ class TaskListPage(PaperCanvas):
     def _build_layout_shell(self) -> None:
         clear_layout(self._shell_lay)
 
-        # 1. Week strip container (left vertical OR top horizontal)
+        # 1. Week strip container: exact 10% Prev-Week blank | 80% Middle 7 Days | 10% Next-Week blank
         self._week_frame = QFrame(self._shell_host)
         self._week_frame.setObjectName("WeekStrip")
         self._week_frame.setStyleSheet(
@@ -1359,53 +1441,64 @@ class TaskListPage(PaperCanvas):
             f" border-bottom: 4px solid {COLORS['depth']}; border-radius: 18px; }}"
             "QLabel { border: none; background: transparent; }"
         )
-        wf_lay = QVBoxLayout(self._week_frame)
-        wf_lay.setContentsMargins(10, 10, 10, 10)
-        wf_lay.setSpacing(8)
+        horiz_cal = self._cal_orient == "horizontal"
+        wf_lay: QHBoxLayout | QVBoxLayout = QHBoxLayout(self._week_frame) if horiz_cal else QVBoxLayout(self._week_frame)
+        wf_lay.setContentsMargins(8, 6, 8, 6)
+        wf_lay.setSpacing(5)
 
-        # Week header nav
-        wnav = QHBoxLayout()
-        wnav.setSpacing(4)
-        self._prev_wk_btn = make_icon_button("chevron_left", "Prev week", COLORS["ink"], 14, self._week_frame)
-        self._prev_wk_btn.clicked.connect(lambda: self._shift_week(-7))
-        install_motion(self._prev_wk_btn, rest_y=0.5, hover_y=3.0, press_y=0.0)
-        self._wk_title = QLabel("", self._week_frame)
+        # Top (or Left) 10% blank clickable zone -> Previous Week
+        self._prev_wk_zone = _WeekEdgeZone("", self._week_frame)
+        self._prev_wk_zone.clicked.connect(lambda: self._shift_week(-7))
+
+        # Middle 80% date strip container (centered month label + 7 day cells)
+        self._mid_week_box = QWidget(self._week_frame)
+        self._mid_week_box.setObjectName("Transparent")
+        mid_lay = QVBoxLayout(self._mid_week_box)
+        mid_lay.setContentsMargins(0, 0, 0, 0)
+        mid_lay.setSpacing(5)
+
+        wk_head = QHBoxLayout()
+        wk_head.setSpacing(4)
+        self._wk_title = QLabel("", self._mid_week_box)
         self._wk_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._wk_title.setStyleSheet(f"color: {COLORS['ink']}; font-size: 11.5px; font-weight: 900;")
-        self._next_wk_btn = make_icon_button("chevron_right", "Next week", COLORS["ink"], 14, self._week_frame)
-        self._next_wk_btn.clicked.connect(lambda: self._shift_week(7))
-        install_motion(self._next_wk_btn, rest_y=0.5, hover_y=3.0, press_y=0.0)
-        wnav.addWidget(self._prev_wk_btn)
-        wnav.addWidget(self._wk_title, 1)
-        wnav.addWidget(self._next_wk_btn)
-        wf_lay.addLayout(wnav)
-
-        self._today_jump_btn = QPushButton("", self._week_frame)
+        self._today_jump_btn = QPushButton("", self._mid_week_box)
         self._today_jump_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._today_jump_btn.setStyleSheet(
             f"QPushButton {{ background: {COLORS['brand_soft']}; color: {COLORS['brand_text']};"
-            f" border: 1.5px solid {COLORS['line']}; border-radius: 9px; padding: 3px 8px; font-size: 11px; font-weight: 800; }}"
+            f" border: 1.5px solid {COLORS['line']}; border-radius: 8px; padding: 1px 6px; font-size: 10px; font-weight: 800; }}"
             f"QPushButton:hover {{ background: {COLORS['lemon_soft']}; }}"
         )
         self._today_jump_btn.clicked.connect(lambda: self.select_date(now_local().date()))
-        install_motion(self._today_jump_btn, rest_y=1.0, hover_y=3.8, press_y=0.0)
-        wf_lay.addWidget(self._today_jump_btn)
+        install_motion(self._today_jump_btn, rest_y=1.0, hover_y=3.5, press_y=0.0)
+        wk_head.addWidget(self._wk_title, 1)
+        wk_head.addWidget(self._today_jump_btn)
+        mid_lay.addLayout(wk_head)
 
-        self._days_host = QWidget(self._week_frame)
+        self._days_host = QWidget(self._mid_week_box)
         self._days_host.setObjectName("Transparent")
-        if self._cal_orient == "horizontal":
+        if horiz_cal:
             self._days_lay: QHBoxLayout | QVBoxLayout = QHBoxLayout(self._days_host)
-            self._days_lay.setSpacing(8)
+            self._days_lay.setSpacing(7)
             self._week_frame.setMinimumWidth(0)
             self._week_frame.setMaximumWidth(16777215)
             self._week_frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         else:
             self._days_lay = QVBoxLayout(self._days_host)
             self._days_lay.setSpacing(6)
-            self._week_frame.setFixedWidth(146)
+            self._week_frame.setFixedWidth(154)
             self._week_frame.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
         self._days_lay.setContentsMargins(0, 0, 0, 0)
-        wf_lay.addWidget(self._days_host, 1)
+        mid_lay.addWidget(self._days_host, 1)
+
+        # Bottom (or Right) 10% blank clickable zone -> Next Week
+        self._next_wk_zone = _WeekEdgeZone("", self._week_frame)
+        self._next_wk_zone.clicked.connect(lambda: self._shift_week(7))
+
+        # Exact 10% / 80% / 10% stretch ratio!
+        wf_lay.addWidget(self._prev_wk_zone, 1)
+        wf_lay.addWidget(self._mid_week_box, 8)
+        wf_lay.addWidget(self._next_wk_zone, 1)
 
         # 2. Giant Center Focal Day Timetable Card
         self._center_card = _NotebookCenterCard(self._shell_host)
@@ -1470,10 +1563,10 @@ class TaskListPage(PaperCanvas):
         self._tt_scroll.setWidget(self._tt_body)
         cc_lay.addWidget(self._tt_scroll, 1)
 
-        # 3. Right Rail 1: Cute 2D AI-chan Companion + SUPER PROMINENT "一键告诉 XXX" Buttons
+        # 3. Right Rail 1: Bigger HD 2D AI-chan Companion + SUPER PROMINENT "一键告诉 XXX" Buttons
         self._right_col = QWidget(self._shell_host)
         self._right_col.setObjectName("Transparent")
-        self._right_col.setFixedWidth(242)
+        self._right_col.setFixedWidth(272)
         rc_lay = QVBoxLayout(self._right_col)
         rc_lay.setContentsMargins(0, 0, 0, 0)
         rc_lay.setSpacing(10)
@@ -1492,7 +1585,7 @@ class TaskListPage(PaperCanvas):
 
         pet_top = QHBoxLayout()
         self._pet_name_lbl = QLabel("", self._pet_card)
-        self._pet_name_lbl.setStyleSheet(f"color: {COLORS['ink']}; font-size: 12.5px; font-weight: 900;")
+        self._pet_name_lbl.setStyleSheet(f"color: {COLORS['ink']}; font-size: 13px; font-weight: 900;")
         self._switch_avatar_btn = QPushButton("", self._pet_card)
         self._switch_avatar_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._switch_avatar_btn.setStyleSheet(
@@ -1507,7 +1600,7 @@ class TaskListPage(PaperCanvas):
         pc_lay.addLayout(pet_top)
 
         self._pet_widget = MotePetWidget("stage", self._pet_card)
-        self._pet_widget.setFixedSize(180, 180)
+        self._pet_widget.setFixedSize(224, 224)
         self._pet_widget.clicked.connect(self.pet_patted.emit)
         pc_lay.addWidget(self._pet_widget, 0, Qt.AlignmentFlag.AlignHCenter)
 
@@ -1623,10 +1716,10 @@ class TaskListPage(PaperCanvas):
         rc_lay.addWidget(self._status_card)
         rc_lay.addStretch(1)
 
-        # 4. Right Rail 2: 10 ZipZipPipe AI-chan Wall + Upcoming DDL Radar & Active Agent
+        # 4. Right Rail 2: Pinned ZipZipPipe AI-chan Wall + Upcoming DDL Radar & Active Agent
         self._right_rail2 = QWidget(self._shell_host)
         self._right_rail2.setObjectName("Transparent")
-        self._right_rail2.setFixedWidth(214)
+        self._right_rail2.setFixedWidth(224)
         r2_lay = QVBoxLayout(self._right_rail2)
         r2_lay.setContentsMargins(0, 0, 0, 0)
         r2_lay.setSpacing(10)
@@ -1756,6 +1849,9 @@ class TaskListPage(PaperCanvas):
         days = self._week_days()
         mid = days[3]
         week_num = (mid.day - 1) // 7 + 1
+        horiz = self._cal_orient == "horizontal"
+        self._prev_wk_zone.set_hint(_t("prev_week_h" if horiz else "prev_week", lang))
+        self._next_wk_zone.set_hint(_t("next_week_h" if horiz else "next_week", lang))
         self._wk_title.setText(
             _t("week_fmt", lang, m=mid.month, mon=_MONTH_EN[mid.month], w=week_num)
         )
@@ -1771,7 +1867,6 @@ class TaskListPage(PaperCanvas):
             by_day.setdefault(td, []).append(str(t.get("priority") or "P2"))
 
         clear_layout(self._days_lay)
-        horiz = self._cal_orient == "horizontal"
         for day in days:
             cell = _MiniDayCell(
                 day,
@@ -1783,9 +1878,7 @@ class TaskListPage(PaperCanvas):
                 parent=self._days_host,
             )
             cell.clicked.connect(self.select_date)
-            self._days_lay.addWidget(cell)
-        if not horiz:
-            self._days_lay.addStretch(1)
+            self._days_lay.addWidget(cell, 1)
 
     def _render_center_timetable(self) -> None:
         lang = self._lang
@@ -1907,8 +2000,9 @@ class TaskListPage(PaperCanvas):
         self._pet_name_lbl.setText(avatar_display_name(aid, lang))
         self._switch_avatar_btn.setText(_t("change_avatar", lang))
 
+        # Prefer server persona whisper (includes pat/completed reactions); fallback to local persona table
         whisper = pet.get("whisper_en") if lang == "en" else pet.get("whisper")
-        self._whisper_lbl.setText(str(whisper or _t("default_whisper", lang)))
+        self._whisper_lbl.setText(str(whisper or persona_whisper_text(aid, mood, lang)))
 
         lvl = int(pet.get("level") or 1)
         set_badge(self._lvl_badge, _t("level", lang, n=lvl), "mint")
@@ -1932,15 +2026,22 @@ class TaskListPage(PaperCanvas):
         lang = self._lang
         cur_aid, _ = active_avatar()
 
-        # 1. 10 ZipZipPipe AI-chan 2x5 quick switcher wall
-        self._rail2_av_title.setText(_t("rail2_avatars", lang))
+        # 1. User-selected ZipZipPipe AI-chans shown on the front layer
+        pinned_set = set(self._pinned_avatars or [m["id"] for m in AVATAR_CATALOG])
+        visible_catalog = [m for m in AVATAR_CATALOG if m["id"] in pinned_set]
+        if not visible_catalog:
+            visible_catalog = [AVATAR_CATALOG[0]]
+        tile_h = 62 if len(visible_catalog) <= 6 else 54
+
+        self._rail2_av_title.setText(_t("rail2_avatars", lang, n=len(visible_catalog)))
         self._rail2_av_hint.setText(_t("rail2_auto_hint", lang))
         clear_layout(self._avatar_grid)
-        for idx, meta in enumerate(AVATAR_CATALOG):
+        for idx, meta in enumerate(visible_catalog):
             tile = _QuickAvatarTile(
                 meta,
                 active=(meta["id"] == cur_aid),
                 lang=lang,
+                tile_height=tile_h,
                 parent=self._avatar_grid_host,
             )
             tile.clicked.connect(self.avatar_quick_selected.emit)

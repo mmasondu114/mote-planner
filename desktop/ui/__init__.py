@@ -4,11 +4,14 @@ Import ``APP_QSS`` (or call ``apply_theme(app)``) once at startup, then compose 
 Every widget exposes ``set_language('zh' | 'en')`` and communicates only through Qt Signals.
 """
 from .animations import (
+    CLICK_EFFECT_CATALOG,
     AnimatedStackedWidget,
     ClickSparkleOverlay,
     HoverPressMotion,
+    active_click_effect,
     install_motion,
     play_slide_transition,
+    set_active_click_effect,
 )
 from .theme import (
     APP_QSS,
@@ -26,10 +29,13 @@ from .pet_widget import (
     MoteOrbAvatar,
     MotePetWidget,
     active_avatar,
+    active_avatar_style,
     avatar_call_name,
     avatar_display_name,
     detect_agent_persona,
+    persona_whisper_text,
     set_active_avatar,
+    set_active_avatar_style,
 )
 from .task_widgets import (
     PetCompanionBanner,
@@ -43,13 +49,17 @@ from .chat_widgets import AIChatPage, ChatBubbleWidget, MultimodalInputBar, Prop
 from .onboarding_dialog import OnboardingDialog
 from .agent_drawer import AgentHubDialog
 from .settings_dialog import SettingsDialog
+from .welcome_dialog import QuickWelcomeDialog
 
 __all__ = [
+    "CLICK_EFFECT_CATALOG",
     "AnimatedStackedWidget",
     "ClickSparkleOverlay",
     "HoverPressMotion",
+    "active_click_effect",
     "install_motion",
     "play_slide_transition",
+    "set_active_click_effect",
     "APP_QSS",
     "COLORS",
     "MOOD_PALETTES",
@@ -63,10 +73,13 @@ __all__ = [
     "MotePetWidget",
     "MoteOrbAvatar",
     "active_avatar",
+    "active_avatar_style",
     "avatar_call_name",
     "avatar_display_name",
     "detect_agent_persona",
+    "persona_whisper_text",
     "set_active_avatar",
+    "set_active_avatar_style",
     "TaskDialog",
     "UrgentDropInDialog",
     "PetCompanionBanner",
@@ -80,4 +93,5 @@ __all__ = [
     "OnboardingDialog",
     "AgentHubDialog",
     "SettingsDialog",
+    "QuickWelcomeDialog",
 ]

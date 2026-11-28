@@ -134,3 +134,35 @@ def test_completed_today_uses_completion_time_after_edit():
             assert pet_engine.get_pet_state(conn, tomorrow).stats.completed_today == 0
     finally:
         database.close()
+
+
+def test_community_personas_and_v4_preferences_preserve_planning_signature():
+    database = db.Database(":memory:")
+    try:
+        with database.transaction(write=True) as conn:
+            db.seed(conn, "fresh_onboarding")
+            p0 = db.preferences(conn)
+            sig0 = db.planning_signature([], p0)
+            p1 = p0.model_copy(
+                update={
+                    "avatar_id": "ai_grok",
+                    "avatar_style": "chibi",
+                    "click_effect": "petals",
+                    "pinned_avatars": ["ai_deepseek", "ai_claude", "ai_grok"],
+                }
+            )
+            db.put_preferences(conn, p1)
+            assert db.planning_signature([], db.preferences(conn)) == sig0
+            state_grok = pet_engine.get_pet_state(conn, NOW)
+            assert state_grok.whisper != pet_engine.persona_whisper("ai_deepseek", "thinking")[0]
+            pat_grok = pet_engine.interact(conn, "pat", NOW)
+            assert "双马尾" in pat_grok.whisper
+            # All 10 ZipZipPipe AI-chans have distinct non-empty persona whispers
+            for aid in (
+                "ai_deepseek", "ai_claude", "ai_chatgpt", "ai_gemini", "ai_grok",
+                "ai_kimi", "ai_glm", "ai_qwen", "ai_doubao", "ai_minimax",
+            ):
+                zh, en = pet_engine.persona_whisper(aid, "calm")
+                assert zh and en
+    finally:
+        database.close()

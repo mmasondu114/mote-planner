@@ -15,28 +15,29 @@ Mote Planner is an interactive scheduling and deadline-management desktop applic
 ## Core 2-Page Interface (Native PySide6 Screenshots)
 
 - **Page 1 — 2D Calendar & Dual-Rail Workspace (`日历任务`)**:
-  - **Left Rail**: Vertical `Sun → Sat` week mini-cells (configurable to `Mon → Sun` or top horizontal strip in Settings); clicking any day smoothly slides the giant center timetable to that date.
+  - **Left Rail (10% / 80% / 10%)**: Middle 80% displays the 7 week mini-cells (`Sun → Sat` or `Mon → Sun`); clicking the clean 10% top blank zone smoothly slides to **Previous Week**, and clicking the 10% bottom blank zone slides to **Next Week**.
   - **Giant Center Timetable**: Dot-grid 2D notebook showing `上午` / `下午` / `晚上` time segments (animated vertical ↔ horizontal toggle), blank-slot click to create a task pre-filled with that date & hour, and inline `提前完成` / `推到明天` / `推到后面` at the back of every task card.
-  - **Right Rail 1**: 60fps `QPainter` **ZipZipPipe 2D AI-chan** companion stage + prominent **`一键告诉 {品牌}`** (`DeepSeek` / `Claude` / `ChatGPT` / `Gemini` / `Grok` / `Kimi` / `GLM` / `千问` / `豆包` / `MiniMax`) disruption buttons (`晚了 45 分钟`, `有点累了`, `紧急插入`) that **automatically switch persona & character** when you activate a connected Agent.
-  - **Right Rail 2**: All **10 ZipZipPipe AI-chan** quick-switch tiles (referencing Bilibili `BV1jQ4M69EKZ`), **Upcoming DDL Radar**, and active Agent quick-switcher.
-  - **Full Tactile Motion**: 60fps hover-lift + click squish-rebound (`HoverPressMotion`), global 2D comic click sparkles (`ClickSparkleOverlay`), and slide/fade transitions (`AnimatedStackedWidget`, `play_slide_transition`) across every switch.
+  - **Right Rail 1**: Large crisp HiDPI (`224px` on 1K / `248px` on 2K) **ZipZipPipe 2D AI-chan** companion stage supporting BOTH **Full-HD Standard Art (`目前立绘`)** and **Full-HD Q-Chibi (`Q版萌系`)**, with **community-lore persona voice lines** for every character and prominent **`一键告诉 {品牌}`** buttons (`晚了 45 分钟`, `有点累了`, `紧急插入`) that auto-switch when you activate a connected Agent.
+  - **Right Rail 2**: User-customizable front-layer **ZipZipPipe AI-chan** quick-switch wall (pick which characters appear in Settings), **Upcoming DDL Radar**, and active Agent quick-switcher.
+  - **Full Tactile Motion & Selectable Click Particles**: 60fps hover-lift + click squish-rebound (`HoverPressMotion`), **6 user-selectable click particle effects** (`✦ 漫画星光` / `♥ 元气爱心` / `✿ 樱花花瓣` / `○ 蓝鲸泡泡` / `◆ 手账彩纸` / `✕ 关闭`) in Settings with instant live preview, and directional slide/fade transitions across every view switch.
 - **Page 2 — AI Chat (`AI 对话`)**: Multimodal composer (Text + Voice + Image/Clipboard Paste/Drag-Drop), dynamic `{品牌} 助手` persona synced with the connected Agent, inline `ProposalDiffCard`s with **MACP Compliance Shields**, and 1-click Apply/Dismiss.
 - **Auxiliary Modals**:
+  - **3-Second First-Launch Taste Picker (`QuickWelcomeDialog`)**: Minimal 3-tap starter card (AI-chan + Standard/Chibi + primary focus) — no bloated tutorials, straight into the core calendar.
   - **1–3 Min Fast Setup Wizard** (with live elapsed timer)
-  - **Settings Dialog** (all 10 ZipZipPipe AI-chans + custom 2D PNG upload + calendar/timetable layout preferences)
+  - **Settings Dialog** (Standard vs Q-Chibi toggle, all 10 ZipZipPipe AI-chans with front-layer `首页显示` switches, 6 click particle effects, custom PNG upload & calendar layout preferences)
   - **Multi-Agent Hub & MACP Parity Benchmark Dialog** (10-brand 1-click presets + side-by-side Raw vs Constrained score comparison)
 
-| Clean Empty Dual-Rail Calendar (`一键告诉 DeepSeek`) | Calendar Tasks + DDL Radar + 10 ZipZipPipe AI-chans |
+| 3-Second First-Launch Taste Picker | 1K Spacious Dual-Rail (`10%/80%/10%` Left Rail + HD DeepSeek) |
 |---|---|
-| ![Empty Dual-Rail Calendar](docs/screenshots/01_empty_calendar_v3.png) | ![Calendar Tasks Dual-Rail](docs/screenshots/02_calendar_tasks_v3.png) |
+| ![Quick Welcome](docs/screenshots/08_quick_welcome_v4.png) | ![1K HD Standard](docs/screenshots/09_1k_hd_standard_v4.png) |
 
-| Agent Auto-Switch (`Claude 娘` + `一键告诉 Claude`) | Click Sparkle + Quick Switch (`ChatGPT 娘`) |
+| Settings: Standard vs Q-Chibi + Front-Layer Pins + Click FX | 2K Spacious (`248px` Q-Chibi + 4 Pinned AI-chans + Persona Lines) |
 |---|---|
-| ![Claude Auto-Switch](docs/screenshots/04_agent_auto_claude_v3.png) | ![ChatGPT Click Sparkle](docs/screenshots/05_chatgpt_sparkle_v3.png) |
+| ![Settings v4](docs/screenshots/10_settings_chibi_pins_fx_v4.png) | ![2K Chibi Gemini](docs/screenshots/11_2k_chibi_pinned4_v4.png) |
 
-| Horizontal 3-Column Timetable | Settings: All 10 ZipZipPipe 2D AI-chans |
+| Agent Auto-Switch (`Claude 娘` + `一键告诉 Claude`) | 2K Q-Chibi Grok Persona + Hearts Click Particles |
 |---|---|
-| ![Horizontal Timetable](docs/screenshots/03_horizontal_timetable_v3.png) | ![10 AI-chans Settings](docs/screenshots/06_settings_10_avatars_v3.png) |
+| ![Claude Auto-Switch](docs/screenshots/04_agent_auto_claude_v3.png) | ![2K Chibi Grok Hearts](docs/screenshots/12_2k_grok_hearts_v4.png) |
 
 ---
 

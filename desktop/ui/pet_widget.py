@@ -165,6 +165,10 @@ def _valid_avatar_id(avatar_id: str | None) -> str:
     return aid if (aid == "custom" or aid in _CATALOG_BY_ID) else DEFAULT_AVATAR_ID
 
 
+def _valid_avatar_style(style: str | None) -> str:
+    return "chibi" if str(style or "").strip().lower() == "chibi" else "standard"
+
+
 _PIX_CACHE: dict[tuple, QPixmap] = {}
 _CUTOUT_CACHE: dict[int, bool] = {}
 
@@ -187,8 +191,12 @@ def _placeholder_pixmap() -> QPixmap:
     return pm
 
 
-def resolve_avatar_pixmap(avatar_id: str, custom_path: str | None = None) -> QPixmap:
-    """Full-resolution transparent 2D character PNG for ``avatar_id`` (custom → user file, fallback ai_mint)."""
+def resolve_avatar_pixmap(
+    avatar_id: str,
+    custom_path: str | None = None,
+    style: str | None = None,
+) -> QPixmap:
+    """Full-resolution transparent 2D character PNG for ``avatar_id`` in ``standard`` or ``chibi`` style."""
     if avatar_id == "custom" and custom_path and os.path.isfile(custom_path):
         try:
             mtime = os.path.getmtime(custom_path)
@@ -200,17 +208,22 @@ def resolve_avatar_pixmap(avatar_id: str, custom_path: str | None = None) -> QPi
             return cached
         img = QImage(custom_path)
         if not img.isNull():
-            if img.height() > 1024 or img.width() > 1024:
-                img = img.scaled(1024, 1024, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            if img.height() > 1400 or img.width() > 1400:
+                img = img.scaled(1400, 1400, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
             pm = QPixmap.fromImage(img)
             _PIX_CACHE[key] = pm
             return pm
-    meta = _CATALOG_BY_ID.get(str(avatar_id or ""), _CATALOG_BY_ID[DEFAULT_AVATAR_ID])
-    key = ("bundled", meta["id"])
+    st = _valid_avatar_style(style if style is not None else active_avatar_style())
+    meta = _CATALOG_BY_ID.get(_valid_avatar_id(avatar_id), _CATALOG_BY_ID[DEFAULT_AVATAR_ID])
+    key = ("bundled", meta["id"], st)
     cached = _PIX_CACHE.get(key)
     if cached is not None:
         return cached
-    pm = QPixmap(str(avatars_dir() / meta["filename"]))
+    base_dir = avatars_dir()
+    path = (base_dir / "chibi" / meta["filename"]) if st == "chibi" else (base_dir / meta["filename"])
+    if not path.is_file():
+        path = base_dir / meta["filename"]
+    pm = QPixmap(str(path))
     if pm.isNull():
         pm = _placeholder_pixmap()
     _PIX_CACHE[key] = pm
@@ -260,14 +273,17 @@ def _auto_face(pm: QPixmap) -> tuple[float, float, float]:
     if not spans:
         result = (w * 0.5, h * 0.3, min(w, h) * 0.3)
     else:
-        top, bottom = spans[0][0], spans[-1][0]
+        max_w = max((r - l) for _y, l, r in spans)
+        # Skip thin top ahoge/ears (< 30% of max silhouette width) so circular face crops center on eyes!
+        head_spans = [s for s in spans if (s[2] - s[1]) >= max_w * 0.30] or spans
+        top, bottom = head_spans[0][0], spans[-1][0]
         fig_h = max(1, bottom - top)
-        band = [s for s in spans if top + fig_h * 0.06 <= s[0] <= top + fig_h * 0.20] or spans[:5]
+        band = [s for s in head_spans if top + fig_h * 0.10 <= s[0] <= top + fig_h * 0.28] or head_spans[:5]
         widths = sorted(r - l for _y, l, r in band)
         mids = sorted((l + r) / 2 for _y, l, r in band)
         head_w = widths[len(widths) // 2]
-        fr = max(8.0, min(head_w * 0.48, fig_h * 0.30))
-        result = (mids[len(mids) // 2], top + fr * 1.25, fr)
+        fr = max(8.0, min(head_w * 0.46, fig_h * 0.30))
+        result = (mids[len(mids) // 2], top + fr * 1.18, fr)
     _FACE_CACHE[key] = result
     return result
 
@@ -280,11 +296,12 @@ def _face_geometry(avatar_id: str, pm: QPixmap) -> tuple[float, float, float]:
 
 
 def paint_face_badge(p: QPainter, center: QPointF, radius: float, avatar_id: str, custom_path: str | None,
-                     mood: str = "calm", ring: float = 2.0, depth: float = 0.0, bob: float = 0.0) -> None:
+                     mood: str = "calm", ring: float = 2.0, depth: float = 0.0, bob: float = 0.0,
+                     style: str | None = None) -> None:
     """Circular cropped cute anime face portrait with pastel backdrop + crisp ink ring."""
     meta = avatar_meta(avatar_id)
     pal = MOOD_PALETTES.get(mood, MOOD_PALETTES["calm"])
-    pm = resolve_avatar_pixmap(avatar_id, custom_path)
+    pm = resolve_avatar_pixmap(avatar_id, custom_path, style=style)
     ink = QColor(COLORS["line"])
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -300,10 +317,12 @@ def paint_face_badge(p: QPainter, center: QPointF, radius: float, avatar_id: str
     clip.addEllipse(center, radius - ring / 2, radius - ring / 2)
     p.setClipPath(clip)
     fx, fy, fr = _face_geometry(avatar_id, pm)
-    scale = (radius * 1.12) / max(1.0, fr)
+    st = _valid_avatar_style(style if style is not None else active_avatar_style())
+    zoom = 1.04 if st == "chibi" else 1.12
+    scale = (radius * zoom) / max(1.0, fr)
     tw, th = pm.width() * scale, pm.height() * scale
     x = center.x() - fx * scale
-    y = center.y() + radius * 0.10 - fy * scale + bob
+    y = center.y() + radius * (0.06 if st == "chibi" else 0.10) - fy * scale + bob
     p.drawPixmap(QRectF(x, y, tw, th), pm, QRectF(pm.rect()))
     p.setClipping(False)
     p.setBrush(Qt.BrushStyle.NoBrush)
@@ -313,28 +332,30 @@ def paint_face_badge(p: QPainter, center: QPointF, radius: float, avatar_id: str
 
 
 def avatar_face_pixmap(avatar_id: str, custom_path: str | None = None, size: int = 64, mood: str = "calm",
-                       dpr: float = 2.0) -> QPixmap:
+                       dpr: float = 2.0, style: str | None = None) -> QPixmap:
     """Static circular face-badge pixmap (for settings previews, menus, etc.)."""
     px = max(8, int(size * dpr))
     pm = QPixmap(px, px)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
     p.scale(dpr, dpr)
-    paint_face_badge(p, QPointF(size / 2, size / 2), size / 2 - 1, avatar_id, custom_path, mood, ring=2.0)
+    paint_face_badge(p, QPointF(size / 2, size / 2), size / 2 - 1, avatar_id, custom_path, mood, ring=2.0, style=style)
     p.end()
     pm.setDevicePixelRatio(dpr)
     return pm
 
 
 # ---------------------------------------------------------------------------
-# App-wide active avatar (so every companion instance stays in sync)
+# App-wide active avatar & style (so every companion instance stays in sync)
 # ---------------------------------------------------------------------------
 class _AvatarHub(QObject):
     changed = Signal(str, str)  # avatar_id, custom_path ("" when none)
+    style_changed = Signal(str)  # "standard" | "chibi"
 
 
 _HUB: _AvatarHub | None = None
 _ACTIVE: list = [DEFAULT_AVATAR_ID, None]
+_ACTIVE_STYLE: str = "standard"
 
 
 def avatar_hub() -> _AvatarHub:
@@ -348,20 +369,54 @@ def active_avatar() -> tuple[str, str | None]:
     return _ACTIVE[0], _ACTIVE[1]
 
 
-def set_active_avatar(avatar_id: str | None, custom_path: str | None = None) -> None:
+def active_avatar_style() -> str:
+    return _ACTIVE_STYLE
+
+
+def set_active_avatar_style(style: str | None) -> None:
+    """Switch globally between 'standard' (立绘风格) and 'chibi' (Q版萌系)."""
+    global _ACTIVE_STYLE
+    st = _valid_avatar_style(style)
+    if st == _ACTIVE_STYLE:
+        return
+    _ACTIVE_STYLE = st
+    avatar_hub().style_changed.emit(st)
+
+
+def set_active_avatar(avatar_id: str | None, custom_path: str | None = None, style: str | None = None) -> None:
     """Switch the active 2D AI-chan everywhere (all MotePetWidget / MoteOrbAvatar instances follow)."""
+    global _ACTIVE_STYLE
     aid = _valid_avatar_id(avatar_id)
     path = custom_path or None
-    if [aid, path] == _ACTIVE:
-        return
-    _ACTIVE[0], _ACTIVE[1] = aid, path
-    avatar_hub().changed.emit(aid, path or "")
+    style_did_change = False
+    if style is not None:
+        st = _valid_avatar_style(style)
+        if st != _ACTIVE_STYLE:
+            _ACTIVE_STYLE = st
+            style_did_change = True
+    avatar_did_change = [aid, path] != _ACTIVE
+    if avatar_did_change:
+        _ACTIVE[0], _ACTIVE[1] = aid, path
+        avatar_hub().changed.emit(aid, path or "")
+    if style_did_change:
+        avatar_hub().style_changed.emit(_ACTIVE_STYLE)
+
+
+def persona_whisper_text(avatar_id: str | None, mood: str = "calm", lang: str = "zh") -> str:
+    """Return immediate community-lore persona quote for ``avatar_id`` and ``mood``."""
+    try:
+        from backend.app.pet_engine import persona_whisper
+
+        zh, en = persona_whisper(_valid_avatar_id(avatar_id), mood)
+        return en if str(lang).startswith("en") else zh
+    except Exception:
+        return "Let's plan today!" if str(lang).startswith("en") else "今天想先从哪件小事开始呀？"
 
 
 # ---------------------------------------------------------------------------
 # Animated companion
 # ---------------------------------------------------------------------------
-_SIZE_MAP = {"stage": 210, "hero": 112, "compact": 84, "mini": 38}
+_SIZE_MAP = {"stage": 236, "hero": 124, "compact": 86, "mini": 40}
 # badge centre-y (×h), badge radius (×w), visible fraction of the character height, bob amplitude (px)
 _LAYOUT = {
     "stage": (0.585, 0.385, 1.00, 4.0),
@@ -396,10 +451,12 @@ class MotePetWidget(QWidget):
         self._rng = random.Random()
 
         self._avatar_id, self._custom_path = active_avatar()
-        self._pix = resolve_avatar_pixmap(self._avatar_id, self._custom_path)
+        self._avatar_style = active_avatar_style()
+        self._pix = resolve_avatar_pixmap(self._avatar_id, self._custom_path, style=self._avatar_style)
         self._cutout = is_cutout(self._pix)
         self._scaled: tuple | None = None
         avatar_hub().changed.connect(self._on_hub_changed)
+        avatar_hub().style_changed.connect(self._on_style_changed)
 
         self._mood = "calm"
         self._mood_t = 1.0
@@ -443,13 +500,14 @@ class MotePetWidget(QWidget):
     def custom_path(self) -> str | None:
         return self._custom_path
 
-    def set_avatar(self, avatar_id: str, custom_path: str | None = None) -> None:
+    def set_avatar(self, avatar_id: str, custom_path: str | None = None, style: str | None = None) -> None:
         aid = _valid_avatar_id(avatar_id)
         path = custom_path or None
-        if aid == self._avatar_id and path == self._custom_path:
+        st = _valid_avatar_style(style if style is not None else active_avatar_style())
+        if aid == self._avatar_id and path == self._custom_path and st == self._avatar_style:
             return
-        self._avatar_id, self._custom_path = aid, path
-        self._pix = resolve_avatar_pixmap(aid, path)
+        self._avatar_id, self._custom_path, self._avatar_style = aid, path, st
+        self._pix = resolve_avatar_pixmap(aid, path, style=st)
         self._cutout = is_cutout(self._pix)
         self._scaled = None
         self._sq_v -= 1.6  # little "pop" to sell the swap
@@ -457,7 +515,10 @@ class MotePetWidget(QWidget):
         self.update()
 
     def _on_hub_changed(self, avatar_id: str, custom_path: str) -> None:
-        self.set_avatar(avatar_id, custom_path or None)
+        self.set_avatar(avatar_id, custom_path or None, self._avatar_style)
+
+    def _on_style_changed(self, style: str) -> None:
+        self.set_avatar(self._avatar_id, self._custom_path, style)
 
     def set_mood(self, mood: str) -> None:
         mood = mood if mood in MOOD_PALETTES else "calm"
@@ -877,25 +938,33 @@ class MoteOrbAvatar(QWidget):
     """
 
     def __init__(self, size: int = 38, mood: str = "calm", avatar_id=None, custom_path: str | None = None,
-                 parent: QWidget | None = None):
+                 parent: QWidget | None = None, style: str | None = None):
         if isinstance(avatar_id, QWidget) and parent is None:
             parent, avatar_id = avatar_id, None
         super().__init__(parent)
         self.setFixedSize(size, size)
         self._mood = mood if mood in MOOD_PALETTES else "calm"
         self._follow = avatar_id is None
+        self._style_override = _valid_avatar_style(style) if style is not None else None
         if avatar_id is None:
             self._avatar_id, self._custom_path = active_avatar()
         else:
             self._avatar_id, self._custom_path = _valid_avatar_id(str(avatar_id)), custom_path
         avatar_hub().changed.connect(self._on_hub_changed)
+        avatar_hub().style_changed.connect(self._on_style_changed)
 
     def set_mood(self, mood: str) -> None:
         self._mood = mood if mood in MOOD_PALETTES else "calm"
         self.update()
 
-    def set_avatar(self, avatar_id: str, custom_path: str | None = None) -> None:
+    def set_avatar(self, avatar_id: str, custom_path: str | None = None, style: str | None = None) -> None:
         self._avatar_id, self._custom_path = _valid_avatar_id(avatar_id), custom_path or None
+        if style is not None:
+            self._style_override = _valid_avatar_style(style)
+        self.update()
+
+    def set_style(self, style: str | None) -> None:
+        self._style_override = _valid_avatar_style(style) if style is not None else None
         self.update()
 
     def avatar_id(self) -> str:
@@ -905,13 +974,19 @@ class MoteOrbAvatar(QWidget):
         if self._follow:
             self.set_avatar(avatar_id, custom_path or None)
 
+    def _on_style_changed(self, _style: str) -> None:
+        if self._style_override is None:
+            self.update()
+
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
         w = float(self.width())
         depth = 2.0 if w >= 30 else 0.0
         r = w / 2 - 1.5 - depth / 2
-        paint_face_badge(p, QPointF(w / 2, w / 2 - depth / 2), r, self._avatar_id, self._custom_path, self._mood,
-                         ring=2.0 if w >= 26 else 1.5, depth=depth)
+        paint_face_badge(
+            p, QPointF(w / 2, w / 2 - depth / 2), r, self._avatar_id, self._custom_path, self._mood,
+            ring=2.0 if w >= 26 else 1.5, depth=depth, style=self._style_override,
+        )
         if w >= 44:
             pal = MOOD_PALETTES[self._mood]
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -923,7 +998,8 @@ class MoteOrbAvatar(QWidget):
 
 __all__ = [
     "AVATAR_CATALOG", "CUSTOM_AVATAR_META", "DEFAULT_AVATAR_ID", "avatar_meta", "avatar_display_name",
-    "avatar_call_name", "detect_agent_persona",
+    "avatar_call_name", "detect_agent_persona", "persona_whisper_text",
     "resolve_avatar_pixmap", "avatar_face_pixmap", "paint_face_badge", "is_cutout",
-    "avatar_hub", "active_avatar", "set_active_avatar", "MotePetWidget", "MoteOrbAvatar",
+    "avatar_hub", "active_avatar", "active_avatar_style", "set_active_avatar", "set_active_avatar_style",
+    "MotePetWidget", "MoteOrbAvatar",
 ]

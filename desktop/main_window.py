@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any, Callable
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QAction, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -24,13 +25,15 @@ from desktop.ui import (
     COLORS,
     MotePetWidget,
     OnboardingDialog,
+    QuickWelcomeDialog,
     SettingsDialog,
     TaskListPage,
     make_icon,
     set_active_avatar,
+    set_active_click_effect,
 )
 from desktop.ui.animations import AnimatedStackedWidget, ClickSparkleOverlay, install_motion
-from desktop.ui.pet_widget import avatar_call_name, detect_agent_persona
+from desktop.ui.pet_widget import avatar_call_name, detect_agent_persona, persona_whisper_text
 from desktop.ui.theme import make_badge, make_button, make_label, set_badge
 from desktop.voice_helper import SAMPLE_VOICE_TRANSCRIPTS, VoiceDictationWorker
 
@@ -105,15 +108,16 @@ class MoteMainWindow(QMainWindow):
         self._persona_zh = "DeepSeek"
         self._persona_en = "DeepSeek"
         self._manual_persona_override: str | None = None
+        self._welcome_shown = False
 
         self._workers: list[ApiWorker] = []
         self._voice_worker: VoiceDictationWorker | None = None
         self._onboarding_dlg: OnboardingDialog | None = None
         self._agent_dlg: AgentHubDialog | None = None
 
-        self.setMinimumSize(1120, 680)
-        self.resize(1360, 820)
+        self.setMinimumSize(1160, 700)
         self._build_ui()
+        self._apply_initial_screen_geometry()
         self._wire_signals()
         self._apply_nav_texts()
 
@@ -267,6 +271,34 @@ class MoteMainWindow(QMainWindow):
 
         # Global 2D click sparkle overlay across the entire window
         self._sparkle_overlay = ClickSparkleOverlay(self)
+
+    def _apply_initial_screen_geometry(self) -> None:
+        """Open spaciously sized for 1K (1080p) and 2K (1440p) screens without overflowing."""
+        screen = QGuiApplication.primaryScreen()
+        if screen is None:
+            self.resize(1520, 920)
+            self.task_page.apply_screen_scale(1520, 920)
+            return
+        avail = screen.availableGeometry()
+        if avail.width() >= 2100 or avail.height() >= 1200:
+            # 2K / 4K spacious desktop
+            w = min(1820, max(1560, int(avail.width() * 0.78)))
+            h = min(1060, max(920, int(avail.height() * 0.84)))
+        else:
+            # 1K (1920x1080 at 100% or 125% scaling)
+            w = min(1580, max(1180, avail.width() - 36))
+            h = min(940, max(720, avail.height() - 40))
+        self.resize(w, h)
+        self.move(
+            avail.x() + max(0, (avail.width() - w) // 2),
+            avail.y() + max(0, (avail.height() - h) // 2),
+        )
+        self.task_page.apply_screen_scale(w, h)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if hasattr(self, "task_page"):
+            self.task_page.apply_screen_scale(self.width(), self.height())
 
     def _wire_signals(self) -> None:
         # Page 1: 2D Calendar + Timetable signals
@@ -447,7 +479,12 @@ class MoteMainWindow(QMainWindow):
         if auto_switch_avatar and matched_aid and matched_aid != cur_aid:
             self._preferences["avatar_id"] = matched_aid
             self._preferences["custom_avatar_path"] = None
-            set_active_avatar(matched_aid, None)
+            set_active_avatar(matched_aid, None, style=self._preferences.get("avatar_style"))
+            mood = str((self._pet or {}).get("mood") or "calm")
+            if self._pet is not None:
+                self._pet["whisper"] = persona_whisper_text(matched_aid, mood, "zh")
+                self._pet["whisper_en"] = persona_whisper_text(matched_aid, mood, "en")
+                self._sync_pet(self._pet)
             self.task_page.set_persona_name(call_zh, call_en)
             self.chat_page.set_persona_name(call_zh, call_en)
             self.task_page.trigger_avatar_switch_anim()
@@ -465,14 +502,19 @@ class MoteMainWindow(QMainWindow):
         self.chat_page.set_persona_name(call_zh, call_en)
 
     def _on_quick_avatar_select(self, avatar_id: str) -> None:
-        """Clicking any of the 10 ZipZipPipe AI-chans in Right Rail 2 switches immediately with animation."""
+        """Clicking any ZipZipPipe AI-chan in Right Rail 2 switches immediately with animation & persona voice."""
         self._manual_persona_override = avatar_id
         self._preferences["avatar_id"] = avatar_id
         self._preferences["custom_avatar_path"] = None
-        set_active_avatar(avatar_id, None)
+        set_active_avatar(avatar_id, None, style=self._preferences.get("avatar_style"))
         call_zh = avatar_call_name(avatar_id, "zh")
         call_en = avatar_call_name(avatar_id, "en")
         self._persona_zh, self._persona_en = call_zh, call_en
+        mood = str((self._pet or {}).get("mood") or "calm")
+        if self._pet is not None:
+            self._pet["whisper"] = persona_whisper_text(avatar_id, mood, "zh")
+            self._pet["whisper_en"] = persona_whisper_text(avatar_id, mood, "en")
+            self._sync_pet(self._pet)
         self.task_page.set_persona_name(call_zh, call_en)
         self.chat_page.set_persona_name(call_zh, call_en)
         self.task_page.trigger_avatar_switch_anim()
@@ -494,11 +536,13 @@ class MoteMainWindow(QMainWindow):
         self._agents = list(data.get("agents") or [])
         self._can_undo = bool(data.get("can_undo", False))
 
-        # Sync global 2D AI-chan avatar everywhere
+        # Sync global 2D AI-chan avatar, style (standard/chibi) & click particle effect everywhere
         set_active_avatar(
             self._preferences.get("avatar_id") or "ai_deepseek",
             self._preferences.get("custom_avatar_path"),
+            style=self._preferences.get("avatar_style") or "standard",
         )
+        set_active_click_effect(self._preferences.get("click_effect") or "sparkle")
 
         self._undo_btn.setEnabled(self._can_undo)
         self.task_page.set_energy_mode(str(self._preferences.get("energy_mode") or "normal"))
@@ -510,6 +554,36 @@ class MoteMainWindow(QMainWindow):
             self._agent_dlg.set_agents(self._agents)
         self._apply_nav_texts()
         self._sync_persona_from_agent(auto_switch_avatar=False)
+
+        # Ultra-minimal 3-second preference picker on very first launch only
+        if (
+            not self._welcome_shown
+            and not self._preferences.get("onboarding_completed")
+            and os.environ.get("MOTE_SKIP_WELCOME") != "1"
+        ):
+            self._welcome_shown = True
+            QTimer.singleShot(180, self._open_quick_welcome)
+
+    def _open_quick_welcome(self) -> None:
+        dlg = QuickWelcomeDialog(lang=self._lang, parent=self)
+        dlg.completed.connect(self._on_quick_welcome_done)
+        dlg.exec()
+
+    def _on_quick_welcome_done(self, patch: dict[str, Any]) -> None:
+        def _done(res: dict[str, Any]) -> None:
+            prefs = res.get("preferences") or {}
+            self._preferences = prefs
+            aid = str(prefs.get("avatar_id") or "ai_deepseek")
+            if "avatar_id" in patch:
+                self._manual_persona_override = aid
+            set_active_avatar(aid, prefs.get("custom_avatar_path"), style=prefs.get("avatar_style") or "standard")
+            self.task_page.set_preferences(prefs)
+            self._sync_persona_from_agent(auto_switch_avatar=False)
+            if res.get("pet"):
+                self._sync_pet(res["pet"])
+            self.task_page.trigger_avatar_switch_anim()
+
+        self._run_api(lambda: self.api.update_preferences(patch), _done)
 
     def _sync_pet(self, pet: dict[str, Any]) -> None:
         if not pet:
@@ -548,12 +622,17 @@ class MoteMainWindow(QMainWindow):
             aid = str(prefs.get("avatar_id") or "ai_deepseek")
             if "avatar_id" in patch:
                 self._manual_persona_override = aid
-            set_active_avatar(aid, prefs.get("custom_avatar_path"))
+            set_active_avatar(
+                aid,
+                prefs.get("custom_avatar_path"),
+                style=prefs.get("avatar_style") or "standard",
+            )
+            set_active_click_effect(prefs.get("click_effect") or "sparkle")
             self.task_page.set_preferences(prefs)
             self._sync_persona_from_agent(auto_switch_avatar=False)
-            self.task_page.trigger_avatar_switch_anim()
             if res.get("pet"):
                 self._sync_pet(res["pet"])
+            self.task_page.trigger_avatar_switch_anim()
             self.show_toast(_tr("toast_prefs_saved", self._lang))
 
         self._run_api(lambda: self.api.update_preferences(patch), _done)

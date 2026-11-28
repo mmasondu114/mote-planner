@@ -1,9 +1,11 @@
-"""Cute 2D stationery Settings dialog: AI-chan avatar picker, calendar layout & focus rhythm."""
+"""Cute 2D stationery Settings dialog: AI-chan style (立绘 vs Q版), 10 AI-chans & front-layer visibility,
+click particle effect picker, calendar layout & focus rhythm.
+"""
 
 from __future__ import annotations
 
 import os
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
@@ -17,10 +19,22 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .animations import ClickSparkleOverlay, install_motion
-from .pet_widget import AVATAR_CATALOG, MoteOrbAvatar, _valid_avatar_id, resolve_avatar_pixmap
+from .animations import (
+    CLICK_EFFECT_CATALOG,
+    ClickSparkleOverlay,
+    install_motion,
+    set_active_click_effect,
+)
+from .pet_widget import (
+    AVATAR_CATALOG,
+    MoteOrbAvatar,
+    _valid_avatar_id,
+    _valid_avatar_style,
+    resolve_avatar_pixmap,
+)
 from .theme import (
     COLORS,
+    FlowLayout,
     ensure_styled,
     make_badge,
     make_button,
@@ -31,11 +45,22 @@ from .theme import (
 
 _T: dict[str, tuple[str, str]] = {
     "title": ("个性化设置", "Preferences"),
-    "sub": ("挑选你喜欢的 2D AI 娘、日历排布与每日专注节奏。", "Pick your favorite 2D AI-chan, calendar layout, and daily focus rhythm."),
-    "sec_avatar": ("1. 选择 ZipZipPipe 2D AI 娘形象（10 款全收录）", "1. Choose ZipZipPipe 2D AI-chan (All 10)"),
+    "sub": ("自由切换立绘 / Q版画风、勾选首页展示的 AI 娘，并选择喜欢的点击粒子特效。",
+            "Switch between Standard / Chibi style, choose front-layer AI-chans, and pick click particles."),
+    "sec_avatar": ("1. AI 娘画风与首页展示（10 款全收录）", "1. AI-chan Style & Front-Layer Lineup (All 10)"),
+    "style_lbl": ("形象画风", "Art Style"),
+    "style_std": ("目前立绘（清晰高清）", "Standard Art (HD)"),
+    "style_chibi": ("Q版萌系（大头Q版）", "Chibi Style (Q-Version)"),
+    "pin_hint": ("勾选下方「首页显示」即可控制主界面右侧栏出现哪几位 AI 娘：",
+                 "Toggle 'Show on Home' below to choose which AI-chans appear on the main screen:"),
+    "pin_all": ("全部显示", "Show All"),
+    "pin_top4": ("精选 4 款", "Top 4"),
+    "pin_on": ("✓ 首页显示", "✓ On Home"),
+    "pin_off": ("＋ 首页隐藏", "+ Hidden"),
     "custom_btn": ("导入本地 2D 图片 (PNG/JPG)", "Import Custom 2D PNG/JPG"),
     "custom_active": ("已选自定义图片", "Custom image active"),
-    "sec_cal": ("2. 主界面日历与时间表偏好", "2. Calendar & Timetable Layout"),
+    "sec_fx": ("2. 点击粒子特效（点下面按钮可直接预览）", "2. Click Particle Effect (Click Any Chip to Preview)"),
+    "sec_cal": ("3. 主界面日历与时间表偏好", "3. Calendar & Timetable Layout"),
     "week_start": ("每周起始日", "Week Starts On"),
     "ws_sun": ("周日 → 周六 (默认)", "Sun → Sat (Default)"),
     "ws_mon": ("周一 → 周日", "Mon → Sun"),
@@ -45,7 +70,7 @@ _T: dict[str, tuple[str, str]] = {
     "tt_orient": ("今日大格子时间表", "Today Timetable Style"),
     "to_vert": ("竖排时间段", "Vertical Timeline"),
     "to_horiz": ("横排时间栏", "Horizontal Columns"),
-    "sec_rhythm": ("3. 每日专注节奏", "3. Daily Focus Rhythm"),
+    "sec_rhythm": ("4. 每日专注节奏", "4. Daily Focus Rhythm"),
     "daily_focus": ("每日专注预算", "Daily Focus Budget"),
     "peak_win": ("高效专注时段", "Preferred Window"),
     "block_len": ("单段专注上限", "Max Focus Block"),
@@ -67,28 +92,34 @@ def _t(key: str, lang: str) -> str:
 
 class _AvatarOptionCard(QFrame):
     clicked = Signal(str)
+    pin_toggled = Signal(str, bool)
 
-    def __init__(self, meta: dict, lang: str = "zh", parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        meta: dict,
+        *,
+        style: str = "standard",
+        pinned: bool = True,
+        lang: str = "zh",
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self.avatar_id = meta["id"]
         self._meta = meta
         self._lang = normalize_lang(lang)
+        self._style = _valid_avatar_style(style)
         self._selected = False
+        self._pinned = pinned
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(10, 10, 10, 10)
-        lay.setSpacing(6)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(5)
         lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self._preview = QLabel(self)
-        self._preview.setFixedSize(78, 84)
+        self._preview.setFixedSize(88, 96)
         self._preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        pm = resolve_avatar_pixmap(self.avatar_id)
-        if not pm.isNull():
-            self._preview.setPixmap(
-                pm.scaled(74, 82, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-            )
         lay.addWidget(self._preview, 0, Qt.AlignmentFlag.AlignHCenter)
 
         self._name = make_label("", "H3")
@@ -98,15 +129,64 @@ class _AvatarOptionCard(QFrame):
         lay.addWidget(self._name)
         lay.addWidget(self._tag)
 
+        self._pin_btn = QPushButton("", self)
+        self._pin_btn.setCheckable(True)
+        self._pin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pin_btn.clicked.connect(self._on_pin_clicked)
+        lay.addWidget(self._pin_btn)
+
+        self._refresh_preview()
         self.set_language(lang)
+        self.set_pinned(pinned)
         self.set_selected(False)
         install_motion(self, rest_y=2.0, hover_y=5.0, press_y=0.0, shadow_color=meta["accent"])
+
+    def set_style(self, style: str) -> None:
+        self._style = _valid_avatar_style(style)
+        self._refresh_preview()
+
+    def _refresh_preview(self) -> None:
+        dpr = max(2.0, self.devicePixelRatioF())
+        pm = resolve_avatar_pixmap(self.avatar_id, style=self._style)
+        if not pm.isNull():
+            scaled = pm.scaled(
+                int(84 * dpr),
+                int(92 * dpr),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            scaled.setDevicePixelRatio(dpr)
+            self._preview.setPixmap(scaled)
 
     def set_language(self, lang: str) -> None:
         self._lang = normalize_lang(lang)
         en = self._lang == "en"
         self._name.setText(self._meta["name_en"] if en else self._meta["name_zh"])
         self._tag.setText(self._meta["tag_en"] if en else self._meta["tag_zh"])
+        self._sync_pin_btn()
+
+    def set_pinned(self, pinned: bool) -> None:
+        self._pinned = bool(pinned)
+        self._sync_pin_btn()
+
+    def _sync_pin_btn(self) -> None:
+        self._pin_btn.setChecked(self._pinned)
+        self._pin_btn.setText(_t("pin_on" if self._pinned else "pin_off", self._lang))
+        if self._pinned:
+            self._pin_btn.setStyleSheet(
+                f"QPushButton {{ background: {COLORS['brand_soft']}; color: {COLORS['brand_text']};"
+                f" border: 1.4px solid {COLORS['brand']}; border-radius: 8px; padding: 2px 6px;"
+                " font-size: 10px; font-weight: 800; }"
+            )
+        else:
+            self._pin_btn.setStyleSheet(
+                f"QPushButton {{ background: {COLORS['soft']}; color: {COLORS['subtle']};"
+                " border: 1.2px dashed #CBBFB4; border-radius: 8px; padding: 2px 6px;"
+                " font-size: 10px; font-weight: 700; }"
+            )
+
+    def _on_pin_clicked(self) -> None:
+        self.pin_toggled.emit(self.avatar_id, self._pin_btn.isChecked())
 
     def set_selected(self, selected: bool) -> None:
         self._selected = selected
@@ -116,33 +196,58 @@ class _AvatarOptionCard(QFrame):
         bw = 2 if selected else 1
         depth = 4 if selected else 2
         self.setStyleSheet(
-            f"QFrame {{ background: {bg}; border: {bw}px solid {border}; border-bottom: {depth}px solid {accent if selected else '#DCCEC2'}; border-radius: 14px; }}"
+            f"QFrame {{ background: {bg}; border: {bw}px solid {border};"
+            f" border-bottom: {depth}px solid {accent if selected else '#DCCEC2'}; border-radius: 14px; }}"
             "QLabel { border: none; background: transparent; }"
         )
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit(self.avatar_id)
+            child = self.childAt(event.position().toPoint())
+            if child is not self._pin_btn:
+                self.clicked.emit(self.avatar_id)
         super().mouseReleaseEvent(event)
 
 
 class _PillChoiceRow(QWidget):
-    def __init__(self, options: list[tuple[object, str]], selected: object, parent: QWidget | None = None) -> None:
+    changed = Signal(object)
+
+    def __init__(
+        self,
+        options: list[tuple[object, str]],
+        selected: object,
+        *,
+        wrap: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._value = selected
         self._buttons: dict[object, QPushButton] = {}
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(6)
+        if wrap:
+            lay = FlowLayout(self, h_spacing=7, v_spacing=7)
+            lay.setContentsMargins(0, 0, 0, 0)
+        else:
+            lay = QHBoxLayout(self)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.setSpacing(6)
         for val, label in options:
             btn = QPushButton(label, self)
             btn.setCheckable(True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda _=False, v=val: self.set_value(v))
+            btn.clicked.connect(lambda _=False, v=val: self._pick(v))
+            install_motion(btn, rest_y=1.0, hover_y=3.8, press_y=0.0)
             self._buttons[val] = btn
             lay.addWidget(btn)
-        lay.addStretch(1)
+        if not wrap:
+            lay.addStretch(1)
         self.set_value(selected)
+
+    def _pick(self, value: object) -> None:
+        self.set_value(value)
+        self.changed.emit(value)
+
+    def button_for(self, value: object) -> QPushButton | None:
+        return self._buttons.get(value)
 
     def set_value(self, value: object) -> None:
         self._value = value
@@ -166,7 +271,7 @@ class _PillChoiceRow(QWidget):
 
 
 class SettingsDialog(QDialog):
-    """Cute 2D settings modal for AI-chan companion, calendar layout & focus rhythm."""
+    """Cute 2D settings modal: style (立绘/Q版), 10 AI-chans & front-layer pins, click particles, layout & rhythm."""
 
     settings_saved = Signal(dict)
 
@@ -176,14 +281,23 @@ class SettingsDialog(QDialog):
         self._lang = normalize_lang(lang)
         self._prefs = dict(preferences or {})
         self._avatar_id = _valid_avatar_id(self._prefs.get("avatar_id"))
+        self._avatar_style = _valid_avatar_style(self._prefs.get("avatar_style"))
         self._custom_path: str | None = self._prefs.get("custom_avatar_path") or None
+        self._click_effect = str(self._prefs.get("click_effect") or "sparkle")
+
+        all_ids = [m["id"] for m in AVATAR_CATALOG]
+        raw_pinned = self._prefs.get("pinned_avatars")
+        if isinstance(raw_pinned, list) and raw_pinned:
+            self._pinned: set[str] = {str(x) for x in raw_pinned if str(x) in all_ids} or set(all_ids)
+        else:
+            self._pinned = set(all_ids)
 
         self.setModal(True)
-        self.resize(860, 700)
-        self.setMinimumSize(760, 580)
+        self.resize(940, 760)
+        self.setMinimumSize(820, 620)
         self.setWindowTitle(_t("title", self._lang))
         self.setStyleSheet(f"QDialog {{ background: {COLORS['paper']}; }}")
-        self._sparkle_overlay = ClickSparkleOverlay(self)
+        self._sparkle_overlay = ClickSparkleOverlay(self, effect_override=self._click_effect)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 18, 22, 18)
@@ -192,7 +306,9 @@ class SettingsDialog(QDialog):
         # Header
         head = QHBoxLayout()
         head.setSpacing(12)
-        self._head_avatar = MoteOrbAvatar(46, "calm", self._avatar_id, self._custom_path, self)
+        self._head_avatar = MoteOrbAvatar(
+            52, "calm", self._avatar_id, self._custom_path, self, style=self._avatar_style
+        )
         hcol = QVBoxLayout()
         hcol.setSpacing(2)
         hcol.addWidget(make_label(_t("title", self._lang), "H1"))
@@ -211,19 +327,57 @@ class SettingsDialog(QDialog):
         bl.setContentsMargins(2, 4, 8, 8)
         bl.setSpacing(14)
 
-        # Section 1: 2D AI-chan Avatar Gallery
+        # Section 1: Style Toggle (立绘 vs Q版) + 10 AI-chans + Front-Layer Display Checkboxes
         sec1 = self._card()
         s1 = QVBoxLayout(sec1)
         s1.setContentsMargins(16, 14, 16, 14)
         s1.setSpacing(10)
         s1.addWidget(make_label(_t("sec_avatar", self._lang), "H2"))
 
+        style_bar = QHBoxLayout()
+        style_bar.setSpacing(10)
+        slbl = make_label(_t("style_lbl", self._lang), "H3")
+        self._style_row = _PillChoiceRow(
+            [
+                ("standard", _t("style_std", self._lang)),
+                ("chibi", _t("style_chibi", self._lang)),
+            ],
+            self._avatar_style,
+            parent=sec1,
+        )
+        self._style_row.changed.connect(self._on_style_changed)
+        style_bar.addWidget(slbl)
+        style_bar.addWidget(self._style_row, 1)
+        s1.addLayout(style_bar)
+
+        pin_bar = QHBoxLayout()
+        pin_bar.setSpacing(8)
+        pin_bar.addWidget(make_label(_t("pin_hint", self._lang), "Muted"), 1)
+        btn_all = make_button(_t("pin_all", self._lang), "ChipButton")
+        btn_all.clicked.connect(lambda: self._apply_pin_preset(all_ids))
+        btn_top4 = make_button(_t("pin_top4", self._lang), "ChipButton")
+        btn_top4.clicked.connect(
+            lambda: self._apply_pin_preset(["ai_deepseek", "ai_claude", "ai_chatgpt", "ai_gemini"])
+        )
+        install_motion(btn_all, rest_y=1.0, hover_y=3.5, press_y=0.0)
+        install_motion(btn_top4, rest_y=1.0, hover_y=3.5, press_y=0.0)
+        pin_bar.addWidget(btn_all)
+        pin_bar.addWidget(btn_top4)
+        s1.addLayout(pin_bar)
+
         grid = QGridLayout()
         grid.setSpacing(10)
         self._avatar_cards: dict[str, _AvatarOptionCard] = {}
         for idx, meta in enumerate(AVATAR_CATALOG):
-            card = _AvatarOptionCard(meta, self._lang, sec1)
+            card = _AvatarOptionCard(
+                meta,
+                style=self._avatar_style,
+                pinned=(meta["id"] in self._pinned),
+                lang=self._lang,
+                parent=sec1,
+            )
             card.clicked.connect(self._select_avatar)
+            card.pin_toggled.connect(self._on_pin_toggled)
             self._avatar_cards[meta["id"]] = card
             grid.addWidget(card, idx // 5, idx % 5)
         s1.addLayout(grid)
@@ -232,6 +386,7 @@ class SettingsDialog(QDialog):
         custom_row.setSpacing(10)
         self._custom_btn = make_button(_t("custom_btn", self._lang), "SecondaryButton", icon="upload", icon_size=15)
         self._custom_btn.clicked.connect(self._pick_custom_image)
+        install_motion(self._custom_btn, rest_y=1.2, hover_y=4.0, press_y=0.0)
         self._custom_badge = make_badge("", "coral")
         self._custom_badge.setVisible(False)
         custom_row.addWidget(self._custom_btn)
@@ -240,7 +395,22 @@ class SettingsDialog(QDialog):
         s1.addLayout(custom_row)
         bl.addWidget(sec1)
 
-        # Section 2: Calendar & Timetable Layout
+        # Section 2: Click Particle Effects (with live instant preview on click!)
+        sec_fx = self._card()
+        sfx = QVBoxLayout(sec_fx)
+        sfx.setContentsMargins(16, 14, 16, 14)
+        sfx.setSpacing(10)
+        sfx.addWidget(make_label(_t("sec_fx", self._lang), "H2"))
+        fx_opts = [
+            (item["id"], item["en" if self._lang == "en" else "zh"])
+            for item in CLICK_EFFECT_CATALOG
+        ]
+        self._fx_row = _PillChoiceRow(fx_opts, self._click_effect, wrap=True, parent=sec_fx)
+        self._fx_row.changed.connect(self._on_effect_preview)
+        sfx.addWidget(self._fx_row)
+        bl.addWidget(sec_fx)
+
+        # Section 3: Calendar & Timetable Layout
         sec2 = self._card()
         s2 = QVBoxLayout(sec2)
         s2.setContentsMargins(16, 14, 16, 14)
@@ -250,28 +420,28 @@ class SettingsDialog(QDialog):
         self._ws_row = _PillChoiceRow(
             [("sunday", _t("ws_sun", self._lang)), ("monday", _t("ws_mon", self._lang))],
             self._prefs.get("week_start") or "sunday",
-            sec2,
+            parent=sec2,
         )
         self._co_row = _PillChoiceRow(
             [("vertical", _t("co_vert", self._lang)), ("horizontal", _t("co_horiz", self._lang))],
             self._prefs.get("calendar_orientation") or "vertical",
-            sec2,
+            parent=sec2,
         )
         self._to_row = _PillChoiceRow(
             [("vertical", _t("to_vert", self._lang)), ("horizontal", _t("to_horiz", self._lang))],
             self._prefs.get("timetable_orientation") or "vertical",
-            sec2,
+            parent=sec2,
         )
         for lbl_key, row_w in (("week_start", self._ws_row), ("cal_orient", self._co_row), ("tt_orient", self._to_row)):
             r = QHBoxLayout()
             lbl = make_label(_t(lbl_key, self._lang), "H3")
-            lbl.setFixedWidth(150)
+            lbl.setFixedWidth(155)
             r.addWidget(lbl)
             r.addWidget(row_w, 1)
             s2.addLayout(r)
         bl.addWidget(sec2)
 
-        # Section 3: Focus Rhythm
+        # Section 4: Focus Rhythm
         sec3 = self._card()
         s3 = QVBoxLayout(sec3)
         s3.setContentsMargins(16, 14, 16, 14)
@@ -281,7 +451,7 @@ class SettingsDialog(QDialog):
         self._focus_row = _PillChoiceRow(
             [(120, "2h"), (180, "3h"), (240, "4h"), (300, "5h"), (360, "6h")],
             int(self._prefs.get("daily_focus_minutes") or 240),
-            sec3,
+            parent=sec3,
         )
         self._win_row = _PillChoiceRow(
             [
@@ -291,17 +461,17 @@ class SettingsDialog(QDialog):
                 ("flexible", _t("win_flexible", self._lang)),
             ],
             self._prefs.get("preferred_window") or "evening",
-            sec3,
+            parent=sec3,
         )
         self._block_row = _PillChoiceRow(
             [(25, "25m"), (45, "45m"), (60, "60m"), (90, "90m")],
             int(self._prefs.get("max_block_minutes") or 60),
-            sec3,
+            parent=sec3,
         )
         self._break_row = _PillChoiceRow(
             [(5, "5m"), (10, "10m"), (15, "15m"), (20, "20m")],
             int(self._prefs.get("break_minutes") or 15),
-            sec3,
+            parent=sec3,
         )
         for lbl_key, row_w in (
             ("daily_focus", self._focus_row),
@@ -311,7 +481,7 @@ class SettingsDialog(QDialog):
         ):
             r = QHBoxLayout()
             lbl = make_label(_t(lbl_key, self._lang), "H3")
-            lbl.setFixedWidth(150)
+            lbl.setFixedWidth(155)
             r.addWidget(lbl)
             r.addWidget(row_w, 1)
             s3.addLayout(r)
@@ -328,6 +498,7 @@ class SettingsDialog(QDialog):
         cancel.clicked.connect(self.reject)
         save = make_button(_t("save", self._lang), "PrimaryButton", icon="check", icon_size=15)
         save.clicked.connect(self._on_save)
+        install_motion(save, rest_y=1.5, hover_y=4.5, press_y=0.0, shadow_color=COLORS["line"])
         foot.addWidget(cancel)
         foot.addWidget(save)
         root.addLayout(foot)
@@ -342,6 +513,37 @@ class SettingsDialog(QDialog):
             "QLabel { border: none; background: transparent; }"
         )
         return card
+
+    def _on_style_changed(self, value: object) -> None:
+        self._avatar_style = _valid_avatar_style(str(value))
+        for card in self._avatar_cards.values():
+            card.set_style(self._avatar_style)
+        self._head_avatar.set_style(self._avatar_style)
+
+    def _on_pin_toggled(self, avatar_id: str, checked: bool) -> None:
+        if checked:
+            self._pinned.add(avatar_id)
+        else:
+            if len(self._pinned) <= 1 and avatar_id in self._pinned:
+                # Always keep at least 1 AI-chan visible on home screen
+                self._avatar_cards[avatar_id].set_pinned(True)
+                return
+            self._pinned.discard(avatar_id)
+        self._avatar_cards[avatar_id].set_pinned(avatar_id in self._pinned)
+
+    def _apply_pin_preset(self, ids: list[str]) -> None:
+        self._pinned = set(ids)
+        for aid, card in self._avatar_cards.items():
+            card.set_pinned(aid in self._pinned)
+
+    def _on_effect_preview(self, value: object) -> None:
+        fx = str(value or "sparkle")
+        self._click_effect = fx
+        self._sparkle_overlay.set_effect_style(fx)
+        btn = self._fx_row.button_for(value)
+        if btn is not None:
+            pos = self.mapFromGlobal(btn.mapToGlobal(QPoint(btn.width() // 2, btn.height() // 2)))
+            self._sparkle_overlay.spawn_at(pos, style=fx)
 
     def _select_avatar(self, avatar_id: str) -> None:
         self._avatar_id = avatar_id
@@ -362,7 +564,7 @@ class SettingsDialog(QDialog):
     def _sync_avatar_selection(self) -> None:
         for aid, card in self._avatar_cards.items():
             card.set_selected(self._avatar_id == aid)
-        self._head_avatar.set_avatar(self._avatar_id, self._custom_path)
+        self._head_avatar.set_avatar(self._avatar_id, self._custom_path, style=self._avatar_style)
         if self._avatar_id == "custom" and self._custom_path:
             name = os.path.basename(self._custom_path)
             self._custom_badge.setText(f"{_t('custom_active', self._lang)}: {name[:20]}")
@@ -371,9 +573,16 @@ class SettingsDialog(QDialog):
             self._custom_badge.setVisible(False)
 
     def _on_save(self) -> None:
+        ordered_pinned = [m["id"] for m in AVATAR_CATALOG if m["id"] in self._pinned]
+        if not ordered_pinned:
+            ordered_pinned = [AVATAR_CATALOG[0]["id"]]
+        set_active_click_effect(self._click_effect)
         payload = {
             "avatar_id": self._avatar_id,
+            "avatar_style": self._avatar_style,
             "custom_avatar_path": self._custom_path if self._avatar_id == "custom" else None,
+            "click_effect": self._click_effect,
+            "pinned_avatars": ordered_pinned,
             "week_start": str(self._ws_row.value()),
             "calendar_orientation": str(self._co_row.value()),
             "timetable_orientation": str(self._to_row.value()),
