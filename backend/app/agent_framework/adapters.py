@@ -1,11 +1,18 @@
 """Provider transports and the two local MACP planners."""
 
+import asyncio
 import base64
 import json
 import os
 import re
+import shutil
+import subprocess
+import sys
+import tempfile
 from abc import ABC, abstractmethod
 from datetime import timedelta
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 from fastapi.encoders import jsonable_encoder
@@ -76,26 +83,10 @@ def _local_plan(message, operations, en, mood="calm"):
     return AgentActionPlan(assistant_message=message, operations=operations, pet_mood=mood, pet_whisper=whisper)
 
 
-_PERSONA_NAMES = {
-    "ai_deepseek": ("DeepSeek 娘", "DeepSeek-tan", "蓝鲸女仆"),
-    "ai_claude": ("Claude 娘", "Claude-tan", "暖橘文学少女"),
-    "ai_chatgpt": ("ChatGPT 娘", "ChatGPT-tan", "白龙前辈"),
-    "ai_gemini": ("Gemini 娘", "Gemini-tan", "紫星猫耳娘"),
-    "ai_grok": ("Grok 娘", "Grok-tan", "黑金战斧双马尾"),
-    "ai_kimi": ("Kimi 娘", "Kimi-tan", "月牙白发女仆"),
-    "ai_glm": ("GLM 娘", "GLM-tan", "黑白哥特大小姐"),
-    "ai_qwen": ("千问 娘", "Qwen-tan", "青花折扇大小姐"),
-    "ai_doubao": ("豆包 娘", "Doubao-tan", "紫蓝双马尾搭档"),
-    "ai_minimax": ("MiniMax 娘", "MiniMax-tan", "海螺贝雷帽导演"),
-}
-
-
 def _natural_chat_reply(content: str, avatar_id: str | None, tasks, en: bool) -> tuple[str, str]:
-    """Warm, natural conversational response in the active AI-chan's persona (never stiffly forcing scheduling)."""
+    """Natural, grounded conversational fallback using '我'/'I' — zero 'XX娘' self-reference, zero AI-slop."""
     text = (content or "").strip()
     low = text.lower()
-    zh_name, en_name, zh_role = _PERSONA_NAMES.get(str(avatar_id or ""), ("Mote", "Mote", "日程小搭档"))
-    name = en_name if en else zh_name
     open_tasks = sorted(
         (t for t in tasks if t.status in ("todo", "in_progress")),
         key=lambda t: (t.priority, t.deadline is None, t.deadline, t.title),
@@ -106,77 +97,70 @@ def _natural_chat_reply(content: str, avatar_id: str | None, tasks, en: bool) ->
         if open_tasks:
             t = open_tasks[0]
             if en:
-                return f"Right now '{t.title}' ({t.estimated_minutes} min, {t.priority}) is a great next pick — want to start on it or chat a bit first?", "calm"
-            return f"现在最顺手的是「{t.title}」（大约 {t.estimated_minutes} 分钟，{t.priority}）～不过不急，想现在开始还是先歇会儿聊两句？", "calm"
+                return f"Next up is '{t.title}' ({t.estimated_minutes} min, {t.priority}). Want to start now or adjust the order?", "calm"
+            return f"排在前面的是「{t.title}」（约 {t.estimated_minutes} 分钟，{t.priority}）。现在开始还是调整一下顺序？", "calm"
         if en:
-            return "Your board is totally clear right now! Enjoy the breathing room, or just tell me whenever something pops up.", "calm"
-        return "现在日历干干净净的，一项待办都没有～安心喘口气吧，或者想到什么再随口告诉我！", "calm"
+            return "Nothing on your list right now. Take a breather, or let me know if something comes up.", "calm"
+        return "目前清单是空的。可以先歇会儿，有安排再直接说。", "calm"
 
     # 2. Greetings
     if re.search(r"^(?:hi|hello|hey|yo|good morning|good afternoon|good evening|morning|你好|您好|嗨|哈喽|哈啰|在吗|在不在|早安|早上好|中午好|下午好|晚上好|hello呀|你好呀)\b", low):
         if en:
-            return f"Hey! {name} is here~ How's your day going so far? Feel free to chat about anything!", "cheering"
-        return f"嗨呀～{name}在线！今天过得怎么样？不管想随便唠唠嗑、吐槽两句，还是顺便理理安排，我都陪着你～", "cheering"
+            return "Hey, I'm here. How's your day going?", "calm"
+        return "在的。今天状态怎么样？", "calm"
 
     # 3. Identity / who are you
     if re.search(r"who are you|what(?:'s| is) your name|introduce yourself|你是谁|你叫什么|介绍一下|你能干嘛|你会什么", low):
         if en:
-            return f"I'm {name}, your everyday chat buddy who happens to wear a planner's hat~ Chat freely anytime, and if you want real freeform LLM replies you can also 1-click connect your local DeepSeek / ChatGPT / Claude in Agent Hub!", "cheering"
-        return f"我是{name}（{zh_role}）～平时就是陪你唠嗑解闷的小搭档，只是顺手会帮你看管日程和 DDL。想聊天随时找我，去顶部「多 Agent」一键接上你本机的 DeepSeek / API 还能解锁完全自由的长对话哦！", "cheering"
+            return "I'm your desktop assistant here—normal chat works anytime, and I can also help organize tasks or shift deadlines when needed. You can switch to your own local subscription or API in Agent Hub.", "calm"
+        return "我平时可以陪你正常聊天，有需要时顺手帮你理一下任务和截止时间。在右上角「多 Agent」里接上你自己的本机订阅或 API，就可以直接用对应的模型来聊。", "calm"
 
     # 4. Tired / sleepy / low mood / venting / stressed
     if re.search(r"tired|sleepy|exhausted|burnout|stress|anxious|sad|upset|overwhelmed|好累|累死了|好困|困死了|好烦|烦死了|难过|郁闷|焦虑|崩溃|压力大|不想学|不想动|考砸|摆烂", low):
         if en:
-            return "Oof, sounds like today really drained your battery… Take a genuine break first, grab some water or stretch, and vent to me if you want. No schedule nagging right now!", "cozy_tired"
-        return "抱抱你，听起来今天真的把电量耗空啦……先别管什么计划不计划的，去喝口水、伸个懒腰或者趴一会儿吧。想吐槽什么尽管跟我说，我安安静静听着～", "cozy_tired"
+            return "Sounds like a heavy day. Want to take a short break first, or just talk it out?", "cozy_tired"
+        return "听起来挺耗神的。要不先歇一会儿，或者想吐槽什么直接说就行。", "cozy_tired"
 
     # 5. Food / drinks / weather / daily life
     if re.search(r"eat|food|lunch|dinner|breakfast|coffee|tea|drink|hungry|weather|吃什么|午饭|晚饭|早饭|饿了|奶茶|咖啡|喝什么|宵夜|天气", low):
         if en:
-            return "Ooh, good question! Something warm and comforting always hits the spot — maybe noodles, a rice bowl, or grabbing a favorite drink. What are you craving right now?", "cheering"
-        return "哇说到吃的我可来精神了！来碗热乎乎的面、盖浇饭，或者配杯冰美式/低糖奶茶都很治愈～你现在更想吃清淡点还是重口一点的？", "cheering"
+            return "Noodles, a rice bowl, or something light if you're not super hungry. What are you leaning toward?", "calm"
+        return "面条、盖浇饭，或者随便点个清淡点的简餐都行。你今天偏想吃热的还是随便垫一口？", "calm"
 
     # 6. Jokes / bored / fun
     if re.search(r"joke|bored|funny|laugh|story|笑话|无聊|好无聊|摸鱼|讲个|逗我|玩什么", low):
         if en:
-            return "Haha, quick one for you: Why did the programmer quit their job? Because they didn't get arrays! Feeling a little less bored, or wanna chat about something fun?", "cheering"
-        return "来个冷笑话提提神：为什么程序员分不清万圣节和圣诞节？因为 Oct 31 == Dec 25 哈哈！无聊的话想聊点游戏、番剧还是别的？", "cheering"
+            return "Why did the programmer quit? Didn't get arrays. Anything specific you want to talk about?", "calm"
+        return "程序员老把万圣节和圣诞节搞混，因为 Oct 31 == Dec 25。无聊的话想聊点什么？", "calm"
 
     # 7. Study / coding / homework / exams chat
     if re.search(r"math|physics|english|code|coding|bug|python|exam|ap\b|sat\b|essay|homework|数学|物理|英语|代码|写代码|报错|bug|考试|复习|作业|论文|背单词", low):
         if en:
-            return "Stuck on a tricky problem or just warming up? Tell me which part is bugging you — we can talk it through step by step, no rush at all!", "thinking"
-        return "卡在某个知识点或者 bug 上了吗？直接把卡壳的地方跟我说说，咱们一起拆一拆思路，慢慢来不着急～", "thinking"
+            return "Which part are you stuck on? Share the detail and we can walk through it.", "thinking"
+        return "卡在哪一步了？直接把题目或者报错贴出来看看。", "thinking"
 
-    # 8. Thanks / compliments / cute banter
+    # 8. Thanks / compliments
     if re.search(r"thank|thanks|thx|cute|love you|awesome|good job|great|谢谢|感谢|可爱|喜欢你|厉害|太棒|夸夸|贴贴|摸摸头|摸头", low):
         if en:
-            return f"Aww, you're making {name} blush~ Anytime! I'm always happy to hang out with you.", "cheering"
-        return f"嘿嘿被你夸得{name}都要脸红啦～不客气呀，能陪你聊聊天我就超开心的！", "cheering"
+            return "No problem. Let me know anytime if you need a hand.", "calm"
+        return "不客气，有事随时叫我。", "calm"
 
-    # 9. Happy / excited news
-    if re.search(r"happy|excited|yay|awesome|passed|won|开心|好开心|爽|太好了|过了|考好了|成功|搞定", low):
+    # 9. Happy / good news
+    if re.search(r"happy|excited|yay|passed|won|开心|好开心|爽|太好了|过了|考好了|成功|搞定", low):
         if en:
-            return "Yay!! That's awesome news — you totally earned a celebration! Tell me what happened!", "cheering"
-        return "耶！太棒啦，隔着屏幕都感受到你的开心了✨ 快跟我说说是什么好事，一起庆祝一下！", "cheering"
+            return "Nice, good to hear. What went well?", "cheering"
+        return "挺好的，具体成了什么事？", "cheering"
 
     # 10. Goodnight / bye
     if re.search(r"bye|goodnight|good night|see you|sleep now|晚安|拜拜|再见|先走了|去睡了|回头见", low):
         if en:
-            return f"Goodnight / see you soon! Get some proper rest — {name} will be right here whenever you're back.", "cozy_tired"
-        return f"好呀，早点休息别熬夜哦～{name}随时在这儿等你，晚安 / 回头见！", "cozy_tired"
+            return "See you later. Get some rest.", "cozy_tired"
+        return "好，早点休息。回头见。", "cozy_tired"
 
-    # 11. General natural conversational fallback (warm, never robotically forcing tasks)
-    snippet = text[:28] + ("…" if len(text) > 28 else "")
+    # 11. General natural fallback (offline built-in only)
     if en:
-        return (
-            f"Gotcha — \"{snippet}\" sounds interesting! I'm currently running in lightweight offline mode, "
-            f"so I can keep you company for casual chats, or if you 1-click connect DeepSeek / ChatGPT / Claude in Agent Hub I can chat freely about anything in depth~"
-        ), "calm"
-    return (
-        f"嗯嗯收到！听你说到「{snippet}」挺有意思的～我现在是轻量离线模式，平时可以陪你随口聊聊、也可以顺手帮排日程；"
-        f"如果想深度自由畅聊任何话题，点右上角「多 Agent」一键连上你本机的 DeepSeek / API 就能完全放开聊啦！"
-    ), "calm"
+        return "I'm currently on the offline fallback, so my freeform replies are brief. Connect your local Codex / agy / Claude / DeepSeek in Agent Hub to chat directly with your own subscription model.", "calm"
+    return "我现在走的是离线内置模式，复杂问题答得比较简略。去右上角「多 Agent」接上你本机的 Codex / agy 订阅或 API，就能直接用你自己的套餐模型正常聊。", "calm"
 
 
 def reference_plan(context, request) -> AgentActionPlan:
@@ -355,12 +339,208 @@ class AnthropicCompatibleAdapter(OpenAICompatibleAdapter):
             raise AgentError("Provider returned no assistant text.") from exc
 
 
+_CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+_PLACEHOLDER_MODELS = {"", "default", "auto", "codex-local", "chatgpt-local", "claude-local", "claude-code-cli", "gemini-local"}
+
+
+def _parse_local_cli_endpoint(endpoint_url: str | None) -> tuple[str, str | None]:
+    """Parse ``local://<kind>?path=<exe>`` into (kind, executable_path_or_None)."""
+    if not endpoint_url:
+        return "", None
+    parsed = urlparse(str(endpoint_url))
+    kind = (parsed.netloc or parsed.path or "").strip("/").lower()
+    qs = parse_qs(parsed.query)
+    raw_path = (qs.get("path") or [""])[0].strip()
+    if raw_path and Path(raw_path).is_file():
+        return kind, raw_path
+    # Fallback lookup in PATH only when path wasn't explicitly omitted for synthetic/benchmark URLs
+    if not qs:
+        return kind, None
+    candidates = {
+        "codex": ("codex.cmd", "codex.exe", "codex"),
+        "agy": ("agy.exe", "agy"),
+        "agy-claude": ("agy.exe", "agy"),
+        "claude": ("claude.cmd", "claude.exe", "claude"),
+        "gemini": ("gemini.cmd", "gemini.exe", "gemini"),
+    }.get(kind, ())
+    for c in candidates:
+        hit = shutil.which(c)
+        if hit:
+            return kind, hit
+    return kind, None
+
+
+def _build_local_cli_chat_prompt(context, request) -> str:
+    """Build a concise, zero-AI-slop prompt for a user's local subscription CLI."""
+    en = request.get("language") == "en"
+    lines = [
+        "你是一个日常桌面助手，平时和用户自然聊天，顺手可以帮忙理一下日程。",
+        "说话规则：1) 自称只用「我」，绝不自称「XX娘」「小女仆」「前辈」「本小姐」；"
+        "2) 像正常朋友一样简洁自然，用正常标点，不要过度使用波浪号、感叹号、emoji 或夸张客套；"
+        "3) 普通聊天直接正常回答，不要硬往日程上扯。",
+    ] if not en else [
+        "You are a calm, helpful desktop assistant. Refer to yourself simply as 'I' (never anime roleplay titles).",
+        "Be concise, grounded, and natural—no forced hype or emoji spam. Answer casual chat directly.",
+    ]
+    open_tasks = [t for t in context.tasks if t.status in ("todo", "in_progress")]
+    if open_tasks:
+        brief = "; ".join(f"{t.title} ({t.priority}, {t.estimated_minutes}m)" for t in open_tasks[:6])
+        lines.append(f"[当前待办参考，用户没问就不必主动提]: {brief}")
+    history = request.get("history") or []
+    if history:
+        lines.append("[最近对话]")
+        for item in history[-6:]:
+            role = "用户" if item.get("role") == "user" else "我"
+            lines.append(f"{role}: {str(item.get('content') or '')[:400]}")
+    lines.append(f"用户: {request.get('content', '')}")
+    lines.append("请直接给出自然回复（纯文本即可，不要输出代码块或元数据）：" if not en else "Reply naturally in plain text:")
+    return "\n".join(lines)
+
+
+def _run_local_cli_sync(kind: str, exe_path: str, model_name: str, prompt: str, timeout_s: float = 55.0) -> str:
+    """Invoke the user's installed subscription CLI safely on Windows without flashing a console."""
+    model = str(model_name or "").strip()
+    use_model = model if model.lower() not in _PLACEHOLDER_MODELS else ""
+    work_dir = tempfile.gettempdir()
+    low_exe = exe_path.lower()
+
+    if kind == "codex" or "codex" in Path(exe_path).stem.lower():
+        out_fd, out_file = tempfile.mkstemp(prefix="mote_codex_", suffix=".txt")
+        os.close(out_fd)
+        try:
+            # Prefer codex.cmd on Windows so we don't invoke PowerShell wrapper overhead
+            actual_exe = exe_path
+            if low_exe.endswith(".ps1"):
+                cmd_sib = Path(exe_path).with_suffix(".cmd")
+                if cmd_sib.is_file():
+                    actual_exe = str(cmd_sib)
+            base_cmd = ["cmd.exe", "/c", actual_exe] if actual_exe.lower().endswith(".cmd") else [actual_exe]
+            args = base_cmd + ["exec", "--skip-git-repo-check", "--sandbox", "read-only", "-o", out_file]
+            if use_model:
+                args += ["--model", use_model]
+            args.append("-")
+            proc = subprocess.run(
+                args,
+                input=prompt,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=work_dir,
+                timeout=timeout_s,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+            reply = Path(out_file).read_text(encoding="utf-8", errors="replace").strip() if Path(out_file).is_file() else ""
+            if proc.returncode == 0 and reply:
+                return reply
+            err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()[-1:]
+            raise AgentError(f"Codex CLI error: {' '.join(err)[:180]}")
+        finally:
+            try:
+                os.remove(out_file)
+            except OSError:
+                pass
+
+    if kind in ("agy", "agy-claude") or "agy" in Path(exe_path).stem.lower():
+        args = [exe_path, "-p", prompt, "--output-format", "text", "--disable-slash-commands", "--print-timeout", f"{int(timeout_s)}s"]
+        if use_model:
+            args += ["--model", use_model]
+        proc = subprocess.run(
+            args,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=work_dir,
+            timeout=timeout_s + 5,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        reply = (proc.stdout or "").strip()
+        if proc.returncode == 0 and reply:
+            return reply
+        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()[-1:]
+        raise AgentError(f"agy CLI error: {' '.join(err)[:180]}")
+
+    if kind == "claude":
+        base_cmd = ["cmd.exe", "/c", exe_path] if low_exe.endswith(".cmd") else [exe_path]
+        args = base_cmd + ["-p", prompt, "--output-format", "text"]
+        if use_model:
+            args += ["--model", use_model]
+        proc = subprocess.run(
+            args,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=work_dir,
+            timeout=timeout_s,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        reply = (proc.stdout or "").strip()
+        if proc.returncode == 0 and reply:
+            return reply
+        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()[-1:]
+        raise AgentError(f"Claude CLI error: {' '.join(err)[:180]}")
+
+    if kind == "gemini":
+        base_cmd = ["cmd.exe", "/c", exe_path] if low_exe.endswith(".cmd") else [exe_path]
+        args = base_cmd + ["-p", prompt]
+        if use_model:
+            args += ["-m", use_model]
+        proc = subprocess.run(
+            args,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=work_dir,
+            timeout=timeout_s,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        reply = (proc.stdout or "").strip()
+        if proc.returncode == 0 and reply:
+            return reply
+        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()[-1:]
+        raise AgentError(f"Gemini CLI error: {' '.join(err)[:180]}")
+
+    raise AgentError(f"Unsupported local CLI kind: {kind}")
+
+
 class LocalCLIAdapter(BaseAgentAdapter):
-    """Bridge for auto-detected local AI tools (Codex, Claude Code, ChatGPT, Gemini, agy) under MACP/1.0."""
+    """Bridge for auto-detected local AI subscriptions (Codex, agy, Claude Code, Gemini CLI) under MACP/1.0."""
 
     async def generate(self, context, request, feedback=None):
-        # Deterministic fast MACP plan guarantees instant <5s scheduling & 100% parity offline or online.
-        return reference_plan(context, request).model_dump_json(exclude_unset=True)
+        kind, exe_path = _parse_local_cli_endpoint(self.config.endpoint_url)
+        ref = reference_plan(context, request)
+
+        # For real casual chat when a local subscription CLI binary is installed, actually call the user's subscription!
+        if (
+            request.get("kind") == "chat"
+            and not ref.operations
+            and exe_path
+            and os.environ.get("MOTE_DISABLE_LOCAL_CLI") != "1"
+        ):
+            prompt = _build_local_cli_chat_prompt(context, request)
+            try:
+                reply = await asyncio.to_thread(
+                    _run_local_cli_sync, kind, exe_path, self.config.model_name or "", prompt
+                )
+                if reply and reply.strip():
+                    return reply.strip()
+            except Exception as exc:
+                en = request.get("language") == "en"
+                msg = (
+                    f"Local {kind or 'CLI'} call failed ({exc}). Check your login or pick another model."
+                    if en
+                    else f"本机 {kind or 'CLI'} 调用未成功（{exc}）。可以检查终端登录状态，或在上方换一个模型。"
+                )
+                return msg
+
+        # Schedule mutations, quick signals, intakes & benchmarks use deterministic MACP solver for <5s reliability.
+        return ref.model_dump_json(exclude_unset=True)
 
 
 def _envelope(context, request, feedback):

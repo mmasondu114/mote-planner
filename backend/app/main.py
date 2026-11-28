@@ -347,9 +347,15 @@ def create_app(db_path=None):
 
     @app.get("/api/agents/discover")
     def discover_agents() -> dict:
-        from .agent_framework.discovery import discover_local_agents
+        from .agent_framework.discovery import discover_local_agents, list_model_catalog
 
-        return {"tools": discover_local_agents()}
+        return {"tools": discover_local_agents(), "models": list_model_catalog()}
+
+    @app.get("/api/agents/models")
+    def agent_models() -> dict:
+        from .agent_framework.discovery import list_model_catalog
+
+        return {"models": list_model_catalog()}
 
     @app.post("/api/agents/quick-connect")
     def quick_connect(body: s.ToolActionRequest) -> dict:

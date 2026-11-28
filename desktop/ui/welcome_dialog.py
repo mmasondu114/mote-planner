@@ -116,8 +116,8 @@ class QuickWelcomeDialog(QDialog):
         root.addWidget(title)
         root.addWidget(sub)
 
-        # 1. Pick Companion (6 popular ZipZipPipe AI-chans)
-        root.addWidget(make_label("1. 先选一位常驻 AI 娘" if self._lang == "zh" else "1. Pick your AI-chan", "H3"))
+        # 1. Pick Companion (6 popular ZipZipPipe characters)
+        root.addWidget(make_label("1. 先选一位桌面形象" if self._lang == "zh" else "1. Pick your avatar", "H3"))
         grid = QGridLayout()
         grid.setSpacing(8)
         self._picks: dict[str, _MiniCompanionPick] = {}

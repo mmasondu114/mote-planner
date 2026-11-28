@@ -182,13 +182,58 @@ def test_casual_chat_accepts_natural_plain_text_and_history(monkeypatch, provide
 
 
 def test_builtin_casual_chat_replies_naturally_without_forcing_schedule():
+    from backend.app.pet_engine import _PERSONA_WHISPERS, persona_whisper
+    from backend.app.agent_framework.protocol import build_system_prompt
+
     prefs = UserPreferences(avatar_id="ai_gemini")
-    for text in ("你好呀", "中午吃什么好呢", "今天好累啊", "谢谢你"):
+    for text in ("你好呀", "中午吃什么好呢", "今天好累啊", "谢谢你", "你是谁"):
         summary, ops, report = asyncio.run(
             plan(agent("builtin_reference"), None, [], prefs, {"kind": "chat", "content": text, "language": "zh"}, now=BASE_TIME)
         )
         assert ops == [] and report.score == 100
         assert "你想先安排哪件事" not in summary
         assert "目前没有需要移动的时段" not in summary
+        assert "娘" not in summary
+
+    # Ensure zero 'XX娘' self-reference in all persona whispers and system prompts
+    for aid in _PERSONA_WHISPERS:
+        for key in ("thinking", "calm", "focused", "cheering", "cozy_tired", "alert", "pat", "completed"):
+            zh, _en = persona_whisper(aid, key)
+            assert "娘" not in zh and "本小姐" not in zh and "喵呜" not in zh
+    prompt = build_system_prompt(UserPreferences(avatar_id="ai_deepseek"))
+    assert "NEVER call yourself" in prompt
+
+
+def test_local_cli_adapter_uses_selected_subscription_model(monkeypatch, tmp_path):
+    fake_agy = tmp_path / "agy.exe"
+    fake_agy.write_text("stub", encoding="utf-8")
+    seen_cmd = {}
+
+    class _FakeProc:
+        returncode = 0
+        stdout = "今天天气挺舒服，出去走走不错。"
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        seen_cmd["cmd"] = list(cmd)
+        return _FakeProc()
+
+    monkeypatch.delenv("MOTE_DISABLE_LOCAL_CLI", raising=False)
+    monkeypatch.setattr(adapters.subprocess, "run", fake_run)
+    cfg = AgentConfig(
+        id="agent_local_gemini",
+        name="Gemini (本地订阅)",
+        provider="local_cli",
+        endpoint_url=f"local://agy?path={fake_agy}",
+        model_name="gemini-4-neon-high",
+        strict_constraints=True,
+    )
+    summary, ops, report = asyncio.run(
+        plan(cfg, None, [], UserPreferences(avatar_id="ai_gemini"), {"kind": "chat", "content": "今天天气怎么样", "language": "zh"}, now=BASE_TIME)
+    )
+    assert summary == "今天天气挺舒服，出去走走不错。"
+    assert ops == [] and report.score == 100 and not report.violations
+    assert "--model" in seen_cmd["cmd"] and "gemini-4-neon-high" in seen_cmd["cmd"]
+
 
 

@@ -156,7 +156,8 @@ def test_community_personas_and_v4_preferences_preserve_planning_signature():
             state_grok = pet_engine.get_pet_state(conn, NOW)
             assert state_grok.whisper != pet_engine.persona_whisper("ai_deepseek", "thinking")[0]
             pat_grok = pet_engine.interact(conn, "pat", NOW)
-            assert "双马尾" in pat_grok.whisper
+            assert pat_grok.whisper != pet_engine.persona_whisper("ai_deepseek", "pat")[0]
+            assert "娘" not in pat_grok.whisper
             # All 10 ZipZipPipe AI-chans have distinct non-empty persona whispers
             for aid in (
                 "ai_deepseek", "ai_claude", "ai_chatgpt", "ai_gemini", "ai_grok",

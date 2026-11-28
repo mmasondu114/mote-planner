@@ -169,18 +169,18 @@ _T: dict[str, tuple[str, str]] = {
     "btn_tired_on": ("轻松模式中 · 点我重排", "Low Energy · Replan"),
     "btn_urgent": ("紧急插入", "Urgent Drop-in"),
     # Right Rail 2: Pinned ZipZipPipe AI-chans + DDL Radar
-    "rail2_avatars": ("AI 娘快切 · {n}款", "AI-chans · {n}"),
-    "rail2_auto_hint": ("随接入 Agent 自动联动", "Auto-syncs with Agent"),
+    "rail2_avatars": ("形象快切 · {n}款", "Avatars · {n}"),
+    "rail2_auto_hint": ("点击自动切对应 API 额度", "Auto-routes to brand API"),
     "rail2_radar": ("近期 DDL 雷达", "Upcoming DDLs"),
-    "rail2_radar_empty": ("暂无紧急 DDL ✨\n放心按节奏推进～", "No urgent DDLs ✨\nSmooth sailing!"),
+    "rail2_radar_empty": ("暂无紧急 DDL\n按自己的节奏推进就行", "No urgent DDLs\nProceed at your own pace"),
     "rail2_agent_btn": ("切换接入 Agent", "Switch Agent"),
     "stat_open": ("待办", "Open"),
     "stat_due": ("24h急", "<24h"),
     "stat_done": ("今日完成", "Done"),
     "level": ("Lv.{n}", "Lv.{n}"),
     "streak": ("连胜 {n} 天", "{n}d streak"),
-    "default_whisper": ("今天想先做哪件小事呀？点击左边空白时间格就能直接记下哦～",
-                        "What small step shall we start with? Click any blank slot to jot it down!"),
+    "default_whisper": ("今天想先做哪件事？点击左边空白时间格就能记下来。",
+                        "What do you want to start with? Click any blank slot to add a task."),
 }
 
 _WEEK_SUN_ZH = ("周日", "周一", "周二", "周三", "周四", "周五", "周六")

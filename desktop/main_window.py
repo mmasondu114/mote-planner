@@ -104,6 +104,7 @@ class MoteMainWindow(QMainWindow):
         self._pet: dict[str, Any] = {}
         self._messages: list[dict[str, Any]] = []
         self._agents: list[dict[str, Any]] = []
+        self._model_catalog: dict[str, list[str]] = {}
         self._protocol_spec: dict[str, Any] = {}
         self._can_undo = False
         self._persona_zh = "DeepSeek"
@@ -329,6 +330,7 @@ class MoteMainWindow(QMainWindow):
         self.chat_page.proposal_apply_clicked.connect(self._on_proposal_apply)
         self.chat_page.proposal_dismiss_clicked.connect(self._on_proposal_dismiss)
         self.chat_page.open_agents_requested.connect(self.open_agent_hub)
+        self.chat_page.model_changed.connect(self._on_agent_model_change)
         self.chat_page.clear_chat_requested.connect(self._on_clear_chat)
 
     # ------------------------------------------------------------------ Async Worker Helper
@@ -686,6 +688,8 @@ class MoteMainWindow(QMainWindow):
             self._agent_dlg.set_agents(self._agents)
         self._apply_nav_texts()
         self._sync_persona_from_agent(auto_switch_avatar=False)
+        if not self._model_catalog:
+            self._run_api(self.api.get_agent_models, self._on_model_catalog_loaded, set_busy=False)
 
         # Ultra-minimal 3-second preference picker on very first launch only
         if (
@@ -1233,6 +1237,8 @@ class MoteMainWindow(QMainWindow):
     def open_agent_hub(self) -> None:
         dlg = AgentHubDialog(lang=self._lang, parent=self)
         self._agent_dlg = dlg
+        if self._model_catalog:
+            dlg.set_model_catalog(self._model_catalog)
         dlg.set_agents(self._agents)
         self._run_api(self.api.discover_agents, self._on_agents_discovered, set_busy=False)
         if self._protocol_spec:
@@ -1242,6 +1248,7 @@ class MoteMainWindow(QMainWindow):
 
         dlg.agent_activate_requested.connect(self._on_agent_activate)
         dlg.agent_toggle_strict_requested.connect(self._on_agent_strict_toggle)
+        dlg.agent_model_changed.connect(self._on_agent_model_change)
         dlg.agent_benchmark_requested.connect(self._on_agent_benchmark)
         dlg.agent_create_requested.connect(self._on_agent_create)
         dlg.agent_delete_requested.connect(self._on_agent_delete)
@@ -1250,9 +1257,39 @@ class MoteMainWindow(QMainWindow):
         dlg.exec()
         self._agent_dlg = None
 
+    def _on_model_catalog_loaded(self, data: dict[str, Any]) -> None:
+        models = dict(data.get("models") or {})
+        if not models:
+            return
+        self._model_catalog = models
+        self.chat_page.set_model_catalog(models)
+        if self._agent_dlg:
+            self._agent_dlg.set_model_catalog(models)
+
     def _on_agents_discovered(self, data: dict[str, Any]) -> None:
+        if data.get("models"):
+            self._on_model_catalog_loaded(data)
         if self._agent_dlg:
             self._agent_dlg.set_discovered_tools(list(data.get("tools") or []))
+
+    def _on_agent_model_change(self, agent_id: str, model_name: str) -> None:
+        clean = str(model_name or "").strip()
+        if not clean:
+            return
+        for ag in self._agents:
+            if ag.get("id") == agent_id:
+                ag["model_name"] = clean
+        self._update_agent_badge()
+        self._sync_persona_from_agent(auto_switch_avatar=False)
+
+        def _done(_updated: dict[str, Any]) -> None:
+            self._run_api(self.api.list_agents, lambda r: self._sync_agents(r.get("agents") or []), set_busy=False)
+            self.show_toast(
+                f"Model switched to {clean}" if self._lang == "en" else f"已切换模型：{clean}",
+                duration_ms=2800,
+            )
+
+        self._run_api(lambda: self.api.update_agent(agent_id, {"model_name": clean}), _done, set_busy=False)
 
     def _on_agent_quick_connect(self, tool_id: str) -> None:
         def _done(res: dict[str, Any]) -> None:

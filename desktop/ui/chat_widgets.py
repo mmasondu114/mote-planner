@@ -9,6 +9,7 @@ import os
 from PySide6.QtCore import QBuffer, QByteArray, QElapsedTimer, QIODevice, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -23,7 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from .animations import install_motion
-from .pet_widget import MoteOrbAvatar, MotePetWidget
+from .pet_widget import DEFAULT_MODEL_CATALOG, MoteOrbAvatar, MotePetWidget, detect_agent_persona
 from .task_widgets import UrgentDropInDialog
 from .theme import (
     COLORS,
@@ -119,16 +120,17 @@ _T: dict[str, tuple[str, str]] = {
     "pick_filter": ("图片 (*.png *.jpg *.jpeg *.webp)", "Images (*.png *.jpg *.jpeg *.webp)"),
     # page
     "page_title": ("Mote 助手", "Mote Assistant"),
-    "page_sub": ("平时可以随便聊天，想调整日程时直接告诉我～", "Chat freely anytime — or tell me when plans shift."),
+    "page_sub": ("平时正常聊天就行，需要改日程时直接说。", "Chat normally anytime—just say the word when plans change."),
     "agent_none": ("选择 Agent", "Choose agent"),
     "agents": ("Agent 中心", "Agent hub"),
     "strict": ("日程护盾开", "Schedule Guard"),
     "loose": ("自由聊天", "Relaxed"),
     "clear": ("清空对话", "Clear chat"),
-    "thinking": ("正在回复你…", "Thinking…"),
-    "empty_title": ("嗨，想聊点什么呀？", "Hey! What's on your mind?"),
-    "empty_body": ("平时像朋友一样随便聊聊天就好；想记录任务、传课表截图或者临时改计划时直接告诉我，我随时帮你排～",
-                   "Chat naturally like a friend anytime — and whenever you want to add tasks, drop a photo, or replan, just say the word!"),
+    "thinking": ("正在回复…", "Thinking…"),
+    "empty_title": ("随时可以聊点什么", "What's on your mind?"),
+    "empty_body": ("平时正常聊天就行；需要记任务、发截图或临时改计划时直接说。",
+                   "Chat naturally anytime—or drop tasks, screenshots, and schedule changes whenever needed."),
+    "model_tip": ("选择或输入该套餐要使用的模型，回车生效", "Pick or type a model ID for this plan (Enter to apply)"),
 }
 
 _CHANGE_TONES = {
@@ -1092,6 +1094,7 @@ class AIChatPage(QWidget):
     proposal_apply_clicked = Signal(str)
     proposal_dismiss_clicked = Signal(str)
     open_agents_requested = Signal()
+    model_changed = Signal(str, str)  # agent_id, model_name
     clear_chat_requested = Signal()
 
     def __init__(self, lang: str = "zh", parent: QWidget | None = None):
@@ -1104,6 +1107,7 @@ class AIChatPage(QWidget):
         self._bubbles: list[ChatBubbleWidget] = []
         self._pet: dict = {}
         self._agent: dict | None = None
+        self._model_catalog: dict[str, list[str]] = {k: list(v) for k, v in DEFAULT_MODEL_CATALOG.items()}
         self._persona_zh = "DeepSeek"
         self._persona_en = "DeepSeek"
         self._impersonated_by = ""
@@ -1129,12 +1133,22 @@ class AIChatPage(QWidget):
         self._agent_btn = make_button("", "SecondaryButton", icon="nodes", icon_color=COLORS["brand"])
         self._agent_btn.clicked.connect(self.open_agents_requested)
         install_motion(self._agent_btn, rest_y=1.2, hover_y=4.2, press_y=0.0)
+        self._model_combo = QComboBox(self)
+        self._model_combo.setEditable(True)
+        self._model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self._model_combo.setFixedWidth(186)
+        self._model_combo.setFixedHeight(34)
+        self._model_combo.activated.connect(self._on_model_picked)
+        if self._model_combo.lineEdit() is not None:
+            self._model_combo.lineEdit().returnPressed.connect(self._on_model_picked)
+        self._model_combo.hide()
         self._strict_badge = make_badge("", "brand")
         self._clear_btn = make_icon_button("broom", size=18)
         self._clear_btn.setFixedSize(38, 38)
         self._clear_btn.clicked.connect(self.clear_chat_requested)
         install_motion(self._clear_btn, rest_y=1.0, hover_y=3.5, press_y=0.0)
         header.addWidget(self._strict_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        header.addWidget(self._model_combo, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(self._agent_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(self._clear_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         root.addLayout(header)
@@ -1242,6 +1256,10 @@ class AIChatPage(QWidget):
         self._agent = dict(agent) if agent else None
         self._update_agent()
 
+    def set_model_catalog(self, catalog: dict[str, list[str]]) -> None:
+        self._model_catalog = {str(k): list(v) for k, v in (catalog or {}).items()}
+        self._update_agent()
+
     def set_persona_name(self, call_zh: str, call_en: str, impersonated_by: str = "") -> None:
         self._persona_zh = str(call_zh or "DeepSeek")
         self._persona_en = str(call_en or self._persona_zh)
@@ -1335,9 +1353,10 @@ class AIChatPage(QWidget):
         else:
             self._title.setText(base_title)
         self._clear_btn.setToolTip(_t("clear", lang))
-        self._typing_label.setText(f"{name} is thinking…" if lang == "en" else f"{name} 正在思考…")
-        self._empty_title.setText(f"Hi, I'm {name}-tan" if lang == "en" else f"嗨，我是 {name} 娘")
+        self._typing_label.setText(_t("thinking", lang))
+        self._empty_title.setText(_t("empty_title", lang))
         self._empty_body.setText(_t("empty_body", lang))
+        self._model_combo.setToolTip(_t("model_tip", lang))
         for key, chip in self._empty_chips.items():
             chip.setText(_t(key, lang))
         self.pet.setToolTip(name)
@@ -1349,20 +1368,48 @@ class AIChatPage(QWidget):
         whisper = pet.get("whisper_en") if lang == "en" else pet.get("whisper")
         self._whisper.set_full_text(str(whisper or pet.get("whisper") or _t("page_sub", lang)))
 
+    def _on_model_picked(self, *_args) -> None:
+        if not self._agent:
+            return
+        aid = str(self._agent.get("id") or "")
+        model = self._model_combo.currentText().strip()
+        if aid and model and model != str(self._agent.get("model_name") or "").strip():
+            self._agent["model_name"] = model
+            self.model_changed.emit(aid, model)
+
     def _update_agent(self) -> None:
         lang, agent = self._lang, self._agent
         if not agent:
             self._agent_btn.setText(_t("agent_none", lang))
             self._agent_btn.setToolTip(_t("agents", lang))
             self._strict_badge.hide()
+            self._model_combo.hide()
             return
         name = str(agent.get("name") or agent.get("id") or "Agent")
-        self._agent_btn.setText(name if len(name) <= 28 else name[:26] + "…")
+        self._agent_btn.setText(name if len(name) <= 22 else name[:20] + "…")
         tip = f"{name}\n{agent.get('provider', '')} · {agent.get('model_name') or ''}"
         self._agent_btn.setToolTip(tip.strip())
         strict = bool(agent.get("strict_constraints", True))
         set_badge(self._strict_badge, _t("strict" if strict else "loose", lang), "brand" if strict else "warning")
         self._strict_badge.show()
+
+        is_custom = agent.get("id") not in ("agent_builtin", "agent_noisy")
+        if is_custom:
+            brand_aid, _, _ = detect_agent_persona(agent, fallback_avatar_id=None)
+            cur_model = str(agent.get("model_name") or "").strip()
+            choices = list(self._model_catalog.get(brand_aid or "", []))
+            if cur_model and cur_model not in choices:
+                choices.insert(0, cur_model)
+            self._model_combo.blockSignals(True)
+            self._model_combo.clear()
+            for m in choices:
+                self._model_combo.addItem(m)
+            if cur_model:
+                self._model_combo.setCurrentText(cur_model)
+            self._model_combo.blockSignals(False)
+            self._model_combo.show()
+        else:
+            self._model_combo.hide()
 
 
 __all__ = ["ProposalDiffCard", "ChatBubbleWidget", "MultimodalInputBar", "AIChatPage", "RoundedImage"]

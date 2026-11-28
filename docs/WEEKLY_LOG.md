@@ -139,6 +139,17 @@ To maximize engineering quality across distinct domains, development followed a 
   - **Clicking any avatar**: strictly activates that brand's connected API & quota when connected; if unconnected, keeps the last selected model active and appends **`(由{model}假扮)`** directly to the AI Chat header title (e.g., `ChatGPT 助手 (由gemini-2.5-flash假扮)`).
 - **Verification**: `49 / 49` backend pytest passed, `6 / 6` v6.2 native Qt GUI E2E checks passed & visually audited (`22_chat_impersonation_label_v62.png`), standalone `dist\MotePlanner.exe` rebuilt and live-verified.
 
+### v7 Real Local Subscription CLI Execution, Live Model Picker & De-AI-Slop Copy Overhaul (2026-11-28)
+- **Second-Opinion Consultation (`GPT 6.2 Astra / Codex`)**: Consulted Codex on non-interactive Windows CLI guardrails and de-AI-slop dialogue design, incorporating all 5 copywriting rules and Windows subprocess isolation patterns.
+- **Real Subscription Execution (`LocalCLIAdapter` + `discovery.py`)**:
+  - Upgraded `LocalCLIAdapter` to invoke installed local subscription CLIs (`codex exec --sandbox read-only --model ...`, `agy -p --model ... --output-format text`, `claude -p --model ...`, `gemini -p -m ...`) using `CREATE_NO_WINDOW`, isolated temp `cwd`, UTF-8 stdin piping, and clean error reporting.
+  - Added `GET /api/agents/models` merging live `agy models` + `~/.codex/config.toml` default model (`gpt-6.2-astra`) + curated brand models.
+- **Live Editable Model Picker (AI Chat Header & Agent Hub Cards)**:
+  - Added editable `QComboBox` model pickers in both `AIChatPage` header and every connected `_AgentCard`, persisting via `PATCH /api/agents/{id}` and live-updating `(由{model}假扮)`.
+- **Zero `"XX娘"` Self-Reference & De-AI-Slop Tone**:
+  - Rewrote system prompt (`protocol.py`), all 10 character whispers (`pet_engine.py`), offline fallback replies (`adapters.py`), and UI labels (`pet_widget.py`, `chat_widgets.py`, `task_widgets.py`, `welcome_dialog.py`) to use calm, concise, natural first-person 「我」 with zero `"XX娘"` self-naming or forced AI-slop tics.
+- **Verification**: `50 / 50` backend pytest passed, v7 GUI E2E + live model picker + real local subscription CLI smoke check passed, standalone `dist\MotePlanner.exe` rebuilt and live-verified.
+
 ---
 
 ## Week 4 Plan (Upcoming)

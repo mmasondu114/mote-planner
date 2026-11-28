@@ -218,6 +218,9 @@ class MoteApiClient:
     def discover_agents(self) -> dict[str, Any]:
         return self._request("GET", "/api/agents/discover")
 
+    def get_agent_models(self) -> dict[str, Any]:
+        return self._request("GET", "/api/agents/models")
+
     def quick_connect_agent(self, tool_id: str) -> dict[str, Any]:
         return self._request("POST", "/api/agents/quick-connect", json={"tool_id": tool_id})
 

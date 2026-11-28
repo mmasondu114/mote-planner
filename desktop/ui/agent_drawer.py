@@ -5,6 +5,7 @@ from PySide6.QtCore import QEasingCurve, QRectF, QSize, Qt, QVariantAnimation, S
 from PySide6.QtGui import QColor, QLinearGradient, QPainter
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QComboBox,
     QDialog,
     QFrame,
     QGridLayout,
@@ -22,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from .animations import ClickSparkleOverlay, install_motion
-from .pet_widget import MoteOrbAvatar
+from .pet_widget import DEFAULT_MODEL_CATALOG, MoteOrbAvatar, detect_agent_persona
 from .theme import (
     COLORS,
     BusyIndicator,
@@ -55,7 +56,7 @@ _T: dict[str, tuple[str, str]] = {
     # agent card
     "prov_builtin_reference": ("内置参考", "Built-in reference"),
     "prov_mock_noisy_agent": ("噪声演示", "Noisy demo"),
-    "prov_local_cli": ("本地自动接入", "Local auto-connect"),
+    "prov_local_cli": ("本机订阅套餐", "Local Plan"),
     "prov_openai_compatible": ("OpenAI 兼容", "OpenAI-compatible"),
     "prov_anthropic_compatible": ("Anthropic 兼容", "Anthropic-compatible"),
     "prov_webhook_macp": ("Webhook · MACP", "Webhook · MACP"),
@@ -241,10 +242,11 @@ class _ScoreBar(QWidget):
 class _AgentCard(QFrame):
     activate = Signal(str)
     strict_toggled = Signal(str, bool)
+    model_changed = Signal(str, str)
     bench = Signal(str)
     delete = Signal(str)
 
-    def __init__(self, agent: dict, lang: str, parent: QWidget | None = None):
+    def __init__(self, agent: dict, lang: str, model_choices: list[str] | None = None, parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("Card")
         self._agent = dict(agent)
@@ -274,7 +276,36 @@ class _AgentCard(QFrame):
         lay.addWidget(make_label(str(agent.get("name") or aid), "H2", wrap=True))
         meta = QHBoxLayout()
         meta.setSpacing(8)
-        meta.addWidget(make_label(str(agent.get("model_name") or "—"), "Mono"))
+        self.model_combo: QComboBox | None = None
+        if provider in _DELETABLE_PROVIDERS:
+            cur_m = str(agent.get("model_name") or "").strip()
+            combo = QComboBox(self)
+            combo.setEditable(True)
+            combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+            combo.setMinimumWidth(165)
+            combo.setMaximumWidth(220)
+            choices = list(model_choices or [])
+            if cur_m and cur_m not in choices:
+                choices.insert(0, cur_m)
+            for m in choices:
+                combo.addItem(m)
+            if cur_m:
+                combo.setCurrentText(cur_m)
+            combo.setToolTip("选择或输入模型 ID，回车生效" if lang != "en" else "Pick or type model ID (Enter to apply)")
+
+            def _emit_model(*_a, _aid=aid, _cb=combo) -> None:
+                val = _cb.currentText().strip()
+                if val and val != str(self._agent.get("model_name") or "").strip():
+                    self._agent["model_name"] = val
+                    self.model_changed.emit(_aid, val)
+
+            combo.activated.connect(_emit_model)
+            if combo.lineEdit() is not None:
+                combo.lineEdit().returnPressed.connect(_emit_model)
+            self.model_combo = combo
+            meta.addWidget(combo)
+        else:
+            meta.addWidget(make_label(str(agent.get("model_name") or "—"), "Mono"))
         if agent.get("endpoint_url"):
             meta.addWidget(ElidedLabel(str(agent["endpoint_url"]), "Subtle"), 1)
         else:
@@ -332,6 +363,7 @@ class _AgentCard(QFrame):
 class AgentHubDialog(QDialog):
     agent_activate_requested = Signal(str)
     agent_toggle_strict_requested = Signal(str, bool)
+    agent_model_changed = Signal(str, str)
     agent_benchmark_requested = Signal(str)
     agent_create_requested = Signal(dict)
     agent_delete_requested = Signal(str)
@@ -344,6 +376,7 @@ class AgentHubDialog(QDialog):
         self._lang = normalize_lang(lang)
         self._agents: list[dict] = []
         self._discovered: list[dict] = []
+        self._model_catalog: dict[str, list[str]] = {k: list(v) for k, v in DEFAULT_MODEL_CATALOG.items()}
         self._cards: list[_AgentCard] = []
         self._result: dict | None = None
         self._spec: dict = {}
@@ -610,6 +643,10 @@ class AgentHubDialog(QDialog):
         self._discovered = [dict(t) for t in (tools or [])]
         self._render_discovered()
 
+    def set_model_catalog(self, catalog: dict[str, list[str]]) -> None:
+        self._model_catalog = {str(k): list(v) for k, v in (catalog or {}).items()}
+        self._render_cards()
+
     def _toggle_manual_form(self, checked: bool) -> None:
         self._manual_box.setVisible(bool(checked))
         self._manual_toggle.setText(_t("auto_manual_hide" if checked else "auto_manual_show", self._lang))
@@ -737,9 +774,12 @@ class AgentHubDialog(QDialog):
         if not self._agents:
             self._cards_lay.addWidget(make_label(_t("agents_empty", self._lang), "Muted"))
         for agent in self._agents:
-            card = _AgentCard(agent, self._lang)
+            brand_aid, _, _ = detect_agent_persona(agent, fallback_avatar_id=None)
+            choices = list(self._model_catalog.get(brand_aid or "", []))
+            card = _AgentCard(agent, self._lang, model_choices=choices)
             card.activate.connect(self.agent_activate_requested)
             card.strict_toggled.connect(self.agent_toggle_strict_requested)
+            card.model_changed.connect(self.agent_model_changed)
             card.bench.connect(self._on_bench)
             card.delete.connect(self._on_delete)
             card.set_busy(self._busy)

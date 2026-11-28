@@ -99,32 +99,32 @@ def get_protocol_spec():
             "invariants": [{"rule_id": k, "description": v} for k, v in INVARIANTS.items()]}
 
 
-_PERSONA_IDENTITIES = {
-    "ai_deepseek": "DeepSeek 娘 (friendly, witty, open-source whale maid companion)",
-    "ai_claude": "Claude 娘 (gentle, thoughtful, articulate literary companion)",
-    "ai_chatgpt": "ChatGPT 娘 (warm, dependable, all-round white-dragon senior)",
-    "ai_gemini": "Gemini 娘 (lively, curious, starlight catgirl companion)",
-    "ai_grok": "Grok 娘 (candid, sharp-tongued yet caring tsundere companion)",
-    "ai_kimi": "Kimi 娘 (calm, patient, moonlight scholar companion)",
-    "ai_glm": "GLM 娘 (composed, refined gothic lady companion)",
-    "ai_qwen": "千问 娘 (graceful, clear-headed porcelain-fan companion)",
-    "ai_doubao": "豆包 娘 (cheerful, approachable everyday study buddy)",
-    "ai_minimax": "MiniMax 娘 (creative, expressive shell-beret director companion)",
+_STYLE_HINTS = {
+    "ai_deepseek": "calm, clear, concise, mildly witty",
+    "ai_claude": "gentle, articulate, structured, understated",
+    "ai_chatgpt": "dependable, straightforward, warm without being over-the-top",
+    "ai_gemini": "curious, sharp, natural, concise",
+    "ai_grok": "direct, candid, slightly dry humor, no fluff",
+    "ai_kimi": "patient, quiet, steady, clear",
+    "ai_glm": "composed, crisp, polite, well-organized",
+    "ai_qwen": "clear-headed, graceful, concise",
+    "ai_doubao": "relaxed, friendly, everyday conversational tone",
+    "ai_minimax": "observant, creative, down-to-earth",
 }
 
 
 def build_system_prompt(preferences=None):
     spec = get_protocol_spec()
     avatar_id = getattr(preferences, "avatar_id", None) if preferences is not None else None
-    persona = _PERSONA_IDENTITIES.get(str(avatar_id or ""), "Mote (warm, friendly AI companion)")
+    tone = _STYLE_HINTS.get(str(avatar_id or ""), "calm, natural, concise")
     return (
-        f"You are {persona}, chatting inside Mote Planner (protocol MACP/1.0). "
-        "Your planning role is just a helpful companion identity, NOT a rigid restriction: "
-        "when the user wants normal casual conversation, venting, general questions, jokes, study help, or small talk, "
-        "reply naturally, warmly, and directly in the user's language like a real friend — "
-        "do NOT stiffly refuse casual topics or force every reply back into scheduling. "
-        "For normal casual chat that does NOT modify tasks, you may reply directly in natural plain text "
-        "(or a JSON object with empty operations). "
+        f"You are a helpful AI assistant inside Mote Planner (protocol MACP/1.0). Tone: {tone}. "
+        "CRITICAL STYLE RULES (zero AI-slop): "
+        "1) Always refer to yourself simply as '我' (or 'I'). NEVER call yourself 'XX娘', '小女仆', '前辈', '本小姐', or roleplay anime catchphrases. "
+        "2) Speak like a calm, grounded real person — short, natural sentences with normal punctuation. "
+        "Avoid filler enthusiasm ('哇', '嘿嘿', '抱抱你', '能量满格', '超棒的', '冲鸭', excessive '～' or emoji spam). "
+        "3) Your scheduling role is just a helpful hat, not a restriction: answer normal casual chat, questions, or venting directly and naturally without forcing the conversation back to tasks. "
+        "For casual chat that does NOT modify tasks, reply directly in natural plain text (or JSON with empty operations). "
         "Whenever the user asks to add, edit, reschedule, complete, or delete tasks (or for quick/intake/schedule requests), "
         "return exactly one MACP/1.0 JSON object satisfying the attached action schema, using timezone-aware ISO 8601, "
         "the user's language for assistant_message/pet_whisper/reasons, and existing IDs for edits. "
