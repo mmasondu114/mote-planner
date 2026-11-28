@@ -1,0 +1,66 @@
+# Mote Planner — Weekly Design & Development Log
+
+> Portfolio engineering journal documenting user research, interaction design, architecture decisions, and weekly development milestones for **Mote Planner** (Native PySide6 Adaptive DDL & Multi-Agent Companion App).
+
+---
+
+## Week 1 (2026-11-08 – 2026-11-15) — Problem Framing & Interaction Blueprint
+
+### Core User Pain Points Identified
+1. **Cold-Start Friction (First-Time Use):** Most deadline planners fail in the first 3 minutes because creating tasks manually requires filling 6+ form fields per item. Users abandon planning before their schedule even exists.
+2. **Brittle Plans Under Real-Life Disruption:** Students and knowledge workers constantly face schedule drift (assignments take longer than expected, sudden urgent tasks arrive, energy drops after intense focus). Re-dragging 8 calendar blocks manually takes too much effort, so the calendar becomes stale.
+3. **Emotional Coldness:** Standard to-do checklists trigger guilt (red overdue counters) without empathy or adaptive pacing.
+4. **Fragmented AI Agent Quality:** Users increasingly bring their own AI Agents (GPT, Claude, DeepSeek, local Ollama, or custom workflows), yet different models exhibit wildly inconsistent reliability when mutating structured schedules.
+
+### Design Decisions (Class Discussion & Spec Freeze)
+- **Focused 2-Page Core Information Architecture:**
+  - **Page 1 — Task List (`任务列表`)**: Scannable priority/deadline/schedule view + top companion banner + `<5s` Quick-Disruption action bar.
+  - **Page 2 — AI Chat (`AI 对话`)**: Unified multimodal workspace (Text, Voice dictation, Photo/Syllabus capture) for both 1–3 minute onboarding and rapid mid-flight replanning, featuring inline Before→After `ProposalDiffCard`s.
+- **Companion Pet (`Mote`)**: Inspired by the tactile ambient calm of **ChatGPT Dot** and the expressive warmth of **Muse**. Designed as a 6-mood reactive presence (`calm`, `focused`, `cheering`, `cozy_tired`, `alert`, `thinking`) directly coupled to real schedule health rather than decorative stickers.
+- **Native Desktop Execution**: Committed to **pure PySide6 (Qt 6)** with custom `QPainter` rendering—explicitly avoiding WebView/Electron wrappers to ensure crisp native responsiveness, lightweight local packaging, and full custom animation control.
+
+---
+
+## Week 2 (2026-11-16 – 2026-11-22) — Architecture & Multi-Agent Constraint Protocol (MACP v1.0)
+
+### System Architecture
+- Decoupled the application into two clean tiers inside a single self-contained project folder:
+  - **Embedded Local FastAPI + SQLite Engine (`backend/`)**: Owns persistent state, deterministic time-block scheduling, multimodal intake parsing, pet telemetry, transactional undo snapshots, and the Multi-AI Agent Constraint runtime.
+  - **Pure Native PySide6 Client (`desktop/`)**: Launches the embedded FastAPI backend automatically on a background daemon thread (`127.0.0.1:8765`), communicates asynchronously via `QThread` + `httpx` workers, and renders all UI natively in Qt6.
+- Defined a single shared contract in [`docs/API_CONTRACT.md`](./API_CONTRACT.md) and pure Qt component APIs in [`docs/UI_COMPONENT_SPEC.md`](./UI_COMPONENT_SPEC.md).
+
+### Multi-Agent Constraint Framework (`MACP v1.0`)
+Designed a 5-layer protocol ([`docs/AGENT_PROTOCOL.md`](./AGENT_PROTOCOL.md)) so heterogeneous user-connected agents achieve near-identical reliability:
+1. Canonical Context Envelope (`AgentContextSnapshot`)
+2. Strict Typed Action DSL (`AgentActionPlan`)
+3. Deterministic `ConstraintEnforcer` (`SCHEMA_REPAIR`, `LOCKED_TASK_GUARD`, `DDL_PRESERVATION`, `NON_DESTRUCTIVE_GUARD`, `CAPACITY_GUARD`) + Repair/Fallback loop
+4. Staged Proposal Diff Cards with 1-Click Apply & Atomic Undo Snapshots
+5. Automated 5-Case Parity Benchmark (`Raw` vs `MACP-Constrained` score comparison)
+
+---
+
+## Week 3 (2026-11-23 – 2026-11-28) — Full MVP Implementation & End-to-End Verification
+
+### Multi-Model Collaborative Engineering Workflow
+To maximize engineering quality across distinct domains, development followed a clear role split:
+- **Backend & Constraint Runtime (`backend/`)** — Implemented with **GPT 6.2 Astra (High)**: FastAPI routes, SQLite persistence + undo snapshots, deterministic DDL scheduler, bilingual text/voice/image intake, Mote pet mood engine, MACP v1.0 adapters (`builtin_reference`, `mock_noisy_agent`, `openai_compatible`, `anthropic_compatible`, `webhook_macp`), 5-case benchmark, and full `pytest` suite.
+- **Native PySide6 UI & Custom Pet Renderer (`desktop/ui/`)** — Designed and built with **Claude Opus 5.5 (High)**: Alabaster & jade-teal QSS design system, 60fps `QPainter` Mote companion orb with blinking cursor-tracking eyes and 6 mood animations, Task List cards, Quick-Disruption bar, AI Chat multimodal composer, 3-step 1–3 min Onboarding wizard with live elapsed timer, and Multi-Agent Hub / Parity Benchmark dialog.
+- **Architecture, Frontend Integration, Backend Verification & QA** — Led by **Gemini 4 Neon (XHigh)**: Contract design, async `QThread` API client, native Windows voice capture helper, full `MainWindow` state wiring, bilingual (`中文 / EN`) switching, automated backend & live GUI verification, and private GitHub repository setup.
+
+### Verification Summary (2026-11-28)
+- **Backend Automated Test Suite (`pytest backend/tests`)**: **43 / 43 passed (0 failures)** across `test_api.py`, `test_framework.py`, `test_intake_pet.py`, and `test_scheduler.py` — covering all 30 REST endpoints, bilingual text/voice/image intake, all 5 rapid disruption signals, transactional Undo snapshots, persistent pet affinity/streak telemetry, external adapter wire formats, and MACP v1.0 guardrails.
+- **Pure PySide6 Native GUI Verification (Windows Qt 6.8.1)**:
+  - Static scan verified **0 WebView / WebEngine imports** across the entire repository.
+  - Live embedded FastAPI + native `MoteMainWindow` integration test passed **11 / 11 end-to-end checks** (bootstrap, pet pat & mood transition, ZH/EN runtime switching, noisy-agent MACP compliance shield catching 6 violations & repairing malformed JSON, proposal apply + exact 1-click Undo rollback, urgent drop-in remapping, PNG image intake with embedded text, 3-step onboarding extraction, and 5-case parity benchmark).
+  - Visual inspection of rendered Windows screenshots ([`docs/screenshots/`](./screenshots/)) caught and fixed 3 layout polish issues (header icon names, long diff row wrapping inside `ProposalDiffCard`, and right-edge score spacing in `AgentHubDialog`).
+- **MACP v1.0 Cross-Agent Parity Benchmark (Live Result)**:
+  - `Mote Reference Planner`: Raw `100` → Constrained `100`
+  - `Unconstrained Noisy Agent (Demo)`: Raw `30` → MACP Constrained `100` (**`+70` parity gain**, 5/5 benchmark cases passing under strict guardrails).
+
+---
+
+## Week 4 Plan (Upcoming)
+- [ ] Integrate optional local Whisper / PaddleOCR plugin for offline multi-language voice & handwriting recognition.
+- [ ] Conduct 5-user usability test measuring real first-time onboarding completion time (target: `< 120 seconds`) and mid-flight replan satisfaction.
+- [ ] Package standalone Windows executable (`.exe`) via PyInstaller / Nuitka for zero-setup portfolio distribution.
+- [ ] Add ICS calendar export & Apple/Google Calendar one-way busy-slot import (`locked=True`).
