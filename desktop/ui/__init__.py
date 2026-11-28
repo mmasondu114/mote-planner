@@ -3,6 +3,13 @@
 Import ``APP_QSS`` (or call ``apply_theme(app)``) once at startup, then compose the widgets.
 Every widget exposes ``set_language('zh' | 'en')`` and communicates only through Qt Signals.
 """
+from .animations import (
+    AnimatedStackedWidget,
+    ClickSparkleOverlay,
+    HoverPressMotion,
+    install_motion,
+    play_slide_transition,
+)
 from .theme import (
     APP_QSS,
     COLORS,
@@ -19,6 +26,9 @@ from .pet_widget import (
     MoteOrbAvatar,
     MotePetWidget,
     active_avatar,
+    avatar_call_name,
+    avatar_display_name,
+    detect_agent_persona,
     set_active_avatar,
 )
 from .task_widgets import (
@@ -35,6 +45,11 @@ from .agent_drawer import AgentHubDialog
 from .settings_dialog import SettingsDialog
 
 __all__ = [
+    "AnimatedStackedWidget",
+    "ClickSparkleOverlay",
+    "HoverPressMotion",
+    "install_motion",
+    "play_slide_transition",
     "APP_QSS",
     "COLORS",
     "MOOD_PALETTES",
@@ -48,6 +63,9 @@ __all__ = [
     "MotePetWidget",
     "MoteOrbAvatar",
     "active_avatar",
+    "avatar_call_name",
+    "avatar_display_name",
+    "detect_agent_persona",
     "set_active_avatar",
     "TaskDialog",
     "UrgentDropInDialog",

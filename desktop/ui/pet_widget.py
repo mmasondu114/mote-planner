@@ -27,34 +27,74 @@ _TAU = math.tau
 #: alpha mask, so swapping the bundled art (or importing a custom cut-out) never needs code changes.
 AVATAR_CATALOG: list[dict] = [
     {
-        "id": "ai_deepseek", "name_zh": "DeepSeek 娘 · 小鲸鱼", "name_en": "DeepSeek-tan · Chibi",
-        "tag_zh": "社区二创 · 蓝发卫衣小鲸鱼", "tag_en": "Community chibi · Whale hoodie",
+        "id": "ai_deepseek", "call_zh": "DeepSeek", "call_en": "DeepSeek",
+        "name_zh": "DeepSeek 娘", "name_en": "DeepSeek-tan",
+        "tag_zh": "ZipZipPipe · 蓝鲸女仆", "tag_en": "ZipZipPipe · Whale Maid",
         "accent": "#4B9EFF", "soft_bg": "#EDF6FF", "filename": "ai_deepseek.png",
+        "keywords": ("deepseek", "鲸", "dafeiyu"),
     },
     {
-        "id": "ai_claude", "name_zh": "Claude 娘 · 暖橘毛衣", "name_en": "Claude-tan · Chibi",
-        "tag_zh": "社区二创 · 橘发米花发卡", "tag_en": "Community chibi · Amber sweater",
-        "accent": "#FF9838", "soft_bg": "#FFF4E4", "filename": "ai_claude.png",
+        "id": "ai_claude", "call_zh": "Claude", "call_en": "Claude",
+        "name_zh": "Claude 娘", "name_en": "Claude-tan",
+        "tag_zh": "ZipZipPipe · 暖橘文学少女", "tag_en": "ZipZipPipe · Amber Scholar",
+        "accent": "#FF8C42", "soft_bg": "#FFF4E4", "filename": "ai_claude.png",
+        "keywords": ("claude", "anthropic", "opus", "sonnet", "haiku"),
     },
     {
-        "id": "ai_chatgpt", "name_zh": "ChatGPT 娘 · 黑发卫衣", "name_en": "ChatGPT-tan · Chibi",
-        "tag_zh": "社区二创 · 酷甜黑白外套", "tag_en": "Community chibi · Monochrome hoodie",
+        "id": "ai_chatgpt", "call_zh": "ChatGPT", "call_en": "ChatGPT",
+        "name_zh": "ChatGPT 娘", "name_en": "ChatGPT-tan",
+        "tag_zh": "ZipZipPipe · 白龙前辈", "tag_en": "ZipZipPipe · White Dragon",
         "accent": "#2EB897", "soft_bg": "#E8FBF4", "filename": "ai_chatgpt.png",
+        "keywords": ("chatgpt", "openai", "gpt", "astra", "o1", "o3", "o4"),
     },
     {
-        "id": "ai_gemini", "name_zh": "Gemini 娘 · 星标少女", "name_en": "Gemini-tan · Chibi",
-        "tag_zh": "社区二创 · 四角星发饰", "tag_en": "Community chibi · Star hairpin",
+        "id": "ai_gemini", "call_zh": "Gemini", "call_en": "Gemini",
+        "name_zh": "Gemini 娘", "name_en": "Gemini-tan",
+        "tag_zh": "ZipZipPipe · 紫星猫耳娘", "tag_en": "ZipZipPipe · Star Catgirl",
         "accent": "#8B6EFF", "soft_bg": "#F3EEFF", "filename": "ai_gemini.png",
+        "keywords": ("gemini", "google", "neon", "vertex"),
     },
     {
-        "id": "ai_deepseek_art", "name_zh": "DeepSeek 娘 · 比心插画", "name_en": "DeepSeek-tan · Art",
-        "tag_zh": "画师 yingchuishiting 二创", "tag_en": "Fanart by yingchuishiting",
-        "accent": "#56A8FF", "soft_bg": "#EDF6FF", "filename": "ai_deepseek_art.png",
+        "id": "ai_grok", "call_zh": "Grok", "call_en": "Grok",
+        "name_zh": "Grok 娘", "name_en": "Grok-tan",
+        "tag_zh": "ZipZipPipe · 黑金战斧双马尾", "tag_en": "ZipZipPipe · Black-Gold Axe",
+        "accent": "#E85D75", "soft_bg": "#FFF0F3", "filename": "ai_grok.png",
+        "keywords": ("grok", "xai"),
     },
     {
-        "id": "ai_claude_art", "name_zh": "Claude 娘 · 精绘插画", "name_en": "Claude-tan · Art",
-        "tag_zh": "画师 ioniccrystal 二创", "tag_en": "Fanart by ioniccrystal",
-        "accent": "#FF7A4D", "soft_bg": "#FFF1EA", "filename": "ai_claude_art.png",
+        "id": "ai_kimi", "call_zh": "Kimi", "call_en": "Kimi",
+        "name_zh": "Kimi 娘", "name_en": "Kimi-tan",
+        "tag_zh": "ZipZipPipe · 月牙白发女仆", "tag_en": "ZipZipPipe · Crescent Maid",
+        "accent": "#7C7CE6", "soft_bg": "#F2F1FF", "filename": "ai_kimi.png",
+        "keywords": ("kimi", "moonshot"),
+    },
+    {
+        "id": "ai_glm", "call_zh": "GLM", "call_en": "GLM",
+        "name_zh": "GLM 娘", "name_en": "GLM-tan",
+        "tag_zh": "ZipZipPipe · 黑白哥特大小姐", "tag_en": "ZipZipPipe · Gothic Lady",
+        "accent": "#5A657D", "soft_bg": "#F2F4F8", "filename": "ai_glm.png",
+        "keywords": ("glm", "zhipu", "bigmodel", "chatglm", "智谱"),
+    },
+    {
+        "id": "ai_qwen", "call_zh": "千问", "call_en": "Qwen",
+        "name_zh": "千问 娘", "name_en": "Qwen-tan",
+        "tag_zh": "ZipZipPipe · 青花折扇大小姐", "tag_en": "ZipZipPipe · Porcelain Fan",
+        "accent": "#4E7CF6", "soft_bg": "#EEF3FF", "filename": "ai_qwen.png",
+        "keywords": ("qwen", "dashscope", "tongyi", "alibaba", "千问", "通义"),
+    },
+    {
+        "id": "ai_doubao", "call_zh": "豆包", "call_en": "Doubao",
+        "name_zh": "豆包 娘", "name_en": "Doubao-tan",
+        "tag_zh": "ZipZipPipe · 紫蓝双马尾", "tag_en": "ZipZipPipe · Violet Twin-tail",
+        "accent": "#7F8BFF", "soft_bg": "#F0F2FF", "filename": "ai_doubao.png",
+        "keywords": ("doubao", "volces", "bytedance", "ark", "豆包"),
+    },
+    {
+        "id": "ai_minimax", "call_zh": "MiniMax", "call_en": "MiniMax",
+        "name_zh": "MiniMax 娘", "name_en": "MiniMax-tan",
+        "tag_zh": "ZipZipPipe · 海螺贝雷帽", "tag_en": "ZipZipPipe · Shell Director",
+        "accent": "#FF7A59", "soft_bg": "#FFF1EC", "filename": "ai_minimax.png",
+        "keywords": ("minimax", "hailuo", "abab"),
     },
 ]
 
@@ -62,12 +102,16 @@ _LEGACY_AVATAR_MAP: dict[str, str] = {
     "ai_mint": "ai_chatgpt",
     "ai_peach": "ai_claude",
     "ai_star": "ai_gemini",
+    "ai_deepseek_art": "ai_deepseek",
+    "ai_claude_art": "ai_claude",
 }
 
 CUSTOM_AVATAR_META: dict = {
-    "id": "custom", "name_zh": "自定义形象", "name_en": "Custom 2D",
+    "id": "custom", "call_zh": "我的 AI", "call_en": "My AI",
+    "name_zh": "自定义形象", "name_en": "Custom 2D",
     "tag_zh": "导入你自己的 2D 立绘 / Q版图", "tag_en": "Import your own 2D PNG",
     "accent": "#FF5E7E", "soft_bg": "#FFF0F3", "filename": "",
+    "keywords": (),
 }
 
 _CATALOG_BY_ID = {a["id"]: a for a in AVATAR_CATALOG}
@@ -85,6 +129,35 @@ def avatar_meta(avatar_id: str | None) -> dict:
 def avatar_display_name(avatar_id: str | None, lang: str = "zh") -> str:
     meta = avatar_meta(avatar_id)
     return meta["name_en"] if str(lang).startswith("en") else meta["name_zh"]
+
+
+def avatar_call_name(avatar_id: str | None, lang: str = "zh") -> str:
+    """Short brand call-name used in '一键告诉 DeepSeek / Claude / ChatGPT...'."""
+    meta = avatar_meta(avatar_id)
+    return meta.get("call_en" if str(lang).startswith("en") else "call_zh", "DeepSeek")
+
+
+def detect_agent_persona(agent: dict | None, fallback_avatar_id: str | None = None) -> tuple[str | None, str, str]:
+    """Detect (matched_avatar_id_or_None, call_name_zh, call_name_en) from an active Agent config."""
+    if isinstance(agent, dict):
+        haystack = " ".join(
+            str(agent.get(k) or "")
+            for k in ("name", "model_name", "endpoint_url", "description", "provider")
+        ).lower()
+        for meta in AVATAR_CATALOG:
+            if any(kw in haystack for kw in meta.get("keywords", ())):
+                return meta["id"], meta["call_zh"], meta["call_en"]
+        # Provider fallback when custom name doesn't contain brand keyword
+        prov = str(agent.get("provider") or "")
+        if prov == "anthropic_compatible":
+            m = _CATALOG_BY_ID["ai_claude"]
+            return m["id"], m["call_zh"], m["call_en"]
+        if prov == "openai_compatible":
+            m = _CATALOG_BY_ID["ai_chatgpt"]
+            return m["id"], m["call_zh"], m["call_en"]
+    # Built-in / generic agent: follow currently chosen AI-chan!
+    meta = avatar_meta(fallback_avatar_id)
+    return None, meta.get("call_zh", "DeepSeek"), meta.get("call_en", "DeepSeek")
 
 
 def _valid_avatar_id(avatar_id: str | None) -> str:
@@ -850,6 +923,7 @@ class MoteOrbAvatar(QWidget):
 
 __all__ = [
     "AVATAR_CATALOG", "CUSTOM_AVATAR_META", "DEFAULT_AVATAR_ID", "avatar_meta", "avatar_display_name",
+    "avatar_call_name", "detect_agent_persona",
     "resolve_avatar_pixmap", "avatar_face_pixmap", "paint_face_badge", "is_cutout",
     "avatar_hub", "active_avatar", "set_active_avatar", "MotePetWidget", "MoteOrbAvatar",
 ]

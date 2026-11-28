@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .animations import ClickSparkleOverlay, install_motion
 from .pet_widget import MoteOrbAvatar
 from .theme import (
     COLORS,
@@ -301,8 +302,10 @@ class _AgentCard(QFrame):
                                         icon="check" if active else None, icon_color=COLORS["brand"], icon_size=14)
         self.activate_btn.setEnabled(not active)
         self.activate_btn.clicked.connect(lambda: self.activate.emit(aid))
+        install_motion(self.activate_btn, rest_y=1.5, hover_y=4.0, press_y=0.0)
         self.bench_btn = make_button(_t("bench", lang), "SecondaryButton", icon="play", icon_color=COLORS["brand"], icon_size=14)
         self.bench_btn.clicked.connect(lambda: self.bench.emit(aid))
+        install_motion(self.bench_btn, rest_y=1.5, hover_y=4.0, press_y=0.0)
         actions.addWidget(self.activate_btn)
         actions.addWidget(self.bench_btn)
         actions.addStretch(1)
@@ -381,6 +384,7 @@ class AgentHubDialog(QDialog):
         root.addWidget(self._tabs, 1)
 
         self.set_language(self._lang)
+        self._sparkle_overlay = ClickSparkleOverlay(self)
 
     # ============================================================== builders
     def _build_agents_tab(self) -> QWidget:
@@ -437,6 +441,32 @@ class AgentHubDialog(QDialog):
 
         self._c_provider_cap = make_label("", "Caption")
         lay.addWidget(self._c_provider_cap)
+        # Quick 1-click presets for all 10 ZipZipPipe AI-chan brands (auto-switches persona & avatar on activation!)
+        presets = [
+            ("DeepSeek", "DeepSeek Agent", "openai_compatible", "https://api.deepseek.com/v1", "deepseek-chat"),
+            ("Claude", "Claude Agent", "anthropic_compatible", "https://api.anthropic.com", "claude-opus-4-5"),
+            ("ChatGPT", "ChatGPT Agent", "openai_compatible", "https://api.openai.com/v1", "gpt-5.2"),
+            ("Gemini", "Gemini Agent", "openai_compatible", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-pro"),
+            ("Grok", "Grok Agent", "openai_compatible", "https://api.x.ai/v1", "grok-3"),
+            ("Kimi", "Kimi Agent", "openai_compatible", "https://api.moonshot.cn/v1", "kimi-k2"),
+            ("GLM", "GLM Agent", "openai_compatible", "https://open.bigmodel.cn/api/paas/v4", "glm-4.5"),
+            ("千问", "千问 Qwen Agent", "openai_compatible", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-max"),
+            ("豆包", "豆包 Doubao Agent", "openai_compatible", "https://ark.cn-beijing.volces.com/api/v3", "doubao-1.5-pro"),
+            ("MiniMax", "MiniMax Agent", "openai_compatible", "https://api.minimax.chat/v1", "MiniMax-M1"),
+        ]
+        preset_wrap = QWidget()
+        preset_wrap.setObjectName("Transparent")
+        pflow = FlowLayout(preset_wrap, h_spacing=6, v_spacing=6)
+        pflow.setContentsMargins(0, 0, 0, 0)
+        for label, pname, pprov, purl, pmodel in presets:
+            pb = make_button(f"✦ {label}", "ChipButton")
+            install_motion(pb, rest_y=1.5, hover_y=4.0, press_y=0.0)
+            pb.clicked.connect(
+                lambda _=False, n=pname, pr=pprov, u=purl, m=pmodel: self._apply_brand_preset(n, pr, u, m)
+            )
+            pflow.addWidget(pb)
+        lay.addWidget(preset_wrap)
+
         prow = QHBoxLayout()
         prow.setSpacing(10)
         self._prov_group = QButtonGroup(self)
@@ -781,6 +811,14 @@ class AgentHubDialog(QDialog):
         return row
 
     # ============================================================== connect form
+    def _apply_brand_preset(self, name: str, provider: str, url: str, model: str) -> None:
+        self._select_provider(provider)
+        self._c_name.setText(name)
+        self._c_url.setText(url)
+        self._c_model.setText(model)
+        self._c_desc.setPlainText(f"Auto-synced with {name} 2D AI-chan companion under MACP/1.0.")
+        self._c_key.setFocus()
+
     def _select_provider(self, provider: str) -> None:
         self._provider = provider
         self._prov_btns[provider].setChecked(True)

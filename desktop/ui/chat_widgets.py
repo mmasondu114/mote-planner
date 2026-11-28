@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .animations import install_motion
 from .pet_widget import MoteOrbAvatar, MotePetWidget
 from .task_widgets import UrgentDropInDialog
 from .theme import (
@@ -805,10 +806,12 @@ class MultimodalInputBar(QFrame):
         for key in ("p_plan", "p_next", "p_split"):
             btn = make_button("", "ChipButton", icon="sparkle", icon_color=COLORS["brand"], icon_size=12)
             btn.clicked.connect(lambda _=False, k=key: self.prefill_text(_t(f"{k}_text", self._lang)))
+            install_motion(btn, rest_y=1.0, hover_y=3.8, press_y=0.0)
             self._prompt_btns[key] = btn
             strip.addWidget(btn)
         self._sample_btn = make_button("", "ChipButton", icon="wave", icon_color=COLORS["info"], icon_size=12)
         self._sample_btn.clicked.connect(self.voice_sample_requested)
+        install_motion(self._sample_btn, rest_y=1.0, hover_y=3.8, press_y=0.0)
         strip.addWidget(self._sample_btn)
         sig_specs = [
             ("running_late", "q_late", "clock", COLORS["warning"]),
@@ -821,6 +824,7 @@ class MultimodalInputBar(QFrame):
         for signal, key, icon, color in sig_specs:
             btn = make_button("", "ChipButton", icon=icon, icon_color=color, icon_size=12)
             btn.clicked.connect(lambda _=False, s=signal: self._on_signal(s))
+            install_motion(btn, rest_y=1.0, hover_y=3.8, press_y=0.0)
             self._signal_btns[signal] = (btn, key)
             strip.addWidget(btn)
         root.addWidget(strip_host)
@@ -887,6 +891,7 @@ class MultimodalInputBar(QFrame):
         self._send_btn.setIcon(make_icon("send", "#FFFFFF", 18))
         self._send_btn.setIconSize(QSize(18, 18))
         self._send_btn.clicked.connect(self._on_send)
+        install_motion(self._send_btn, rest_y=1.5, hover_y=4.5, press_y=0.0, shadow_color=COLORS["line"])
         row.addWidget(self._photo_btn, 0, Qt.AlignmentFlag.AlignBottom)
         row.addWidget(self._mic_btn, 0, Qt.AlignmentFlag.AlignBottom)
         row.addWidget(self._edit, 1, Qt.AlignmentFlag.AlignBottom)
@@ -894,7 +899,6 @@ class MultimodalInputBar(QFrame):
         root.addLayout(row)
 
         self.setAcceptDrops(True)
-        apply_shadow(self, blur=28, y_offset=6, alpha=14)
         self.set_language(self._lang)
 
     # -------------------------------------------------------------- public
@@ -1079,6 +1083,8 @@ class AIChatPage(QWidget):
         self._bubbles: list[ChatBubbleWidget] = []
         self._pet: dict = {}
         self._agent: dict | None = None
+        self._persona_zh = "DeepSeek"
+        self._persona_en = "DeepSeek"
         self._busy = False
 
         root = QVBoxLayout(self)
@@ -1100,10 +1106,12 @@ class AIChatPage(QWidget):
         header.addLayout(titles, 1)
         self._agent_btn = make_button("", "SecondaryButton", icon="nodes", icon_color=COLORS["brand"])
         self._agent_btn.clicked.connect(self.open_agents_requested)
+        install_motion(self._agent_btn, rest_y=1.2, hover_y=4.2, press_y=0.0)
         self._strict_badge = make_badge("", "brand")
         self._clear_btn = make_icon_button("broom", size=18)
         self._clear_btn.setFixedSize(38, 38)
         self._clear_btn.clicked.connect(self.clear_chat_requested)
+        install_motion(self._clear_btn, rest_y=1.0, hover_y=3.5, press_y=0.0)
         header.addWidget(self._strict_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(self._agent_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(self._clear_btn, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -1145,6 +1153,7 @@ class AIChatPage(QWidget):
         for key in ("p_plan", "p_next", "p_split"):
             chip = make_button("", "ChipButton", icon="sparkle", icon_color=COLORS["brand"], icon_size=12)
             chip.clicked.connect(lambda _=False, k=key: self.input_bar.prefill_text(_t(f"{k}_text", self._lang)))
+            install_motion(chip, rest_y=1.2, hover_y=4.2, press_y=0.0)
             self._empty_chips[key] = chip
             sug.addWidget(chip)
         sug.addStretch(1)
@@ -1210,6 +1219,11 @@ class AIChatPage(QWidget):
     def set_active_agent(self, agent: dict | None) -> None:
         self._agent = dict(agent) if agent else None
         self._update_agent()
+
+    def set_persona_name(self, call_zh: str, call_en: str) -> None:
+        self._persona_zh = str(call_zh or "DeepSeek")
+        self._persona_en = str(call_en or self._persona_zh)
+        self._retranslate()
 
     def set_language(self, lang: str) -> None:
         self._lang = normalize_lang(lang)
@@ -1278,14 +1292,15 @@ class AIChatPage(QWidget):
 
     def _retranslate(self) -> None:
         lang = self._lang
-        self._title.setText(_t("page_title", lang))
+        name = self._persona_en if lang == "en" else self._persona_zh
+        self._title.setText(f"{name} Assistant" if lang == "en" else f"{name} 助手")
         self._clear_btn.setToolTip(_t("clear", lang))
-        self._typing_label.setText(_t("thinking", lang))
-        self._empty_title.setText(_t("empty_title", lang))
+        self._typing_label.setText(f"{name} is thinking…" if lang == "en" else f"{name} 正在思考…")
+        self._empty_title.setText(f"Hi, I'm {name}-tan" if lang == "en" else f"嗨，我是 {name} 娘")
         self._empty_body.setText(_t("empty_body", lang))
         for key, chip in self._empty_chips.items():
             chip.setText(_t(key, lang))
-        self.pet.setToolTip("Mote")
+        self.pet.setToolTip(name)
         self._update_whisper()
         self._update_agent()
 

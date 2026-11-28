@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .animations import ClickSparkleOverlay, install_motion
 from .pet_widget import AVATAR_CATALOG, MoteOrbAvatar, _valid_avatar_id, resolve_avatar_pixmap
 from .theme import (
     COLORS,
@@ -31,7 +32,7 @@ from .theme import (
 _T: dict[str, tuple[str, str]] = {
     "title": ("个性化设置", "Preferences"),
     "sub": ("挑选你喜欢的 2D AI 娘、日历排布与每日专注节奏。", "Pick your favorite 2D AI-chan, calendar layout, and daily focus rhythm."),
-    "sec_avatar": ("1. 选择 2D AI 娘形象（社区二创）", "1. Choose 2D AI-chan Companion"),
+    "sec_avatar": ("1. 选择 ZipZipPipe 2D AI 娘形象（10 款全收录）", "1. Choose ZipZipPipe 2D AI-chan (All 10)"),
     "custom_btn": ("导入本地 2D 图片 (PNG/JPG)", "Import Custom 2D PNG/JPG"),
     "custom_active": ("已选自定义图片", "Custom image active"),
     "sec_cal": ("2. 主界面日历与时间表偏好", "2. Calendar & Timetable Layout"),
@@ -99,6 +100,7 @@ class _AvatarOptionCard(QFrame):
 
         self.set_language(lang)
         self.set_selected(False)
+        install_motion(self, rest_y=2.0, hover_y=5.0, press_y=0.0, shadow_color=meta["accent"])
 
     def set_language(self, lang: str) -> None:
         self._lang = normalize_lang(lang)
@@ -177,10 +179,11 @@ class SettingsDialog(QDialog):
         self._custom_path: str | None = self._prefs.get("custom_avatar_path") or None
 
         self.setModal(True)
-        self.resize(740, 660)
-        self.setMinimumSize(640, 560)
+        self.resize(860, 700)
+        self.setMinimumSize(760, 580)
         self.setWindowTitle(_t("title", self._lang))
         self.setStyleSheet(f"QDialog {{ background: {COLORS['paper']}; }}")
+        self._sparkle_overlay = ClickSparkleOverlay(self)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 18, 22, 18)
@@ -222,7 +225,7 @@ class SettingsDialog(QDialog):
             card = _AvatarOptionCard(meta, self._lang, sec1)
             card.clicked.connect(self._select_avatar)
             self._avatar_cards[meta["id"]] = card
-            grid.addWidget(card, idx // 3, idx % 3)
+            grid.addWidget(card, idx // 5, idx % 5)
         s1.addLayout(grid)
 
         custom_row = QHBoxLayout()

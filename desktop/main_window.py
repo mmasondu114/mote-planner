@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QPushButton,
-    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -30,6 +29,8 @@ from desktop.ui import (
     make_icon,
     set_active_avatar,
 )
+from desktop.ui.animations import AnimatedStackedWidget, ClickSparkleOverlay, install_motion
+from desktop.ui.pet_widget import avatar_call_name, detect_agent_persona
 from desktop.ui.theme import make_badge, make_button, make_label, set_badge
 from desktop.voice_helper import SAMPLE_VOICE_TRANSCRIPTS, VoiceDictationWorker
 
@@ -75,6 +76,9 @@ _NAV_T: dict[str, tuple[str, str]] = {
 }
 
 
+_DETACHED_WORKERS: list[ApiWorker] = []
+
+
 def _tr(key: str, lang: str, **kwargs: Any) -> str:
     zh, en = _NAV_T[key]
     text = en if lang == "en" else zh
@@ -98,14 +102,17 @@ class MoteMainWindow(QMainWindow):
         self._agents: list[dict[str, Any]] = []
         self._protocol_spec: dict[str, Any] = {}
         self._can_undo = False
+        self._persona_zh = "DeepSeek"
+        self._persona_en = "DeepSeek"
+        self._manual_persona_override: str | None = None
 
         self._workers: list[ApiWorker] = []
         self._voice_worker: VoiceDictationWorker | None = None
         self._onboarding_dlg: OnboardingDialog | None = None
         self._agent_dlg: AgentHubDialog | None = None
 
-        self.setMinimumSize(1020, 680)
-        self.resize(1240, 810)
+        self.setMinimumSize(1120, 680)
+        self.resize(1360, 820)
         self._build_ui()
         self._wire_signals()
         self._apply_nav_texts()
@@ -178,12 +185,14 @@ class MoteMainWindow(QMainWindow):
         self._tab_tasks_btn.setChecked(True)
         self._tab_tasks_btn.setIcon(make_icon("calendar", COLORS["ink"], 15))
         self._tab_tasks_btn.clicked.connect(lambda: self.switch_page(0))
+        install_motion(self._tab_tasks_btn, rest_y=1.0, hover_y=3.5, press_y=0.0)
 
         self._tab_chat_btn = QPushButton(seg_wrap)
         self._tab_chat_btn.setObjectName("SegTab")
         self._tab_chat_btn.setCheckable(True)
         self._tab_chat_btn.setIcon(make_icon("sparkle", COLORS["ink"], 15))
         self._tab_chat_btn.clicked.connect(lambda: self.switch_page(1))
+        install_motion(self._tab_chat_btn, rest_y=1.0, hover_y=3.5, press_y=0.0)
 
         seg_lay.addWidget(self._tab_tasks_btn)
         seg_lay.addWidget(self._tab_chat_btn)
@@ -227,6 +236,7 @@ class MoteMainWindow(QMainWindow):
             self._demo_btn,
             self._lang_btn,
         ):
+            install_motion(btn, rest_y=1.0, hover_y=3.8, press_y=0.0)
             h_lay.addWidget(btn)
 
         root.addWidget(header)
@@ -247,13 +257,16 @@ class MoteMainWindow(QMainWindow):
         t_lay.addWidget(self._toast_close)
         root.addWidget(self._toast_frame)
 
-        # Core 2-Page Stacked Content
-        self._stack = QStackedWidget(central)
+        # Core 2-Page Animated Stacked Content
+        self._stack = AnimatedStackedWidget(central)
         self.task_page = TaskListPage(lang=self._lang, parent=self._stack)
         self.chat_page = AIChatPage(lang=self._lang, parent=self._stack)
         self._stack.addWidget(self.task_page)
         self._stack.addWidget(self.chat_page)
         root.addWidget(self._stack, 1)
+
+        # Global 2D click sparkle overlay across the entire window
+        self._sparkle_overlay = ClickSparkleOverlay(self)
 
     def _wire_signals(self) -> None:
         # Page 1: 2D Calendar + Timetable signals
@@ -271,6 +284,8 @@ class MoteMainWindow(QMainWindow):
         self.task_page.task_focus_requested.connect(self._on_task_focus)
         self.task_page.open_onboarding_requested.connect(self.open_onboarding)
         self.task_page.open_settings_requested.connect(self.open_settings)
+        self.task_page.open_agents_requested.connect(self.open_agent_hub)
+        self.task_page.avatar_quick_selected.connect(self._on_quick_avatar_select)
         self.task_page.timetable_orientation_toggled.connect(self._on_timetable_orientation_changed)
         self.task_page.filter_changed.connect(self._on_filter_changed)
 
@@ -338,7 +353,7 @@ class MoteMainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ Navigation & Toast
     def switch_page(self, index: int) -> None:
-        self._stack.setCurrentIndex(index)
+        self._stack.setCurrentIndexAnimated(index)
         self._tab_tasks_btn.setChecked(index == 0)
         self._tab_chat_btn.setChecked(index == 1)
 
@@ -348,7 +363,8 @@ class MoteMainWindow(QMainWindow):
             f"QFrame {{ background: {bg}; border-bottom: 1.5px solid {COLORS['line']}; }}"
             "QLabel { border: none; background: transparent; }"
         )
-        set_badge(self._toast_badge, "!" if tone == "danger" else "AI娘", "danger" if tone == "danger" else "brand")
+        badge_txt = "!" if tone == "danger" else (self._persona_en if self._lang == "en" else self._persona_zh)
+        set_badge(self._toast_badge, badge_txt, "danger" if tone == "danger" else "brand")
         self._toast_label.setText(message)
         self._toast_frame.setVisible(True)
         self._toast_timer.start(duration_ms)
@@ -406,8 +422,68 @@ class MoteMainWindow(QMainWindow):
                 short = short[:11] + "…"
             self._agents_btn.setText(f"{base}: {short}")
             self.chat_page.set_active_agent(active)
+            self.task_page.set_active_agent(active)
         else:
             self._agents_btn.setText(base)
+            self.task_page.set_active_agent(None)
+
+    def _sync_persona_from_agent(self, *, auto_switch_avatar: bool = False) -> None:
+        """Auto-match connected Agent -> ZipZipPipe 2D AI-chan & '一键告诉 XXX' persona."""
+        active = self._active_agent()
+        cur_aid = str(self._preferences.get("avatar_id") or "ai_deepseek")
+
+        if self._manual_persona_override and not auto_switch_avatar:
+            aid = self._manual_persona_override
+            call_zh = avatar_call_name(aid, "zh")
+            call_en = avatar_call_name(aid, "en")
+            self._persona_zh, self._persona_en = call_zh, call_en
+            self.task_page.set_persona_name(call_zh, call_en)
+            self.chat_page.set_persona_name(call_zh, call_en)
+            return
+
+        matched_aid, call_zh, call_en = detect_agent_persona(active, fallback_avatar_id=cur_aid)
+        self._persona_zh, self._persona_en = call_zh, call_en
+
+        if auto_switch_avatar and matched_aid and matched_aid != cur_aid:
+            self._preferences["avatar_id"] = matched_aid
+            self._preferences["custom_avatar_path"] = None
+            set_active_avatar(matched_aid, None)
+            self.task_page.set_persona_name(call_zh, call_en)
+            self.chat_page.set_persona_name(call_zh, call_en)
+            self.task_page.trigger_avatar_switch_anim()
+            self._mini_pet.trigger_bounce()
+            self._run_api(
+                lambda aid=matched_aid: self.api.update_preferences(
+                    {"avatar_id": aid, "custom_avatar_path": None}
+                ),
+                lambda res: self._preferences.update(res.get("preferences") or {}),
+                set_busy=False,
+            )
+            return
+
+        self.task_page.set_persona_name(call_zh, call_en)
+        self.chat_page.set_persona_name(call_zh, call_en)
+
+    def _on_quick_avatar_select(self, avatar_id: str) -> None:
+        """Clicking any of the 10 ZipZipPipe AI-chans in Right Rail 2 switches immediately with animation."""
+        self._manual_persona_override = avatar_id
+        self._preferences["avatar_id"] = avatar_id
+        self._preferences["custom_avatar_path"] = None
+        set_active_avatar(avatar_id, None)
+        call_zh = avatar_call_name(avatar_id, "zh")
+        call_en = avatar_call_name(avatar_id, "en")
+        self._persona_zh, self._persona_en = call_zh, call_en
+        self.task_page.set_persona_name(call_zh, call_en)
+        self.chat_page.set_persona_name(call_zh, call_en)
+        self.task_page.trigger_avatar_switch_anim()
+        self._mini_pet.trigger_bounce()
+        self._run_api(
+            lambda aid=avatar_id: self.api.update_preferences(
+                {"avatar_id": aid, "custom_avatar_path": None}
+            ),
+            lambda res: self._preferences.update(res.get("preferences") or {}),
+            set_busy=False,
+        )
 
     # ------------------------------------------------------------------ State Sync
     def _apply_bootstrap_payload(self, data: dict[str, Any]) -> None:
@@ -433,6 +509,7 @@ class MoteMainWindow(QMainWindow):
         if self._agent_dlg:
             self._agent_dlg.set_agents(self._agents)
         self._apply_nav_texts()
+        self._sync_persona_from_agent(auto_switch_avatar=False)
 
     def _sync_pet(self, pet: dict[str, Any]) -> None:
         if not pet:
@@ -468,8 +545,13 @@ class MoteMainWindow(QMainWindow):
         def _done(res: dict[str, Any]) -> None:
             prefs = res.get("preferences") or {}
             self._preferences = prefs
-            set_active_avatar(prefs.get("avatar_id") or "ai_deepseek", prefs.get("custom_avatar_path"))
+            aid = str(prefs.get("avatar_id") or "ai_deepseek")
+            if "avatar_id" in patch:
+                self._manual_persona_override = aid
+            set_active_avatar(aid, prefs.get("custom_avatar_path"))
             self.task_page.set_preferences(prefs)
+            self._sync_persona_from_agent(auto_switch_avatar=False)
+            self.task_page.trigger_avatar_switch_anim()
             if res.get("pet"):
                 self._sync_pet(res["pet"])
             self.show_toast(_tr("toast_prefs_saved", self._lang))
@@ -897,7 +979,8 @@ class MoteMainWindow(QMainWindow):
 
     def _on_agent_activate(self, agent_id: str) -> None:
         def _done(res: dict[str, Any]) -> None:
-            self._sync_agents(res.get("agents") or [])
+            self._manual_persona_override = None
+            self._sync_agents(res.get("agents") or [], auto_switch_avatar=True)
             active = self._active_agent()
             if active:
                 self.show_toast(_tr("toast_agent_active", self._lang, name=active.get("name", agent_id)))
@@ -943,8 +1026,32 @@ class MoteMainWindow(QMainWindow):
 
         self._run_api(lambda: self.api.delete_agent(agent_id), _done)
 
-    def _sync_agents(self, agents: list[dict[str, Any]]) -> None:
+    def _sync_agents(self, agents: list[dict[str, Any]], *, auto_switch_avatar: bool = False) -> None:
         self._agents = list(agents)
         if self._agent_dlg:
             self._agent_dlg.set_agents(self._agents)
         self._update_agent_badge()
+        self._sync_persona_from_agent(auto_switch_avatar=auto_switch_avatar)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        for w in list(self._workers):
+            try:
+                w.succeeded.disconnect()
+                w.failed.disconnect()
+            except Exception:
+                pass
+            try:
+                if w.isRunning() and not w.wait(400):
+                    # Detach & retain reference so Qt never aborts on parent destruction
+                    w.setParent(None)
+                    _DETACHED_WORKERS.append(w)
+                    w.finished.connect(
+                        lambda worker=w: (
+                            _DETACHED_WORKERS.remove(worker) if worker in _DETACHED_WORKERS else None,
+                            worker.deleteLater(),
+                        )
+                    )
+            except RuntimeError:
+                pass
+        self._workers.clear()
+        super().closeEvent(event)

@@ -71,6 +71,22 @@ To maximize engineering quality across distinct domains, development followed a 
   - Moved **`提前完成` / `推到明天` / `推到后面`** directly to the back of every task card (backed by atomic Undo), while upgrading **`晚了 45 分钟` / `有点累了` / `紧急插入`** into high-contrast, chunky 2D quick-signal buttons under AI-chan.
 - **Verification**: `44 / 44` backend pytest passed, `9 / 9` v2 native Windows GUI E2E checks passed (0 WebView references), and standalone `dist\MotePlanner.exe` rebuilt and live-tested.
 
+### v3 BV1jQ4M69EKZ Adaptation: 10 ZipZipPipe AI-chans, Dynamic Agent Persona, Dual Right Rails & Full Motion (2026-11-28 Night)
+- **Full 10-Character ZipZipPipe 2D AI-chan Lineup (ref: Bilibili `BV1jQ4M69EKZ`)**: Replaced earlier mixed art with the complete unified 10-character ZipZipPipe community chibi set (`DeepSeek 娘`, `Claude 娘`, `ChatGPT 娘`, `Gemini 娘`, `Grok 娘`, `Kimi 娘`, `GLM 娘`, `千问 娘`, `豆包 娘`, `MiniMax 娘`), cut out to clean transparent PNGs with full author attribution in [`assets/avatars/CREDITS.md`](../assets/avatars/CREDITS.md) and custom whale-maid app icon (`assets/mote.ico`).
+- **Dynamic Agent-Linked Persona (`一键告诉 DeepSeek / Claude / ChatGPT ...`)**:
+  - Replaced static `"一键告诉 AI 娘"` with brand-aware dynamic text (`一键告诉 {品牌}`) across Page 1 and Page 2 (`{品牌} 助手`).
+  - Activating any connected Agent (`anthropic_compatible`, `openai_compatible`, or any brand-named Agent from the 10-brand 1-click presets in Agent Hub) **automatically switches** both the live 2D AI-chan avatar and the disruption prompt heading via `detect_agent_persona(...)`.
+- **Balanced Dual Right-Rail Architecture**:
+  - Kept the Left Rail (vertical `Sun → Sat` week cells) and Giant Center Dot-Grid Timetable (`上午 / 下午 / 晚上`, vertical ↔ horizontal toggle), paired with **Right Rail 1** (ZipZipPipe 2D companion stage + prominent `一键告诉 {品牌}` buttons) and **NEW Right Rail 2** (2×5 quick-switch wall for all 10 AI-chans + clickable **Upcoming DDL Radar** + active Agent card).
+- **Tactile 60fps Pure-Qt Motion System (`desktop/ui/animations.py`)**:
+  - Added `HoverPressMotion` (smooth 60fps hover-lift + press squish + `OutBack` spring release) across all buttons, day cells, avatar tiles, and DDL radar cards.
+  - Added `ClickSparkleOverlay` (click-through 2D pastel comic ring + 5 anime `✦` sparkles bursting on every click across the window, Settings, and Agent Hub).
+  - Added `AnimatedStackedWidget` & `play_slide_transition` (directional slide/fade transitions for Page 1 ↔ Page 2, day switching, week shifting, timetable orientation flips, and avatar swaps).
+- **Verification**:
+  - `44 / 44` backend pytest passed (`0` WebView imports confirmed).
+  - `5 / 5` native Windows Qt v3 E2E suites passed (empty dual-rail start, DDL radar, Claude Agent auto-switch to ZipZipPipe Claude-tan + `一键告诉 Claude` + `Claude 助手`, ChatGPT/Gemini quick-switch, hover/press motion & click sparkle overlay, 10-avatar Settings & 10-brand Agent Hub presets), visually audited across all 8 screenshots.
+  - Rebuilt & live-verified standalone **`dist\MotePlanner.exe` (`40.05 MB`)**: child Qt `HWND` created, embedded `/api/health` OK, `/api/bootstrap` confirmed `tasks=0`, `avatar_id=ai_deepseek`.
+
 ---
 
 ## Week 4 Plan (Upcoming)

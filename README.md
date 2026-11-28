@@ -14,19 +14,29 @@ Mote Planner is an interactive scheduling and deadline-management desktop applic
 
 ## Core 2-Page Interface (Native PySide6 Screenshots)
 
-- **Page 1 — Task List (`任务列表`)**: Companion Mote banner, `<5s` Quick-Disruption bar, priority/deadline/schedule sorting & filtering, locked-slot protection toggles, and DDL risk indicators.
-- **Page 2 — AI Chat (`AI 对话`)**: Multimodal composer (Text + Voice + Image/Clipboard Paste/Drag-Drop), live Mote presence bar, inline `ProposalDiffCard`s with **MACP Compliance Shields**, and 1-click Apply/Dismiss.
+- **Page 1 — 2D Calendar & Dual-Rail Workspace (`日历任务`)**:
+  - **Left Rail**: Vertical `Sun → Sat` week mini-cells (configurable to `Mon → Sun` or top horizontal strip in Settings); clicking any day smoothly slides the giant center timetable to that date.
+  - **Giant Center Timetable**: Dot-grid 2D notebook showing `上午` / `下午` / `晚上` time segments (animated vertical ↔ horizontal toggle), blank-slot click to create a task pre-filled with that date & hour, and inline `提前完成` / `推到明天` / `推到后面` at the back of every task card.
+  - **Right Rail 1**: 60fps `QPainter` **ZipZipPipe 2D AI-chan** companion stage + prominent **`一键告诉 {品牌}`** (`DeepSeek` / `Claude` / `ChatGPT` / `Gemini` / `Grok` / `Kimi` / `GLM` / `千问` / `豆包` / `MiniMax`) disruption buttons (`晚了 45 分钟`, `有点累了`, `紧急插入`) that **automatically switch persona & character** when you activate a connected Agent.
+  - **Right Rail 2**: All **10 ZipZipPipe AI-chan** quick-switch tiles (referencing Bilibili `BV1jQ4M69EKZ`), **Upcoming DDL Radar**, and active Agent quick-switcher.
+  - **Full Tactile Motion**: 60fps hover-lift + click squish-rebound (`HoverPressMotion`), global 2D comic click sparkles (`ClickSparkleOverlay`), and slide/fade transitions (`AnimatedStackedWidget`, `play_slide_transition`) across every switch.
+- **Page 2 — AI Chat (`AI 对话`)**: Multimodal composer (Text + Voice + Image/Clipboard Paste/Drag-Drop), dynamic `{品牌} 助手` persona synced with the connected Agent, inline `ProposalDiffCard`s with **MACP Compliance Shields**, and 1-click Apply/Dismiss.
 - **Auxiliary Modals**:
   - **1–3 Min Fast Setup Wizard** (with live elapsed timer)
-  - **Multi-Agent Hub & MACP Parity Benchmark Dialog** (side-by-side Raw vs Constrained score comparison)
+  - **Settings Dialog** (all 10 ZipZipPipe AI-chans + custom 2D PNG upload + calendar/timetable layout preferences)
+  - **Multi-Agent Hub & MACP Parity Benchmark Dialog** (10-brand 1-click presets + side-by-side Raw vs Constrained score comparison)
 
-| Cute 2D Calendar (Vertical Sun–Sat + Today Timetable) | Settings: 6 Community 2D AI-chans & Layout Prefs |
+| Clean Empty Dual-Rail Calendar (`一键告诉 DeepSeek`) | Calendar Tasks + DDL Radar + 10 ZipZipPipe AI-chans |
 |---|---|
-| ![2D Calendar](docs/screenshots/v2_02_calendar_with_tasks_zh.png) | ![Avatar & Layout Settings](docs/screenshots/v2_04_settings_avatars.png) |
+| ![Empty Dual-Rail Calendar](docs/screenshots/01_empty_calendar_v3.png) | ![Calendar Tasks Dual-Rail](docs/screenshots/02_calendar_tasks_v3.png) |
 
-| Horizontal Timetable + Clean Empty Start | AI Chat + 2D AI-chan + MACP Compliance Shield |
+| Agent Auto-Switch (`Claude 娘` + `一键告诉 Claude`) | Click Sparkle + Quick Switch (`ChatGPT 娘`) |
 |---|---|
-| ![Horizontal Timetable](docs/screenshots/v2_03_horizontal_timetable.png) | ![AI Chat MACP](docs/screenshots/v2_06_chat_2d_macp.png) |
+| ![Claude Auto-Switch](docs/screenshots/04_agent_auto_claude_v3.png) | ![ChatGPT Click Sparkle](docs/screenshots/05_chatgpt_sparkle_v3.png) |
+
+| Horizontal 3-Column Timetable | Settings: All 10 ZipZipPipe 2D AI-chans |
+|---|---|
+| ![Horizontal Timetable](docs/screenshots/03_horizontal_timetable_v3.png) | ![10 AI-chans Settings](docs/screenshots/06_settings_10_avatars_v3.png) |
 
 ---
 
@@ -53,13 +63,15 @@ MotePlanner/
 │   ├── main_window.py          # PySide6 main controller & 2-page shell
 │   ├── api_client.py           # Non-blocking QThread + httpx API workers
 │   ├── voice_helper.py         # Native Windows voice dictation + offline fallback
-│   └── ui/                     # Pure PySide6 widgets & QPainter pet renderer (zero WebView)
+│   └── ui/                     # Pure PySide6 widgets, 60fps motion & QPainter AI-chan (zero WebView)
 │       ├── theme.py
-│       ├── pet_widget.py
-│       ├── task_widgets.py
-│       ├── chat_widgets.py
+│       ├── animations.py       # HoverPressMotion, ClickSparkleOverlay, slide transitions
+│       ├── pet_widget.py       # 10 ZipZipPipe 2D AI-chans + detect_agent_persona()
+│       ├── task_widgets.py     # Week calendar, center timetable, dual right rails
+│       ├── chat_widgets.py     # Multimodal chat & MACP compliance diff cards
+│       ├── settings_dialog.py  # 10 AI-chans selector, custom PNG & calendar layout prefs
 │       ├── onboarding_dialog.py
-│       └── agent_drawer.py
+│       └── agent_drawer.py     # 10-brand quick presets + MACP parity benchmark
 └── docs/
     ├── API_CONTRACT.md         # Shared REST & JSON schema specification
     ├── UI_COMPONENT_SPEC.md    # Pure PySide6 widget architecture specification
@@ -76,7 +88,7 @@ Run the prebuilt standalone `.exe` (after building via `build_exe.ps1`):
 ```powershell
 .\dist\MotePlanner.exe
 ```
-To rebuild the standalone single-file `.exe` (~37 MB, zero WebView):
+To rebuild the standalone single-file `.exe` (~40 MB, zero WebView):
 ```powershell
 cd C:\Users\mmaso\MotePlanner
 .\build_exe.ps1

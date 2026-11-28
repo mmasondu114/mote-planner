@@ -1,9 +1,11 @@
-# Community 2D AI-chan Avatar Credits
+# ZipZipPipe AI-chan Character Attribution (Non-Commercial Portfolio Use)
 
-All bundled 2D AI-chan companion portraits in `assets/avatars/` are sourced from real community fanart on Danbooru (General / SFW `rating:g`) for non-commercial personal portfolio demonstration:
+All 10 bundled 2D AI-chan companion characters in `assets/avatars/` follow the community **ZipZipPipe《AI娘化》** character designs featured in `BV1jQ4M69EKZ` / `BV1tE9XBbErS`:
 
-- `ai_deepseek.png` / `ai_gemini.png` / `ai_chatgpt.png` / `ai_claude.png` (Unified 4-AI-chan chibi set): Danbooru Post `#12344105`
-- `ai_deepseek_art.png` (DeepSeek-tan illustration): Artist `yingchuishiting`, Danbooru Post `#12554235`
-- `ai_claude_art.png` (Claude-tan illustration): Artist `ioniccrystal`, Danbooru Post `#12576857`
+- **Original Character Designs**: **ZipZipPipe（胖次狐）** — [Pixiv #148186519](https://www.pixiv.net/artworks/148186519) · [Bilibili](https://space.bilibili.com/4168597)
+- **Original DeepSeek Whale-Girl Character**: **上善无形（上善）** — [Bilibili](https://space.bilibili.com/4456176) (CC BY-NC-SA 4.0)
+- **Source Packs**:
+  - `ai_deepseek.png`, `ai_claude.png`, `ai_chatgpt.png`, `ai_gemini.png`, `ai_grok.png`, `ai_kimi.png`, `ai_glm.png`, `ai_qwen.png`: Original ZipZipPipe chibi captures via `shuaizenge/ai-girls` (`zipzippipe-BV1tE9XBbErS`)
+  - `ai_doubao.png`, `ai_minimax.png`: Community chibi pack via `pa-cafe/ZipZipPipe-character-pack` (CC BY-NC-SA 4.0)
 
-Users can also import any custom local 2D PNG/JPG character image inside **Settings → Avatar**.
+> Non-commercial personal portfolio use only. Users may also import any custom local 2D PNG/JPG character image in **Settings**.

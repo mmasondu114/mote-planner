@@ -1,0 +1,364 @@
+"""Pure PySide6 60fps interaction animations: hover lift, click squish-bounce, sparkles & slide switches.
+
+Zero WebView / WebEngine. Safe against deleted widgets and nested layouts.
+"""
+
+from __future__ import annotations
+
+import math
+import random
+
+from PySide6.QtCore import (
+    QEasingCurve,
+    QElapsedTimer,
+    QEvent,
+    QObject,
+    QPoint,
+    QPointF,
+    QRectF,
+    Qt,
+    QTimer,
+    QVariantAnimation,
+)
+from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QGraphicsDropShadowEffect,
+    QStackedWidget,
+    QWidget,
+)
+
+from .theme import COLORS, sparkle_path
+
+
+# ---------------------------------------------------------------------------
+# 1. Per-widget Hover Lift + Click Squish-Rebound (2D Hard Sticker Depth)
+# ---------------------------------------------------------------------------
+class HoverPressMotion(QObject):
+    """Animates a crisp 2D offset shadow on hover (lift) and click (press squish -> spring pop).
+
+    Never alters layout geometry so sibling widgets never jitter.
+    """
+
+    def __init__(
+        self,
+        target: QWidget,
+        *,
+        rest_y: float = 2.0,
+        hover_y: float = 5.5,
+        press_y: float = 0.0,
+        shadow_color: str | None = None,
+        blur_hover: float = 0.0,
+    ) -> None:
+        super().__init__(target)
+        self._target = target
+        self._rest = rest_y
+        self._hover = hover_y
+        self._press = press_y
+        self._blur_hover = blur_hover
+        self._hovered = False
+        self._pressed = False
+
+        self._effect = QGraphicsDropShadowEffect(target)
+        self._effect.setBlurRadius(0.0)
+        self._effect.setOffset(0.0, rest_y)
+        self._effect.setColor(QColor(shadow_color or COLORS["depth"]))
+        target.setGraphicsEffect(self._effect)
+
+        self._anim = QVariantAnimation(self)
+        self._anim.valueChanged.connect(self._apply_val)
+        target.installEventFilter(self)
+
+    def _apply_val(self, val: float) -> None:
+        try:
+            y = float(val)
+            self._effect.setOffset(0.0, max(0.0, y))
+            if self._blur_hover > 0:
+                ratio = max(0.0, min(1.0, (y - self._rest) / max(0.5, self._hover - self._rest)))
+                self._effect.setBlurRadius(self._blur_hover * ratio)
+        except RuntimeError:
+            pass
+
+    def _animate_to(self, end: float, duration_ms: int, curve: QEasingCurve.Type) -> None:
+        try:
+            cur = float(self._effect.yOffset())
+        except RuntimeError:
+            return
+        self._anim.stop()
+        self._anim.setDuration(duration_ms)
+        self._anim.setEasingCurve(curve)
+        self._anim.setStartValue(cur)
+        self._anim.setEndValue(float(end))
+        self._anim.start()
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+        if obj is self._target and self._target.isEnabled():
+            et = event.type()
+            if et == QEvent.Type.Enter:
+                self._hovered = True
+                if not self._pressed:
+                    self._animate_to(self._hover, 135, QEasingCurve.Type.OutCubic)
+            elif et == QEvent.Type.Leave:
+                self._hovered = False
+                self._pressed = False
+                self._animate_to(self._rest, 165, QEasingCurve.Type.OutCubic)
+            elif et == QEvent.Type.MouseButtonPress:
+                self._pressed = True
+                self._animate_to(self._press, 55, QEasingCurve.Type.OutQuad)
+            elif et == QEvent.Type.MouseButtonRelease:
+                self._pressed = False
+                dest = self._hover if self._hovered else self._rest
+                self._animate_to(dest, 210, QEasingCurve.Type.OutBack)
+        return super().eventFilter(obj, event)
+
+
+def install_motion(
+    widget: QWidget,
+    *,
+    rest_y: float = 2.0,
+    hover_y: float = 5.5,
+    press_y: float = 0.0,
+    shadow_color: str | None = None,
+    blur_hover: float = 0.0,
+) -> HoverPressMotion:
+    """Attach smooth hover-lift & click-squish animation to any button or clickable card."""
+    existing = widget.findChild(HoverPressMotion)
+    if existing is not None:
+        return existing
+    return HoverPressMotion(
+        widget,
+        rest_y=rest_y,
+        hover_y=hover_y,
+        press_y=press_y,
+        shadow_color=shadow_color,
+        blur_hover=blur_hover,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. Global Click-Through 2D Sparkle Ripple Overlay (Every Click Pops!)
+# ---------------------------------------------------------------------------
+class ClickSparkleOverlay(QWidget):
+    """Transparent click-through overlay painting crisp 2D comic rings & ✦ sparkles on every click."""
+
+    _PALETTE = ("#2EB897", "#FF9838", "#FF5E7E", "#4B9EFF", "#8B6EFF", "#FFD84D")
+
+    def __init__(self, host_window: QWidget) -> None:
+        super().__init__(host_window)
+        self._host = host_window
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setGeometry(host_window.rect())
+        self.raise_()
+
+        self._rng = random.Random()
+        self._clock = QElapsedTimer()
+        self._clock.start()
+        self._bursts: list[dict] = []
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(16)
+        self._timer.timeout.connect(self._tick)
+
+        host_window.installEventFilter(self)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+
+    def spawn_at(self, local_pos: QPoint) -> None:
+        t0 = self._clock.elapsed() / 1000.0
+        color = self._rng.choice(self._PALETTE)
+        sparks = []
+        base_ang = self._rng.uniform(0, math.tau)
+        for i in range(5):
+            ang = base_ang + i * (math.tau / 5) + self._rng.uniform(-0.25, 0.25)
+            sparks.append(
+                {
+                    "ang": ang,
+                    "dist": self._rng.uniform(16.0, 28.0),
+                    "size": self._rng.uniform(3.5, 5.5),
+                    "color": self._rng.choice(self._PALETTE),
+                }
+            )
+        self._bursts.append(
+            {
+                "x": float(local_pos.x()),
+                "y": float(local_pos.y()),
+                "t0": t0,
+                "life": 0.34,
+                "color": color,
+                "sparks": sparks,
+            }
+        )
+        self.setGeometry(self._host.rect())
+        self.raise_()
+        if not self._timer.isActive():
+            self._timer.start()
+        self.update()
+
+    def _tick(self) -> None:
+        now = self._clock.elapsed() / 1000.0
+        self._bursts = [b for b in self._bursts if (now - b["t0"]) < b["life"]]
+        if not self._bursts:
+            self._timer.stop()
+        self.update()
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+        et = event.type()
+        if obj is self._host and et == QEvent.Type.Resize:
+            self.setGeometry(self._host.rect())
+            self.raise_()
+        elif et == QEvent.Type.MouseButtonPress and isinstance(obj, QWidget):
+            if obj.window() is self._host and self._host.isVisible():
+                try:
+                    gpos = event.globalPosition().toPoint()
+                    lpos = self._host.mapFromGlobal(gpos)
+                    if self._host.rect().contains(lpos):
+                        self.spawn_at(lpos)
+                except Exception:
+                    pass
+        return super().eventFilter(obj, event)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        if not self._bursts:
+            return
+        now = self._clock.elapsed() / 1000.0
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        ink = QColor(COLORS["line"])
+        for b in self._bursts:
+            u = max(0.0, min(1.0, (now - b["t0"]) / b["life"]))
+            eased = 1.0 - (1.0 - u) ** 3
+            alpha = max(0.0, 1.0 - u)
+
+            # Expanding 2D pastel comic ring
+            ring_r = 4.0 + eased * 20.0
+            c = QColor(b["color"])
+            c.setAlphaF(alpha * 0.78)
+            p.setPen(QPen(c, max(1.2, 2.6 * (1.0 - u))))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QPointF(b["x"], b["y"]), ring_r, ring_r)
+
+            # Tiny 4-point anime sparkles flying outward
+            for sp in b["sparks"]:
+                sx = b["x"] + math.cos(sp["ang"]) * sp["dist"] * eased
+                sy = b["y"] + math.sin(sp["ang"]) * sp["dist"] * eased
+                sz = sp["size"] * (1.0 - 0.55 * u)
+                p.save()
+                p.setOpacity(alpha)
+                p.setPen(QPen(ink, 0.9))
+                p.setBrush(QColor(sp["color"]))
+                p.drawPath(sparkle_path(sx, sy, sz, 0.22))
+                p.restore()
+        p.end()
+
+
+# ---------------------------------------------------------------------------
+# 3. Smooth Slide + Cross-Fade Overlay (Day Switch, Timetable Flip, Page Switch)
+# ---------------------------------------------------------------------------
+class _SlideOverlay(QWidget):
+    def __init__(
+        self,
+        parent: QWidget,
+        old_pm: QPixmap,
+        new_pm: QPixmap,
+        dx: int,
+        dy: int,
+        duration_ms: int = 230,
+    ) -> None:
+        super().__init__(parent)
+        self._old = old_pm
+        self._new = new_pm
+        self._dx = float(dx)
+        self._dy = float(dy)
+        self._progress = 0.0
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setGeometry(parent.rect())
+        self.show()
+        self.raise_()
+
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(duration_ms)
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_step)
+        self._anim.finished.connect(self._finish)
+        self._anim.start()
+
+    def _on_step(self, val: float) -> None:
+        self._progress = float(val)
+        self.update()
+
+    def _finish(self) -> None:
+        self.hide()
+        self.deleteLater()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        u = self._progress
+        r = QRectF(self.rect())
+
+        # Outgoing slides slightly out & fades
+        p.setOpacity(max(0.0, 1.0 - u))
+        p.drawPixmap(r.translated(-self._dx * 0.45 * u, -self._dy * 0.45 * u), self._old, QRectF(self._old.rect()))
+
+        # Incoming slides into place & fades in
+        p.setOpacity(min(1.0, u))
+        p.drawPixmap(r.translated(self._dx * (1.0 - u), self._dy * (1.0 - u)), self._new, QRectF(self._new.rect()))
+        p.end()
+
+
+def play_slide_transition(
+    widget: QWidget,
+    before_pm: QPixmap,
+    *,
+    direction: str = "up",
+    duration_ms: int = 220,
+) -> None:
+    """Cross-fade + slide ``widget`` from ``before_pm`` into its current painted state."""
+    if not widget.isVisible() or widget.width() < 20 or widget.height() < 20 or before_pm.isNull():
+        return
+    # Remove any in-flight overlay on this widget
+    for child in widget.findChildren(_SlideOverlay):
+        child.hide()
+        child.deleteLater()
+
+    after_pm = widget.grab()
+    offsets = {
+        "left": (42, 0),
+        "right": (-42, 0),
+        "up": (0, 24),
+        "down": (0, -24),
+        "fade": (0, 8),
+    }
+    dx, dy = offsets.get(direction, (0, 20))
+    _SlideOverlay(widget, before_pm, after_pm, dx, dy, duration_ms=duration_ms)
+
+
+class AnimatedStackedWidget(QStackedWidget):
+    """QStackedWidget with crisp directional slide + fade page transitions."""
+
+    def setCurrentIndexAnimated(self, index: int, duration_ms: int = 240) -> None:  # noqa: N802
+        cur = self.currentIndex()
+        if index == cur or index < 0 or index >= self.count():
+            self.setCurrentIndex(index)
+            return
+        if not self.isVisible() or self.width() < 40:
+            self.setCurrentIndex(index)
+            return
+        before_pm = self.grab()
+        self.setCurrentIndex(index)
+        direction = "left" if index > cur else "right"
+        play_slide_transition(self, before_pm, direction=direction, duration_ms=duration_ms)
+
+
+__all__ = [
+    "HoverPressMotion",
+    "install_motion",
+    "ClickSparkleOverlay",
+    "play_slide_transition",
+    "AnimatedStackedWidget",
+]
