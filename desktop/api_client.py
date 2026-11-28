@@ -1,0 +1,238 @@
+"""Non-blocking HTTP client helpers for the native PySide6 Mote desktop app."""
+
+from __future__ import annotations
+
+import base64
+from typing import Any, Callable
+
+import httpx
+from PySide6.QtCore import QObject, QThread, Signal
+
+
+class ApiWorker(QThread):
+    """Runs a single blocking httpx call off the Qt UI thread."""
+
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, fn: Callable[[], Any], parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._fn = fn
+
+    def run(self) -> None:
+        try:
+            result = self._fn()
+            self.succeeded.emit(result)
+        except httpx.HTTPStatusError as exc:
+            detail = exc.response.text
+            try:
+                body = exc.response.json()
+                detail = body.get("detail") or detail
+            except Exception:
+                pass
+            self.failed.emit(f"HTTP {exc.response.status_code}: {detail}")
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class MoteApiClient:
+    """Typed synchronous httpx wrapper (always invoke via ApiWorker from Qt UI)."""
+
+    def __init__(self, base_url: str = "http://127.0.0.1:8765", timeout: float = 30.0) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+        files: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> Any:
+        url = f"{self.base_url}{path}"
+        with httpx.Client(timeout=self.timeout) as client:
+            resp = client.request(
+                method,
+                url,
+                json=json,
+                params=params,
+                files=files,
+                data=data,
+            )
+            resp.raise_for_status()
+            return resp.json()
+
+    # Health & Bootstrap
+    def health(self) -> dict[str, Any]:
+        return self._request("GET", "/api/health")
+
+    def bootstrap(self) -> dict[str, Any]:
+        return self._request("GET", "/api/bootstrap")
+
+    def reset_demo(self, mode: str) -> dict[str, Any]:
+        return self._request("POST", "/api/demo/reset", json={"mode": mode})
+
+    # Tasks
+    def list_tasks(self, sort: str = "priority", status: str = "all") -> dict[str, Any]:
+        return self._request("GET", "/api/tasks", params={"sort": sort, "status": status})
+
+    def create_task(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/api/tasks", json=payload)
+
+    def update_task(self, task_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request("PATCH", f"/api/tasks/{task_id}", json=payload)
+
+    def delete_task(self, task_id: str) -> dict[str, Any]:
+        return self._request("DELETE", f"/api/tasks/{task_id}")
+
+    def toggle_complete(self, task_id: str) -> dict[str, Any]:
+        return self._request("POST", f"/api/tasks/{task_id}/complete")
+
+    def toggle_lock(self, task_id: str) -> dict[str, Any]:
+        return self._request("POST", f"/api/tasks/{task_id}/lock")
+
+    # Scenario 1: 1-3 Min Onboarding & Multimodal Intake
+    def intake_text(
+        self,
+        text: str,
+        *,
+        language: str = "zh",
+        auto_propose: bool = True,
+        agent_id: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "text": text,
+            "language": language,
+            "auto_propose": auto_propose,
+        }
+        if agent_id:
+            payload["agent_id"] = agent_id
+        return self._request("POST", "/api/intake/text", json=payload)
+
+    def intake_voice(
+        self,
+        transcript: str,
+        *,
+        duration_sec: float = 5.0,
+        language: str = "zh",
+        auto_propose: bool = True,
+        agent_id: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "transcript": transcript,
+            "duration_sec": duration_sec,
+            "language": language,
+            "auto_propose": auto_propose,
+        }
+        if agent_id:
+            payload["agent_id"] = agent_id
+        return self._request("POST", "/api/intake/voice", json=payload)
+
+    def intake_image(
+        self,
+        filename: str,
+        raw_bytes: bytes,
+        *,
+        hint: str = "",
+        language: str = "zh",
+        auto_propose: bool = True,
+        agent_id: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "filename": filename or "capture.png",
+            "image_base64": base64.b64encode(raw_bytes).decode("ascii"),
+            "hint": hint,
+            "language": language,
+            "auto_propose": auto_propose,
+        }
+        if agent_id:
+            payload["agent_id"] = agent_id
+        return self._request("POST", "/api/intake/image", json=payload)
+
+    def complete_onboarding(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/api/onboarding/complete", json=payload)
+
+    # Scenario 2: Rapid Disruption Replan & Undo
+    def quick_replan(
+        self,
+        signal: str,
+        *,
+        extra: dict[str, Any] | None = None,
+        agent_id: str | None = None,
+        language: str = "zh",
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"signal": signal, "language": language}
+        if extra:
+            payload.update(extra)
+        if agent_id:
+            payload["agent_id"] = agent_id
+        return self._request("POST", "/api/replan/quick", json=payload)
+
+    def apply_proposal(self, proposal_id: str) -> dict[str, Any]:
+        return self._request("POST", f"/api/proposals/{proposal_id}/apply")
+
+    def dismiss_proposal(self, proposal_id: str) -> dict[str, Any]:
+        return self._request("POST", f"/api/proposals/{proposal_id}/dismiss")
+
+    def undo_schedule(self) -> dict[str, Any]:
+        return self._request("POST", "/api/schedule/undo")
+
+    # AI Chat
+    def list_messages(self) -> dict[str, Any]:
+        return self._request("GET", "/api/chat/messages")
+
+    def send_chat(
+        self,
+        content: str,
+        *,
+        input_mode: str = "text",
+        agent_id: str | None = None,
+        language: str = "zh",
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "content": content,
+            "input_mode": input_mode,
+            "language": language,
+        }
+        if agent_id:
+            payload["agent_id"] = agent_id
+        return self._request("POST", "/api/chat/send", json=payload)
+
+    def clear_chat(self) -> dict[str, Any]:
+        return self._request("DELETE", "/api/chat/messages")
+
+    # Scenario 3: Companion Pet
+    def get_pet(self) -> dict[str, Any]:
+        return self._request("GET", "/api/pet/state")
+
+    def interact_pet(self, action: str) -> dict[str, Any]:
+        return self._request("POST", "/api/pet/interact", json={"action": action})
+
+    # Multi-Agent MACP Framework
+    def list_agents(self) -> dict[str, Any]:
+        return self._request("GET", "/api/agents")
+
+    def get_protocol(self) -> dict[str, Any]:
+        return self._request("GET", "/api/agents/protocol")
+
+    def create_agent(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/api/agents", json=payload)
+
+    def update_agent(self, agent_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request("PATCH", f"/api/agents/{agent_id}", json=payload)
+
+    def activate_agent(self, agent_id: str) -> dict[str, Any]:
+        return self._request("POST", f"/api/agents/{agent_id}/activate")
+
+    def delete_agent(self, agent_id: str) -> dict[str, Any]:
+        return self._request("DELETE", f"/api/agents/{agent_id}")
+
+    def benchmark_agent(self, agent_id: str) -> dict[str, Any]:
+        return self._request("POST", f"/api/agents/{agent_id}/benchmark")
+
+    # Preferences
+    def update_preferences(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request("PATCH", "/api/preferences", json=payload)

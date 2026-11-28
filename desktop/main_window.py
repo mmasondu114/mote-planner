@@ -1,0 +1,927 @@
+"""Main native PySide6 controller window for Mote Planner (Zero WebView)."""
+
+from __future__ import annotations
+
+from typing import Any, Callable
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QAction, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QMainWindow,
+    QMenu,
+    QPushButton,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from desktop.api_client import ApiWorker, MoteApiClient
+from desktop.ui import (
+    AIChatPage,
+    AgentHubDialog,
+    COLORS,
+    MotePetWidget,
+    OnboardingDialog,
+    TaskListPage,
+    apply_shadow,
+    make_icon,
+)
+from desktop.ui.theme import make_badge, make_button, make_label, set_badge, set_prop
+from desktop.voice_helper import SAMPLE_VOICE_TRANSCRIPTS, VoiceDictationWorker
+
+
+_NAV_T: dict[str, tuple[str, str]] = {
+    "title": ("Mote · 自适应日程与伴学小宠物", "Mote · Adaptive DDL Companion"),
+    "subtitle": ("自适应 DDL 规划", "Adaptive DDL"),
+    "tab_tasks": ("任务列表", "Tasks"),
+    "tab_chat": ("AI 对话", "AI Chat"),
+    "quick_start": ("1-3m 快速规划", "Quick Start"),
+    "agents": ("Agent 协议", "Agents"),
+    "undo": ("撤销", "Undo"),
+    "demo": ("演示场景", "Demo"),
+    "demo_week": ("充实一周示例（含锁定时段与风险任务）", "Realistic Week (with locked slot & deadlines)"),
+    "demo_fresh": ("空白首次体验（测试 1–3 分钟快速引导）", "Fresh Onboarding (1–3 min blank start)"),
+    "lang_btn": ("EN", "中文"),
+    "toast_applied": ("已应用排期提案，随时可点击顶部「撤销」回退。", "Proposal applied. Use Undo anytime to revert."),
+    "toast_dismissed": ("已忽略该提案。", "Proposal dismissed."),
+    "toast_undone": ("已撤销上一次排期调整，任务已恢复。", "Reverted last schedule change."),
+    "toast_task_created": ("已添加任务。", "Task added."),
+    "toast_task_updated": ("任务已更新。", "Task updated."),
+    "toast_task_deleted": ("已删除任务。", "Task deleted."),
+    "toast_focus_start": ("进入专注模式，Mote 安静陪你推进这一步。", "Focus mode started — Mote is right here with you."),
+    "toast_focus_end": ("专注完成！给努力的你击个掌。", "Focus session complete! High five from Mote."),
+    "toast_onboard_done": ("已在 {sec} 秒内完成 DDL 规划并自动排期！", "DDL plan created & scheduled in {sec}s!"),
+    "toast_agent_active": ("已切换当前 Agent：{name}", "Active agent switched to: {name}"),
+    "toast_agent_added": ("已接入新 Agent：{name}", "Connected new agent: {name}"),
+    "toast_agent_deleted": ("已移除自定义 Agent。", "Removed custom agent."),
+    "toast_strict_on": ("已开启 MACP 严格约束守卫。", "MACP strict guardrails enabled."),
+    "toast_strict_off": ("已切换为原始无约束模式（便于对比效果）。", "Raw unconstrained mode enabled (for comparison)."),
+    "toast_bench_done": ("5 项一致性基准测试完成：原始 {raw:.0f} → 约束后 {macp:.0f}（+{delta:.0f}）", "5-case parity benchmark done: Raw {raw:.0f} → MACP {macp:.0f} (+{delta:.0f})"),
+    "toast_demo_reset": ("已切换演示场景。", "Demo workspace reset."),
+    "toast_chat_cleared": ("已清空对话记录。", "Chat history cleared."),
+    "toast_replan_ready": ("已生成动态重排提案，请在下方确认应用。", "Dynamic replan proposal ready — review & apply below."),
+    "voice_listening": ("正在聆听语音… 请说话", "Listening… speak now"),
+    "voice_fallback_title": ("语音转写输入（无麦克风/降级模式）", "Voice Transcript Input (Offline Fallback)"),
+    "voice_fallback_msg": ("系统语音识别未捕获到音频，可直接编辑或使用下方示例语音转写：", "Desktop mic speech wasn't captured. Edit or confirm this voice transcript:"),
+}
+
+
+def _tr(key: str, lang: str, **kwargs: Any) -> str:
+    zh, en = _NAV_T[key]
+    text = en if lang == "en" else zh
+    return text.format(**kwargs) if kwargs else text
+
+
+class MoteMainWindow(QMainWindow):
+    """Top-level pure PySide6 application shell with 2 primary pages + modals."""
+
+    def __init__(self, base_url: str = "http://127.0.0.1:8765", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.api = MoteApiClient(base_url=base_url)
+        self._lang = "zh"
+        self._sort_by = "priority"
+        self._status_filter = "all"
+
+        self._tasks: list[dict[str, Any]] = []
+        self._preferences: dict[str, Any] = {}
+        self._pet: dict[str, Any] = {}
+        self._messages: list[dict[str, Any]] = []
+        self._agents: list[dict[str, Any]] = []
+        self._protocol_spec: dict[str, Any] = {}
+        self._can_undo = False
+
+        self._workers: list[ApiWorker] = []
+        self._voice_worker: VoiceDictationWorker | None = None
+        self._onboarding_dlg: OnboardingDialog | None = None
+        self._agent_dlg: AgentHubDialog | None = None
+
+        self.setMinimumSize(940, 650)
+        self.resize(1140, 780)
+        self._build_ui()
+        self._wire_signals()
+        self._apply_nav_texts()
+
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(self._hide_toast)
+
+        QShortcut(QKeySequence("Ctrl+1"), self, activated=lambda: self.switch_page(0))
+        QShortcut(QKeySequence("Ctrl+2"), self, activated=lambda: self.switch_page(1))
+        QShortcut(QKeySequence("Ctrl+Z"), self, activated=self._on_undo_shortcut)
+
+        QTimer.singleShot(40, self.load_bootstrap)
+
+    # ------------------------------------------------------------------ UI Construction
+    def _build_ui(self) -> None:
+        central = QWidget(self)
+        central.setObjectName("CanvasRoot")
+        self.setCentralWidget(central)
+
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # Header Navigation Bar
+        header = QFrame(central)
+        header.setObjectName("TopNav")
+        header.setStyleSheet(
+            f"""
+            QFrame#TopNav {{
+                background: {COLORS['surface']};
+                border-bottom: 1px solid {COLORS['border']};
+            }}
+            """
+        )
+        h_lay = QHBoxLayout(header)
+        h_lay.setContentsMargins(20, 10, 20, 10)
+        h_lay.setSpacing(12)
+
+        # Left Brand + Mini Mote
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(8)
+        self._mini_pet = MotePetWidget("mini", header)
+        self._mini_pet.clicked.connect(self._on_pet_patted)
+        brand_col = QVBoxLayout()
+        brand_col.setSpacing(0)
+        self._brand_title = make_label("Mote", "H3")
+        self._brand_sub = make_label("", "Subtle")
+        brand_col.addWidget(self._brand_title)
+        brand_col.addWidget(self._brand_sub)
+        brand_row.addWidget(self._mini_pet)
+        brand_row.addLayout(brand_col)
+        h_lay.addLayout(brand_row)
+
+        h_lay.addStretch(1)
+
+        # Center 2-Page Segmented Switcher
+        seg_wrap = QFrame(header)
+        seg_wrap.setStyleSheet(
+            f"""
+            QFrame {{
+                background: {COLORS['soft']};
+                border: 1px solid {COLORS['border']};
+                border-radius: 14px;
+            }}
+            """
+        )
+        seg_lay = QHBoxLayout(seg_wrap)
+        seg_lay.setContentsMargins(4, 4, 4, 4)
+        seg_lay.setSpacing(4)
+
+        self._tab_tasks_btn = QPushButton(seg_wrap)
+        self._tab_tasks_btn.setObjectName("SegTab")
+        self._tab_tasks_btn.setCheckable(True)
+        self._tab_tasks_btn.setChecked(True)
+        self._tab_tasks_btn.setIcon(make_icon("calendar", COLORS["ink"], 15))
+        self._tab_tasks_btn.clicked.connect(lambda: self.switch_page(0))
+
+        self._tab_chat_btn = QPushButton(seg_wrap)
+        self._tab_chat_btn.setObjectName("SegTab")
+        self._tab_chat_btn.setCheckable(True)
+        self._tab_chat_btn.setIcon(make_icon("sparkle", COLORS["ink"], 15))
+        self._tab_chat_btn.clicked.connect(lambda: self.switch_page(1))
+
+        seg_lay.addWidget(self._tab_tasks_btn)
+        seg_lay.addWidget(self._tab_chat_btn)
+        h_lay.addWidget(seg_wrap)
+
+        h_lay.addStretch(1)
+
+        # Right Action Pills
+        self._quick_start_btn = make_button("", "ChipButton")
+        self._quick_start_btn.setIcon(make_icon("bolt", COLORS["brand"], 14))
+        self._quick_start_btn.clicked.connect(self.open_onboarding)
+
+        self._agents_btn = make_button("", "ChipButton")
+        self._agents_btn.setIcon(make_icon("shield", COLORS["brand"], 14))
+        self._agents_btn.clicked.connect(self.open_agent_hub)
+
+        self._undo_btn = make_button("", "GhostButton")
+        self._undo_btn.setIcon(make_icon("chevron_left", COLORS["muted"], 14))
+        self._undo_btn.setEnabled(False)
+        self._undo_btn.clicked.connect(self._on_undo)
+
+        self._demo_btn = make_button("", "GhostButton")
+        self._demo_menu = QMenu(self)
+        self._act_demo_week = QAction(self)
+        self._act_demo_week.triggered.connect(lambda: self._reset_demo("realistic_week"))
+        self._act_demo_fresh = QAction(self)
+        self._act_demo_fresh.triggered.connect(lambda: self._reset_demo("fresh_onboarding"))
+        self._demo_menu.addAction(self._act_demo_week)
+        self._demo_menu.addAction(self._act_demo_fresh)
+        self._demo_btn.setMenu(self._demo_menu)
+
+        self._lang_btn = make_button("EN", "GhostButton")
+        self._lang_btn.setFixedWidth(54)
+        self._lang_btn.clicked.connect(self._toggle_language)
+
+        for btn in (self._quick_start_btn, self._agents_btn, self._undo_btn, self._demo_btn, self._lang_btn):
+            h_lay.addWidget(btn)
+
+        root.addWidget(header)
+
+        # Notification Toast Strip (collapsible)
+        self._toast_frame = QFrame(central)
+        self._toast_frame.setVisible(False)
+        self._toast_frame.setStyleSheet(
+            f"""
+            QFrame {{
+                background: {COLORS['brand_soft']};
+                border-bottom: 1px solid {COLORS['border']};
+            }}
+            """
+        )
+        t_lay = QHBoxLayout(self._toast_frame)
+        t_lay.setContentsMargins(20, 7, 20, 7)
+        t_lay.setSpacing(8)
+        self._toast_badge = make_badge("Mote", "brand")
+        self._toast_label = make_label("", "Body")
+        self._toast_close = make_button("×", "GhostButton")
+        self._toast_close.setFixedSize(24, 24)
+        self._toast_close.clicked.connect(self._hide_toast)
+        t_lay.addWidget(self._toast_badge)
+        t_lay.addWidget(self._toast_label, 1)
+        t_lay.addWidget(self._toast_close)
+        root.addWidget(self._toast_frame)
+
+        # Core 2-Page Stacked Content
+        self._stack = QStackedWidget(central)
+        self.task_page = TaskListPage(lang=self._lang, parent=self._stack)
+        self.chat_page = AIChatPage(lang=self._lang, parent=self._stack)
+        self._stack.addWidget(self.task_page)
+        self._stack.addWidget(self.chat_page)
+        root.addWidget(self._stack, 1)
+
+    def _wire_signals(self) -> None:
+        # Page 1: Task List signals
+        self.task_page.pet_patted.connect(self._on_pet_patted)
+        self.task_page.pet_action_clicked.connect(self._on_pet_action)
+        self.task_page.quick_signal_triggered.connect(self._on_quick_signal)
+        self.task_page.task_complete_clicked.connect(self._on_task_complete_toggle)
+        self.task_page.task_lock_clicked.connect(self._on_task_lock_toggle)
+        self.task_page.task_create_requested.connect(self._on_task_create)
+        self.task_page.task_edit_requested.connect(self._on_task_edit)
+        self.task_page.task_delete_requested.connect(self._on_task_delete)
+        self.task_page.task_focus_requested.connect(self._on_task_focus)
+        self.task_page.open_onboarding_requested.connect(self.open_onboarding)
+        self.task_page.filter_changed.connect(self._on_filter_changed)
+
+        # Page 2: AI Chat signals
+        self.chat_page.send_text.connect(self._on_chat_send)
+        self.chat_page.voice_record_toggled.connect(self._on_voice_toggled)
+        self.chat_page.voice_sample_requested.connect(self._on_voice_sample)
+        self.chat_page.image_attached.connect(self._on_chat_image)
+        self.chat_page.quick_signal_clicked.connect(self._on_quick_signal)
+        self.chat_page.proposal_apply_clicked.connect(self._on_proposal_apply)
+        self.chat_page.proposal_dismiss_clicked.connect(self._on_proposal_dismiss)
+        self.chat_page.open_agents_requested.connect(self.open_agent_hub)
+        self.chat_page.clear_chat_requested.connect(self._on_clear_chat)
+
+    # ------------------------------------------------------------------ Async Worker Helper
+    def _run_api(
+        self,
+        fn: Callable[[], Any],
+        on_success: Callable[[Any], None],
+        *,
+        on_error: Callable[[str], None] | None = None,
+        set_busy: bool = True,
+        thinking_pet: bool = False,
+    ) -> None:
+        if set_busy:
+            self._set_busy(True)
+        if thinking_pet:
+            self._mini_pet.set_mood("thinking")
+            self.chat_page.set_pet({**self._pet, "mood": "thinking"})
+
+        worker = ApiWorker(fn, self)
+        self._workers.append(worker)
+
+        def _cleanup() -> None:
+            if worker in self._workers:
+                self._workers.remove(worker)
+            worker.deleteLater()
+            if set_busy and not self._workers:
+                self._set_busy(False)
+
+        def _ok(result: Any) -> None:
+            _cleanup()
+            on_success(result)
+
+        def _err(msg: str) -> None:
+            _cleanup()
+            if thinking_pet and self._pet:
+                self._sync_pet(self._pet)
+            if on_error:
+                on_error(msg)
+            else:
+                self.show_toast(msg, tone="danger")
+
+        worker.succeeded.connect(_ok)
+        worker.failed.connect(_err)
+        worker.start()
+
+    def _set_busy(self, busy: bool) -> None:
+        self.task_page.set_busy(busy)
+        self.chat_page.set_busy(busy)
+        if self._onboarding_dlg and self._onboarding_dlg.isVisible():
+            self._onboarding_dlg.set_busy(busy)
+        if self._agent_dlg and self._agent_dlg.isVisible():
+            self._agent_dlg.set_busy(busy)
+
+    # ------------------------------------------------------------------ Navigation & Toast
+    def switch_page(self, index: int) -> None:
+        self._stack.setCurrentIndex(index)
+        self._tab_tasks_btn.setChecked(index == 0)
+        self._tab_chat_btn.setChecked(index == 1)
+
+    def show_toast(self, message: str, tone: str = "brand", duration_ms: int = 4200) -> None:
+        bg = COLORS["p0_soft"] if tone == "danger" else COLORS["brand_soft"]
+        self._toast_frame.setStyleSheet(
+            f"QFrame {{ background: {bg}; border-bottom: 1px solid {COLORS['border']}; }}"
+        )
+        set_badge(self._toast_badge, "!" if tone == "danger" else "Mote", "danger" if tone == "danger" else "brand")
+        self._toast_label.setText(message)
+        self._toast_frame.setVisible(True)
+        self._toast_timer.start(duration_ms)
+
+    def _hide_toast(self) -> None:
+        self._toast_frame.setVisible(False)
+
+    def _toggle_language(self) -> None:
+        self._lang = "en" if self._lang == "zh" else "zh"
+        self.task_page.set_language(self._lang)
+        self.chat_page.set_language(self._lang)
+        if self._onboarding_dlg:
+            self._onboarding_dlg.set_language(self._lang)
+        if self._agent_dlg:
+            self._agent_dlg.set_language(self._lang)
+        self._apply_nav_texts()
+        self._sync_pet(self._pet)
+        self._update_agent_badge()
+
+    def _apply_nav_texts(self) -> None:
+        lang = self._lang
+        self.setWindowTitle(_tr("title", lang))
+        self._brand_sub.setText(_tr("subtitle", lang))
+        open_cnt = sum(1 for t in self._tasks if t.get("status") in ("todo", "in_progress"))
+        pending_cnt = sum(
+            1
+            for m in self._messages
+            if isinstance(m.get("proposal"), dict) and m["proposal"].get("status") == "pending"
+        )
+        t_lbl = _tr("tab_tasks", lang)
+        c_lbl = _tr("tab_chat", lang)
+        self._tab_tasks_btn.setText(f"{t_lbl} ({open_cnt})" if open_cnt else t_lbl)
+        self._tab_chat_btn.setText(f"{c_lbl} · {pending_cnt}" if pending_cnt else c_lbl)
+        self._quick_start_btn.setText(_tr("quick_start", lang))
+        self._undo_btn.setText(_tr("undo", lang))
+        self._demo_btn.setText(_tr("demo", lang))
+        self._act_demo_week.setText(_tr("demo_week", lang))
+        self._act_demo_fresh.setText(_tr("demo_fresh", lang))
+        self._lang_btn.setText(_tr("lang_btn", lang))
+        self._update_agent_badge()
+
+    def _active_agent(self) -> dict[str, Any] | None:
+        for ag in self._agents:
+            if ag.get("is_active"):
+                return ag
+        return self._agents[0] if self._agents else None
+
+    def _update_agent_badge(self) -> None:
+        active = self._active_agent()
+        base = _tr("agents", self._lang)
+        if active:
+            short = str(active.get("name") or base)
+            if len(short) > 16:
+                short = short[:15] + "…"
+            self._agents_btn.setText(f"{base}: {short}")
+            self.chat_page.set_active_agent(active)
+        else:
+            self._agents_btn.setText(base)
+
+    # ------------------------------------------------------------------ State Synchronization
+    def _apply_bootstrap_payload(self, data: dict[str, Any]) -> None:
+        self._tasks = list(data.get("tasks") or [])
+        self._preferences = dict(data.get("preferences") or {})
+        self._pet = dict(data.get("pet") or {})
+        self._messages = list(data.get("messages") or [])
+        self._agents = list(data.get("agents") or [])
+        self._can_undo = bool(data.get("can_undo", False))
+
+        self._undo_btn.setEnabled(self._can_undo)
+        self.task_page.set_energy_mode(str(self._preferences.get("energy_mode") or "normal"))
+        self._render_filtered_tasks()
+        self._sync_pet(self._pet)
+        self.chat_page.set_messages(self._messages)
+        if self._agent_dlg:
+            self._agent_dlg.set_agents(self._agents)
+        self._apply_nav_texts()
+
+    def _sync_pet(self, pet: dict[str, Any]) -> None:
+        if not pet:
+            return
+        self._pet = pet
+        mood = str(pet.get("mood") or "calm")
+        self._mini_pet.set_mood(mood)
+        self.task_page.set_pet(pet)
+        self.chat_page.set_pet(pet)
+
+    def _render_filtered_tasks(self) -> None:
+        items = list(self._tasks)
+        if self._status_filter == "open":
+            items = [t for t in items if t.get("status") in ("todo", "in_progress")]
+        elif self._status_filter == "done":
+            items = [t for t in items if t.get("status") == "done"]
+
+        if self._sort_by == "priority":
+            items.sort(key=lambda t: (t.get("priority", "P2"), t.get("deadline") is None, t.get("deadline") or "", t.get("title", "")))
+        elif self._sort_by == "deadline":
+            items.sort(key=lambda t: (t.get("deadline") is None, t.get("deadline") or "", t.get("priority", "P2"), t.get("title", "")))
+        else:
+            items.sort(key=lambda t: (t.get("scheduled_start") is None, t.get("scheduled_start") or "", t.get("priority", "P2"), t.get("title", "")))
+
+        self.task_page.set_tasks(items)
+
+    def load_bootstrap(self) -> None:
+        def _done(data: dict[str, Any]) -> None:
+            self._apply_bootstrap_payload(data)
+            if not self._preferences.get("onboarding_completed") and not self._tasks:
+                QTimer.singleShot(250, self.open_onboarding)
+
+        self._run_api(self.api.bootstrap, _done)
+
+    def _refresh_tasks_and_pet(self) -> None:
+        self._run_api(self.api.bootstrap, self._apply_bootstrap_payload, set_busy=False)
+
+    def _reset_demo(self, mode: str) -> None:
+        def _done(data: dict[str, Any]) -> None:
+            self._apply_bootstrap_payload(data)
+            self.show_toast(_tr("toast_demo_reset", self._lang))
+            if mode == "fresh_onboarding":
+                self.switch_page(0)
+                QTimer.singleShot(180, self.open_onboarding)
+
+        self._run_api(lambda: self.api.reset_demo(mode), _done)
+
+    # ------------------------------------------------------------------ Task Operations
+    def _on_filter_changed(self, sort_by: str, status_filter: str) -> None:
+        self._sort_by = sort_by
+        self._status_filter = status_filter
+        self._render_filtered_tasks()
+
+    def _on_task_create(self, payload: dict[str, Any]) -> None:
+        clean = {
+            "title": payload["title"],
+            "notes": payload.get("notes", ""),
+            "category": payload.get("category", "study"),
+            "priority": payload.get("priority", "P2"),
+            "deadline": payload.get("deadline"),
+            "estimated_minutes": int(payload.get("estimated_minutes") or 45),
+            "energy_required": payload.get("energy_required", "medium"),
+            "locked": bool(payload.get("locked", False)),
+            "source": "manual",
+        }
+
+        def _done(_task: dict[str, Any]) -> None:
+            self.show_toast(_tr("toast_task_created", self._lang))
+            self._refresh_tasks_and_pet()
+
+        self._run_api(lambda: self.api.create_task(clean), _done)
+
+    def _on_task_edit(self, task_id: str, payload: dict[str, Any]) -> None:
+        def _done(_task: dict[str, Any]) -> None:
+            self.show_toast(_tr("toast_task_updated", self._lang))
+            self._refresh_tasks_and_pet()
+
+        self._run_api(lambda: self.api.update_task(task_id, payload), _done)
+
+    def _on_task_delete(self, task_id: str) -> None:
+        def _done(_res: dict[str, Any]) -> None:
+            self.show_toast(_tr("toast_task_deleted", self._lang))
+            self._refresh_tasks_and_pet()
+
+        self._run_api(lambda: self.api.delete_task(task_id), _done)
+
+    def _on_task_complete_toggle(self, task_id: str) -> None:
+        existing = next((t for t in self._tasks if t.get("id") == task_id), None)
+        if existing and existing.get("status") == "done":
+            self._run_api(
+                lambda: self.api.update_task(task_id, {"status": "todo"}),
+                lambda _: self._refresh_tasks_and_pet(),
+            )
+            return
+
+        def _done(res: dict[str, Any]) -> None:
+            self._mini_pet.trigger_bounce()
+            if res.get("pet"):
+                self._sync_pet(res["pet"])
+            self._refresh_tasks_and_pet()
+
+        self._run_api(lambda: self.api.toggle_complete(task_id), _done)
+
+    def _on_task_lock_toggle(self, task_id: str) -> None:
+        self._run_api(lambda: self.api.toggle_lock(task_id), lambda _: self._refresh_tasks_and_pet())
+
+    def _on_task_focus(self, task_id: str) -> None:
+        def _run() -> dict[str, Any]:
+            existing = next((t for t in self._tasks if t.get("id") == task_id), None)
+            if existing and existing.get("status") == "todo":
+                self.api.update_task(task_id, {"status": "in_progress"})
+            return self.api.interact_pet("focus_start")
+
+        def _done(pet: dict[str, Any]) -> None:
+            self._sync_pet(pet)
+            self.show_toast(_tr("toast_focus_start", self._lang))
+            self._refresh_tasks_and_pet()
+
+        self._run_api(_run, _done)
+
+    # ------------------------------------------------------------------ Companion Pet Actions
+    def _on_pet_patted(self) -> None:
+        self._mini_pet.trigger_bounce()
+        self._run_api(lambda: self.api.interact_pet("pat"), self._sync_pet, set_busy=False)
+
+    def _on_pet_action(self, action: dict[str, Any]) -> None:
+        kind = str(action.get("action_type") or "")
+        payload = action.get("payload") or {}
+        if kind in ("intake", "start_onboarding"):
+            self.open_onboarding()
+        elif kind == "focus_next":
+            task_id = payload.get("task_id")
+            if task_id:
+                self._on_task_focus(str(task_id))
+            else:
+                self._run_api(lambda: self.api.interact_pet("focus_start"), self._sync_pet)
+        elif kind == "focus_end":
+            def _done(pet: dict[str, Any]) -> None:
+                self._mini_pet.trigger_bounce()
+                self._sync_pet(pet)
+                self.show_toast(_tr("toast_focus_end", self._lang))
+
+            self._run_api(lambda: self.api.interact_pet("focus_end"), _done)
+        elif kind == "replan_late":
+            self._on_quick_signal("running_late", {"minutes_delta": 45})
+        elif kind == "low_energy":
+            self._on_quick_signal("low_energy", {})
+        else:
+            self._on_pet_patted()
+
+    # ------------------------------------------------------------------ Scenario 2: Quick Replan & Proposals
+    def _on_quick_signal(self, signal: str, payload: dict[str, Any]) -> None:
+        extra = dict(payload or {})
+        # Map UI UrgentDropInDialog `estimated_minutes` to backend QuickRequest `minutes_delta`
+        if "estimated_minutes" in extra and "minutes_delta" not in extra:
+            extra["minutes_delta"] = int(extra.pop("estimated_minutes"))
+        # Strip empty strings so strict Pydantic Nonblank validation never fails
+        cleaned = {k: v for k, v in extra.items() if v is not None and v != ""}
+
+        self.switch_page(1)
+
+        def _done(res: dict[str, Any]) -> None:
+            for key in ("user_message", "assistant_message"):
+                if res.get(key):
+                    self._messages.append(res[key])
+            self.chat_page.set_messages(self._messages)
+            if res.get("pet"):
+                self._sync_pet(res["pet"])
+            self._apply_nav_texts()
+            self.show_toast(_tr("toast_replan_ready", self._lang))
+
+        self._run_api(
+            lambda: self.api.quick_replan(signal, extra=cleaned, language=self._lang),
+            _done,
+            thinking_pet=True,
+        )
+
+    def _on_proposal_apply(self, proposal_id: str) -> None:
+        def _done(res: dict[str, Any]) -> None:
+            self._tasks = list(res.get("tasks") or [])
+            self._can_undo = bool(res.get("can_undo", False))
+            self._undo_btn.setEnabled(self._can_undo)
+            updated_prop = res.get("proposal")
+            if updated_prop:
+                for msg in self._messages:
+                    if isinstance(msg.get("proposal"), dict) and msg["proposal"].get("id") == proposal_id:
+                        msg["proposal"] = updated_prop
+            self.chat_page.set_messages(self._messages)
+            self._render_filtered_tasks()
+            if res.get("pet"):
+                self._sync_pet(res["pet"])
+            self._mini_pet.trigger_bounce()
+            self.show_toast(_tr("toast_applied", self._lang))
+            self._refresh_tasks_and_pet()
+
+        self._run_api(lambda: self.api.apply_proposal(proposal_id), _done)
+
+    def _on_proposal_dismiss(self, proposal_id: str) -> None:
+        def _done(res: dict[str, Any]) -> None:
+            updated_prop = res.get("proposal")
+            if updated_prop:
+                for msg in self._messages:
+                    if isinstance(msg.get("proposal"), dict) and msg["proposal"].get("id") == proposal_id:
+                        msg["proposal"] = updated_prop
+            self.chat_page.set_messages(self._messages)
+            self._apply_nav_texts()
+            self.show_toast(_tr("toast_dismissed", self._lang))
+
+        self._run_api(lambda: self.api.dismiss_proposal(proposal_id), _done)
+
+    def _on_undo_shortcut(self) -> None:
+        if self._can_undo:
+            self._on_undo()
+
+    def _on_undo(self) -> None:
+        def _done(res: dict[str, Any]) -> None:
+            self._tasks = list(res.get("tasks") or [])
+            self._can_undo = bool(res.get("can_undo", False))
+            self._undo_btn.setEnabled(self._can_undo)
+            self._render_filtered_tasks()
+            if res.get("pet"):
+                self._sync_pet(res["pet"])
+            self.show_toast(_tr("toast_undone", self._lang))
+            self._refresh_tasks_and_pet()
+
+        self._run_api(self.api.undo_schedule, _done)
+
+    # ------------------------------------------------------------------ Page 2: Multimodal AI Chat
+    def _on_chat_send(self, text: str) -> None:
+        def _done(res: dict[str, Any]) -> None:
+            for key in ("user_message", "assistant_message"):
+                if res.get(key):
+                    self._messages.append(res[key])
+            self.chat_page.set_messages(self._messages)
+            if res.get("pet"):
+                self._sync_pet(res["pet"])
+            self._apply_nav_texts()
+
+        self._run_api(
+            lambda: self.api.send_chat(text, input_mode="text", language=self._lang),
+            _done,
+            thinking_pet=True,
+        )
+
+    def _on_voice_toggled(self, recording: bool) -> None:
+        if not recording:
+            if self._voice_worker and self._voice_worker.isRunning():
+                self._voice_worker.stop_listening()
+            self.chat_page.set_recording(False, "")
+            return
+
+        self.chat_page.set_recording(True, _tr("voice_listening", self._lang))
+        worker = VoiceDictationWorker(lang=self._lang, timeout_sec=7, parent=self)
+        self._voice_worker = worker
+
+        def _on_text(transcript: str, elapsed: float) -> None:
+            self.chat_page.set_recording(False, "")
+            self._submit_voice_transcript(transcript, elapsed)
+
+        def _on_fallback(_reason: str) -> None:
+            self.chat_page.set_recording(False, "")
+            default_sample = SAMPLE_VOICE_TRANSCRIPTS[self._lang]
+            text, ok = QInputDialog.getMultiLineText(
+                self,
+                _tr("voice_fallback_title", self._lang),
+                _tr("voice_fallback_msg", self._lang),
+                default_sample,
+            )
+            if ok and text.strip():
+                self._submit_voice_transcript(text.strip(), 5.0)
+
+        worker.transcribed.connect(_on_text)
+        worker.fallback_ready.connect(_on_fallback)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_voice_sample(self) -> None:
+        self._submit_voice_transcript(SAMPLE_VOICE_TRANSCRIPTS[self._lang], 4.5)
+
+    def _submit_voice_transcript(self, transcript: str, duration_sec: float) -> None:
+        def _done(res: dict[str, Any]) -> None:
+            if res.get("pet"):
+                self._sync_pet(res["pet"])
+            self._refresh_tasks_and_pet()
+
+        self._run_api(
+            lambda: self.api.intake_voice(transcript, duration_sec=duration_sec, language=self._lang, auto_propose=True),
+            _done,
+            thinking_pet=True,
+        )
+
+    def _on_chat_image(self, filename: str, raw_bytes: bytes, hint: str) -> None:
+        def _done(res: dict[str, Any]) -> None:
+            if res.get("pet"):
+                self._sync_pet(res["pet"])
+            self._refresh_tasks_and_pet()
+
+        self._run_api(
+            lambda: self.api.intake_image(filename, raw_bytes, hint=hint, language=self._lang, auto_propose=True),
+            _done,
+            thinking_pet=True,
+        )
+
+    def _on_clear_chat(self) -> None:
+        def _done(_res: dict[str, Any]) -> None:
+            self._messages = []
+            self.chat_page.set_messages([])
+            self._apply_nav_texts()
+            self.show_toast(_tr("toast_chat_cleared", self._lang))
+
+        self._run_api(self.api.clear_chat, _done)
+
+    # ------------------------------------------------------------------ Scenario 1: 1-3 Min Onboarding Dialog
+    def open_onboarding(self) -> None:
+        dlg = OnboardingDialog(lang=self._lang, parent=self)
+        self._onboarding_dlg = dlg
+
+        dlg.intake_text_requested.connect(self._on_onboard_text)
+        dlg.intake_voice_requested.connect(self._on_onboard_voice)
+        dlg.intake_image_requested.connect(self._on_onboard_image)
+        dlg.onboarding_finished.connect(self._on_onboarding_finished)
+        dlg.exec()
+        self._onboarding_dlg = None
+
+    def _on_onboard_text(self, text: str) -> None:
+        def _done(res: dict[str, Any]) -> None:
+            if self._onboarding_dlg:
+                self._onboarding_dlg.set_extracted_drafts(res.get("extracted_tasks") or [])
+
+        self._run_api(
+            lambda: self.api.intake_text(text, language=self._lang, auto_propose=False),
+            _done,
+        )
+
+    def _on_onboard_voice(self, transcript: str) -> None:
+        def _done(res: dict[str, Any]) -> None:
+            if self._onboarding_dlg:
+                self._onboarding_dlg.set_extracted_drafts(res.get("extracted_tasks") or [])
+
+        self._run_api(
+            lambda: self.api.intake_voice(transcript, duration_sec=6.0, language=self._lang, auto_propose=False),
+            _done,
+        )
+
+    def _on_onboard_image(self, filename: str, raw_bytes: bytes, hint: str) -> None:
+        def _done(res: dict[str, Any]) -> None:
+            if self._onboarding_dlg:
+                self._onboarding_dlg.set_extracted_drafts(
+                    res.get("extracted_tasks") or [],
+                    extracted_note=str(res.get("extracted_text") or ""),
+                )
+
+        self._run_api(
+            lambda: self.api.intake_image(filename, raw_bytes, hint=hint, language=self._lang, auto_propose=False),
+            _done,
+        )
+
+    def _on_onboarding_finished(self, payload: dict[str, Any]) -> None:
+        elapsed = int(round(float(payload.get("elapsed_seconds") or 0)))
+        rhythm = {
+            "daily_focus_minutes": int(payload.get("daily_focus_minutes") or 240),
+            "preferred_window": str(payload.get("preferred_window") or "evening"),
+            "max_block_minutes": int(payload.get("max_block_minutes") or 60),
+            "break_minutes": int(payload.get("break_minutes") or 15),
+            "elapsed_seconds": float(payload.get("elapsed_seconds") or 0),
+        }
+        drafts = list(payload.get("confirmed_drafts") or [])
+
+        def _commit_all() -> dict[str, Any]:
+            self.api.complete_onboarding(rhythm)
+            for draft in drafts:
+                title = str(draft.get("title") or "").strip()
+                if not title:
+                    continue
+                task_body = {
+                    "title": title,
+                    "category": str(draft.get("category") or "study"),
+                    "priority": str(draft.get("priority") or "P2"),
+                    "deadline": draft.get("deadline"),
+                    "estimated_minutes": max(5, int(draft.get("estimated_minutes") or 45)),
+                    "energy_required": str(draft.get("energy_required") or "medium"),
+                    "notes": str(draft.get("notes") or ""),
+                    "locked": False,
+                    "source": "text",
+                }
+                self.api.create_task(task_body)
+            if drafts:
+                plan_prompt = (
+                    "Plan my open tasks according to my focus rhythm"
+                    if self._lang == "en"
+                    else "请根据我的专注节奏自动排期所有待办任务"
+                )
+                chat_res = self.api.send_chat(plan_prompt, input_mode="text", language=self._lang)
+                prop = chat_res.get("proposal")
+                if isinstance(prop, dict) and prop.get("id") and prop.get("status") == "pending":
+                    self.api.apply_proposal(prop["id"])
+            return self.api.bootstrap()
+
+        def _done(boot: dict[str, Any]) -> None:
+            self._apply_bootstrap_payload(boot)
+            self.switch_page(0)
+            self._mini_pet.trigger_bounce()
+            self.show_toast(_tr("toast_onboard_done", self._lang, sec=max(1, elapsed)), duration_ms=6000)
+
+        self._run_api(_commit_all, _done, thinking_pet=True)
+
+    # ------------------------------------------------------------------ Multi-Agent Hub & MACP Benchmark
+    def open_agent_hub(self) -> None:
+        dlg = AgentHubDialog(lang=self._lang, parent=self)
+        self._agent_dlg = dlg
+        dlg.set_agents(self._agents)
+        if self._protocol_spec:
+            dlg.set_protocol_spec(self._protocol_spec)
+        else:
+            self._run_api(
+                self.api.get_protocol,
+                lambda spec: self._on_protocol_loaded(spec),
+                set_busy=False,
+            )
+
+        dlg.agent_activate_requested.connect(self._on_agent_activate)
+        dlg.agent_toggle_strict_requested.connect(self._on_agent_strict_toggle)
+        dlg.agent_benchmark_requested.connect(self._on_agent_benchmark)
+        dlg.agent_create_requested.connect(self._on_agent_create)
+        dlg.agent_delete_requested.connect(self._on_agent_delete)
+        dlg.exec()
+        self._agent_dlg = None
+
+    def _on_protocol_loaded(self, spec: dict[str, Any]) -> None:
+        self._protocol_spec = spec
+        if self._agent_dlg:
+            self._agent_dlg.set_protocol_spec(spec)
+
+    def _on_agent_activate(self, agent_id: str) -> None:
+        def _done(res: dict[str, Any]) -> None:
+            self._agents = list(res.get("agents") or [])
+            if self._agent_dlg:
+                self._agent_dlg.set_agents(self._agents)
+            self._update_agent_badge()
+            active = self._active_agent()
+            if active:
+                self.show_toast(_tr("toast_agent_active", self._lang, name=active.get("name", agent_id)))
+
+        self._run_api(lambda: self.api.activate_agent(agent_id), _done)
+
+    def _on_agent_strict_toggle(self, agent_id: str, strict: bool) -> None:
+        def _done(_updated: dict[str, Any]) -> None:
+            self._run_api(
+                self.api.list_agents,
+                lambda res: self._sync_agents(res.get("agents") or []),
+                set_busy=False,
+            )
+            self.show_toast(_tr("toast_strict_on" if strict else "toast_strict_off", self._lang))
+
+        self._run_api(lambda: self.api.update_agent(agent_id, {"strict_constraints": strict}), _done)
+
+    def _on_agent_benchmark(self, agent_id: str) -> None:
+        def _done(res: dict[str, Any]) -> None:
+            if self._agent_dlg:
+                self._agent_dlg.set_benchmark_result(res)
+            self._run_api(
+                self.api.list_agents,
+                lambda data: self._sync_agents(data.get("agents") or []),
+                set_busy=False,
+            )
+            self.show_toast(
+                _tr(
+                    "toast_bench_done",
+                    self._lang,
+                    raw=float(res.get("raw_average_score") or 0),
+                    macp=float(res.get("constrained_average_score") or 0),
+                    delta=float(res.get("parity_delta") or 0),
+                ),
+                duration_ms=6500,
+            )
+
+        self._run_api(lambda: self.api.benchmark_agent(agent_id), _done)
+
+    def _on_agent_create(self, payload: dict[str, Any]) -> None:
+        def _done(created: dict[str, Any]) -> None:
+            self._run_api(
+                self.api.list_agents,
+                lambda res: self._sync_agents(res.get("agents") or []),
+                set_busy=False,
+            )
+            self.show_toast(_tr("toast_agent_added", self._lang, name=created.get("name", "")))
+
+        self._run_api(lambda: self.api.create_agent(payload), _done)
+
+    def _on_agent_delete(self, agent_id: str) -> None:
+        def _done(_res: dict[str, Any]) -> None:
+            self._run_api(
+                self.api.list_agents,
+                lambda res: self._sync_agents(res.get("agents") or []),
+                set_busy=False,
+            )
+            self.show_toast(_tr("toast_agent_deleted", self._lang))
+
+        self._run_api(lambda: self.api.delete_agent(agent_id), _done)
+
+    def _sync_agents(self, agents: list[dict[str, Any]]) -> None:
+        self._agents = list(agents)
+        if self._agent_dlg:
+            self._agent_dlg.set_agents(self._agents)
+        self._update_agent_badge()
