@@ -9,11 +9,18 @@ from .theme import (
     MOOD_PALETTES,
     PRIORITY_STYLES,
     RISK_STYLES,
+    PaperCanvas,
     apply_shadow,
     apply_theme,
     make_icon,
 )
-from .pet_widget import MoteOrbAvatar, MotePetWidget
+from .pet_widget import (
+    AVATAR_CATALOG,
+    MoteOrbAvatar,
+    MotePetWidget,
+    active_avatar,
+    set_active_avatar,
+)
 from .task_widgets import (
     PetCompanionBanner,
     QuickDisruptionBar,
@@ -25,6 +32,7 @@ from .task_widgets import (
 from .chat_widgets import AIChatPage, ChatBubbleWidget, MultimodalInputBar, ProposalDiffCard
 from .onboarding_dialog import OnboardingDialog
 from .agent_drawer import AgentHubDialog
+from .settings_dialog import SettingsDialog
 
 __all__ = [
     "APP_QSS",
@@ -32,11 +40,15 @@ __all__ = [
     "MOOD_PALETTES",
     "PRIORITY_STYLES",
     "RISK_STYLES",
+    "PaperCanvas",
     "apply_shadow",
     "apply_theme",
     "make_icon",
+    "AVATAR_CATALOG",
     "MotePetWidget",
     "MoteOrbAvatar",
+    "active_avatar",
+    "set_active_avatar",
     "TaskDialog",
     "UrgentDropInDialog",
     "PetCompanionBanner",
@@ -49,4 +61,5 @@ __all__ = [
     "AIChatPage",
     "OnboardingDialog",
     "AgentHubDialog",
+    "SettingsDialog",
 ]

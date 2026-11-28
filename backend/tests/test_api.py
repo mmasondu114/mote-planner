@@ -34,18 +34,28 @@ def stamp(value):
     return datetime.fromisoformat(value)
 
 
+def seeded_week(client):
+    return post(client, "demo/reset", {"mode": "realistic_week"})
+
+
 def test_bootstrap_seed_and_reset(client):
     assert client.get("/api/health").json() == {"status": "ok", "version": "1.0.0", "protocol": "MACP/1.0"}
     data = state(client)
     assert set(data) == {"tasks", "preferences", "pet", "messages", "agents", "can_undo"}
-    assert 4 <= len(data["tasks"]) <= 5 and sum(t["locked"] for t in data["tasks"]) == 1
+    # Default boot starts clean with zero example tasks.
+    assert data["tasks"] == [] and not data["preferences"]["onboarding_completed"]
+    assert data["preferences"]["week_start"] == "sunday"
+    assert data["preferences"]["calendar_orientation"] == "vertical"
+    assert data["preferences"]["timetable_orientation"] == "vertical"
+    assert data["preferences"]["avatar_id"] == "ai_deepseek"
     assert [a["id"] for a in data["agents"] if a["is_active"]] == ["agent_builtin"]
+    restored = seeded_week(client)
+    assert 4 <= len(restored["tasks"]) <= 5 and sum(t["locked"] for t in restored["tasks"]) == 1
+    assert restored["preferences"]["onboarding_completed"] and len(restored["messages"]) == 1
     empty = fresh(client)
     assert not empty["tasks"] and not empty["preferences"]["onboarding_completed"]
     assert empty["messages"][0]["content"] and empty["pet"]["stats"]["total_open"] == 0
     assert not empty["can_undo"]
-    restored = post(client, "demo/reset", {"mode": "realistic_week"})
-    assert restored["preferences"]["onboarding_completed"] and len(restored["messages"]) == 1
 
 
 def test_sqlite_survives_restart_and_respects_env(tmp_path, monkeypatch):
@@ -143,8 +153,9 @@ def test_image_json_multipart_and_fallback(client):
     assert client.post("/api/intake/image", content=b"image", headers={"Content-Type": "text/plain"}).status_code == 415
 
 
-@pytest.mark.parametrize("signal", ["running_late", "low_energy", "urgent_dropin", "finished_early", "push_tomorrow"])
+@pytest.mark.parametrize("signal", ["running_late", "low_energy", "urgent_dropin", "finished_early", "push_tomorrow", "push_later"])
 def test_quick_preview_apply_exact_undo(client, signal):
+    seeded_week(client)
     initial = state(client)
     by_id = {t["id"]: t for t in initial["tasks"]}
     target = by_id["tsk_read"] if signal == "push_tomorrow" else by_id["tsk_lab"]
@@ -168,6 +179,8 @@ def test_quick_preview_apply_exact_undo(client, signal):
         assert any(t["title"] == "Submit revised abstract" and t["priority"] == "P0" for t in new.values())
     elif signal == "finished_early":
         assert stamp(new[target["id"]]["scheduled_start"]) < stamp(target["scheduled_start"])
+    elif signal == "push_later":
+        assert stamp(new[target["id"]]["scheduled_start"]) > stamp(target["scheduled_start"])
     else:
         assert stamp(new[target["id"]]["scheduled_start"]).date() == datetime.now().astimezone().date() + timedelta(days=1)
     assert post(client, url + "/apply") == after
@@ -180,6 +193,7 @@ def test_quick_preview_apply_exact_undo(client, signal):
 
 
 def test_stale_preview_cannot_overwrite_manual_edits(client):
+    seeded_week(client)
     prop = post(client, "replan/quick", {"signal": "running_late"})["proposal"]
     post(client, "tasks/tsk_lab/lock")
     url = "/api/proposals/" + prop["id"]
@@ -191,6 +205,7 @@ def test_stale_preview_cannot_overwrite_manual_edits(client):
 
 
 def test_concurrent_apply_is_atomic_and_retryable(client):
+    seeded_week(client)
     initial = state(client)
     proposal = post(client, "replan/quick", {"signal": "urgent_dropin", "urgent_title": "Urgent letter"})["proposal"]
     url = "proposals/" + proposal["id"] + "/apply"
@@ -241,6 +256,7 @@ def test_chat_and_custom_agent_lifecycle(client):
 
 
 def test_noisy_agent_guards_raw_comparison_and_benchmark(client):
+    seeded_week(client)
     post(client, "agents/agent_noisy/activate")
     original = state(client)
     proposal = post(client, "replan/quick", {"signal": "running_late"})["proposal"]

@@ -147,10 +147,19 @@ class ConstraintEnforcer:
                         "Repacked flexible work within focus and break limits.")
         if late or capacity or (reroute_locked and self.request.get("kind") in ("quick", "schedule")):
             earliest = {}
-            if self.request.get("signal") == "running_late":
+            sig = self.request.get("signal")
+            tid = self.request.get("task_id")
+            if sig == "running_late":
                 delta = timedelta(minutes=self.request.get("minutes_delta") or 45)
                 earliest = {t.id: max(now, t.scheduled_start or now) + delta
                             for t in self.context.tasks if not t.locked}
+            elif sig == "push_tomorrow" and tid:
+                tomorrow = now.date() + timedelta(days=1)
+                earliest[tid] = scheduler._window(tomorrow, prefs.preferred_window, now.tzinfo)[0]
+            elif sig == "push_later" and tid:
+                orig = next((t for t in self.context.tasks if t.id == tid), None)
+                base = (orig.scheduled_end or orig.scheduled_start or now) if orig else now
+                earliest[tid] = max(now, base) + timedelta(minutes=max(self.request.get("minutes_delta") or 60, 60))
             placement = scheduler.schedule_tasks(tasks, prefs, now, earliest=earliest)
             tasks, prefs = scheduler.project_operations(tasks, prefs, placement, now)
             # Remove superseded, infeasible slots from the actual proposal, including

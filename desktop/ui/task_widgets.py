@@ -1,16 +1,15 @@
-"""Task-centric widgets: dialogs, Mote companion banner, quick disruption bar, task cards and list page.
+"""Cute 2D anime stationery Week Calendar, Giant Focal Day Timetable, Task Cards & Prominent Status Rail.
 
-Pure presentation + interaction. Every mutation is surfaced as a PySide6 ``Signal`` for the
-controller (``desktop/main_window.py``) to perform via the API.
+100% Pure PySide6 (QtWidgets / QtCore / QtGui). Zero WebView / WebEngine.
 """
+
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
 
-from PySide6.QtCore import QDateTime, QPoint, QSize, Qt, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QDateTime, QPoint, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
-    QButtonGroup,
     QComboBox,
     QDateTimeEdit,
     QDialog,
@@ -30,9 +29,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .pet_widget import MoteOrbAvatar, MotePetWidget
+from .pet_widget import MotePetWidget, active_avatar, avatar_display_name
 from .theme import (
-    BADGE_TONES,
     COLORS,
     MOOD_LABELS,
     MOOD_PALETTES,
@@ -41,15 +39,14 @@ from .theme import (
     BusyIndicator,
     ElidedLabel,
     FlowLayout,
+    PaperCanvas,
     ToggleSwitch,
-    apply_shadow,
-    blend,
     clear_layout,
     ensure_styled,
     format_countdown,
     format_minutes,
-    format_window,
     icon_pixmap,
+    local_tz,
     make_badge,
     make_button,
     make_icon,
@@ -57,6 +54,7 @@ from .theme import (
     make_label,
     normalize_lang,
     now_local,
+    paint_dot_grid,
     parse_iso,
     preset_deadline,
     set_badge,
@@ -66,384 +64,381 @@ from .theme import (
 )
 
 _T: dict[str, tuple[str, str]] = {
-    # task dialog
-    "dlg_new": ("新建任务", "New task"),
-    "dlg_edit": ("编辑任务", "Edit task"),
-    "dlg_sub_new": ("写下来就好，排期交给 Mote。", "Just jot it down — Mote will find it a slot."),
-    "dlg_sub_edit": ("调整细节，Mote 会据此重新评估风险。", "Adjust the details; Mote will re-check the risk."),
-    "f_title": ("任务名称", "Title"),
-    "f_title_ph": ("例如：完成统计实验报告", "e.g. Finish the statistics lab report"),
+    # Dialogs
+    "dlg_new": ("新建任务", "New Task"),
+    "dlg_edit": ("编辑任务", "Edit Task"),
+    "dlg_sub_new": ("填个标题就行，时间段已按点击位置自动预填～", "Just enter a title — the clicked time slot is prefilled!"),
+    "dlg_sub_edit": ("微调一下，AI 娘会重新帮你检查时间冲突。", "Adjust details; AI-chan will recheck deadline risks."),
+    "f_title": ("任务名称", "Task Title"),
+    "f_title_ph": ("例如：写完统计实验报告 / 复习英语单词", "e.g. Finish statistics lab / Review vocab"),
     "f_priority": ("优先级", "Priority"),
-    "f_deadline": ("截止时间", "Deadline"),
+    "f_schedule": ("安排时段（日历显示位置）", "Scheduled Slot"),
+    "f_deadline": ("截止 DDL", "Hard Deadline"),
     "p_today": ("今天", "Today"),
     "p_tomorrow": ("明天", "Tomorrow"),
     "p_plus3": ("+3 天", "+3 days"),
-    "p_none": ("不设截止", "No deadline"),
-    "f_duration": ("预计用时", "Estimated time"),
+    "p_none": ("不设", "None"),
+    "f_duration": ("预计耗时", "Duration"),
     "min_suffix": (" 分钟", " min"),
-    "f_energy": ("所需精力", "Energy needed"),
+    "f_energy": ("所需精力", "Energy"),
     "e_low": ("轻松", "Low"),
     "e_medium": ("适中", "Medium"),
-    "e_high": ("高强度", "High"),
+    "e_high": ("烧脑", "High"),
     "f_category": ("分类", "Category"),
     "f_notes": ("备注", "Notes"),
-    "f_notes_ph": ("补充细节、链接，或者你打算怎么拆分…", "Details, links, or how you plan to break it down…"),
-    "f_locked": ("锁定时间段", "Lock this time slot"),
-    "f_locked_hint": ("锁定后，Mote 重排计划时不会移动它。", "Mote will never move a locked slot when replanning."),
+    "f_notes_ph": ("要点、页码或拆分思路…", "Details, pages, or breakdown…"),
+    "f_locked": ("锁定此时间段", "Lock time slot"),
+    "f_locked_hint": ("开启后，AI 自动重排时绝不会移动它。", "AI replanning will never move a locked slot."),
     "cancel": ("取消", "Cancel"),
-    "save": ("保存修改", "Save changes"),
-    "create": ("创建任务", "Create task"),
-    "title_required": ("先给任务起个名字吧", "Give the task a name first"),
-    # urgent drop-in
-    "urgent_title": ("紧急插入", "Urgent drop-in"),
-    "urgent_sub": ("Mote 会腾出空间，且不碰你锁定的时段。", "Mote will make room without touching your locked slots."),
-    "urgent_what": ("突然冒出来的事", "What just came up?"),
-    "urgent_ph": ("例如：老师临时要交的表格", "e.g. Form the teacher needs today"),
-    "urgent_minutes": ("大概要多久", "How long will it take?"),
-    "urgent_due": ("什么时候要", "When is it due?"),
-    "u_in2h": ("2 小时内", "Within 2h"),
+    "save": ("保存修改", "Save"),
+    "create": ("添加到日历", "Add to Calendar"),
+    "title_required": ("先写个任务名字吧～", "Please enter a task title first"),
+    "urgent_title": ("紧急插入任务", "Urgent Drop-in"),
+    "urgent_sub": ("自动腾出今天空档，同时保住你锁定的安排！", "Makes room right away while protecting locked slots!"),
+    "urgent_what": ("突然加了什么事？", "What just came up?"),
+    "urgent_ph": ("例如：老师临时布置的表格 / 突发小组讨论", "e.g. Urgent form due tonight"),
+    "urgent_minutes": ("大约需要多久", "Estimated minutes"),
+    "urgent_due": ("最晚什么时候交", "Deadline"),
+    "u_in2h": ("2 小时内", "In 2 hours"),
     "u_tonight": ("今晚 21:00", "Tonight 9pm"),
     "u_tomorrow": ("明天", "Tomorrow"),
-    "urgent_go": ("插入并重排", "Insert & replan"),
-    # banner
-    "level": ("Lv {n}", "Lv {n}"),
-    "streak": ("连续 {n} 天", "{n}-day streak"),
-    "stat_open": ("待完成", "Open"),
-    "stat_due": ("24h 内到期", "Due <24h"),
-    "stat_done": ("今日完成", "Done today"),
-    "stat_overdue": ("逾期 {n}", "{n} overdue"),
-    "pat_tip": ("摸摸 Mote", "Pat Mote"),
-    "default_whisper": ("我在这儿陪你，一步一步来。", "I'm right here with you — one step at a time."),
-    # quick bar
-    "qb_caption": ("计划有变？一键重排", "Plans changed? One-tap replan"),
-    "qb_late": ("晚了 {m} 分钟", "Running {m}m late"),
-    "qb_late_tip": ("把接下来的弹性任务顺延，锁定时段保持不动", "Shift upcoming flexible tasks; locked slots stay put"),
-    "qb_late_menu": ("选择延误时长", "Choose delay"),
-    "qb_late_item": ("晚了 {m} 分钟", "{m} minutes late"),
-    "qb_low": ("有点累了", "Low energy"),
-    "qb_low_on": ("低能量模式中", "Low-energy mode on"),
-    "qb_low_tip": ("切换到轻任务优先、更短的专注块", "Switch to lighter tasks and shorter focus blocks"),
-    "qb_urgent": ("紧急插入", "Urgent drop-in"),
-    "qb_urgent_tip": ("插入一件突发任务并自动腾出时间", "Insert a surprise task and make room automatically"),
-    "qb_early": ("提前完成", "Finished early"),
-    "qb_early_tip": ("把空出来的时间留给下一件重要的事", "Pull the next important task into the freed time"),
-    "qb_tomorrow": ("推到明天", "Push to tomorrow"),
-    "qb_tomorrow_tip": ("今天剩余的弹性任务挪到明天", "Move today's remaining flexible tasks to tomorrow"),
-    # task card
-    "complete": ("标记完成", "Mark complete"),
-    "reopen": ("已完成", "Completed"),
-    "lock": ("锁定时段", "Lock time slot"),
-    "unlock": ("解除锁定", "Unlock time slot"),
-    "focus": ("开始专注", "Start focus"),
-    "edit": ("编辑", "Edit"),
+    "urgent_go": ("马上插入并重排", "Insert & Replan"),
+    # Calendar & Timetable
+    "today_tag": ("今天", "Today"),
+    "back_today": ("回今天", "Today"),
+    "week_fmt": ("{m}月 第{w}周", "{mon} · W{w}"),
+    "add_task": ("新建任务", "New Task"),
+    "quick_import": ("1-3m 速建", "Quick Import"),
+    "tt_vertical": ("竖排时间表", "Vertical"),
+    "tt_horizontal": ("横排时间表", "Horizontal"),
+    "f_all": ("全部", "All"),
+    "f_open": ("待办", "Open"),
+    "f_done": ("已完成", "Done"),
+    "slot_morning": ("上午", "Morning"),
+    "slot_afternoon": ("下午", "Afternoon"),
+    "slot_evening": ("晚上", "Evening"),
+    "slot_flex": ("待定时间", "Anytime"),
+    "click_add_slot": ("＋ 点击空白处，在 {slot} 新建任务", "+ Click blank area to add a {slot} task"),
+    "empty_day_tip": ("这一天很清爽～ 直接点击上方任意时间段空白处新建任务，或点右上角「1-3m 速建」批量导入！",
+                      "Clean day! Click any blank time slot above to add a task, or use Quick Import."),
+    # Per-task inline buttons
+    "btn_early": ("提前完成", "Done Early"),
+    "btn_tomorrow": ("推到明天", "Tomorrow"),
+    "btn_later": ("推到后面", "Later"),
+    "locked_badge": ("已锁定", "Locked"),
+    "del_title": ("删除任务", "Delete Task"),
+    "del_msg": ("确定要删除「{title}」吗？", "Delete “{title}”?"),
     "delete": ("删除", "Delete"),
-    "locked_chip": ("已锁定 · 受保护", "Locked · protected"),
-    "energy_low": ("低精力", "Low energy"),
-    "energy_medium": ("中精力", "Medium energy"),
-    "energy_high": ("高精力", "High energy"),
-    "in_progress": ("进行中", "In progress"),
-    "deferred": ("已延后", "Deferred"),
-    # list page
-    "page_title": ("今日计划", "Today's plan"),
-    "page_sub": ("{date} · {n} 项待办", "{date} · {n} open"),
-    "intake": ("快速导入", "Quick intake"),
-    "new_task": ("新建任务", "New task"),
-    "section": ("任务", "Tasks"),
-    "sort_priority": ("优先级", "Priority"),
-    "sort_deadline": ("截止", "Deadline"),
-    "sort_scheduled": ("日程", "Schedule"),
-    "st_all": ("全部", "All"),
-    "st_open": ("待办", "Open"),
-    "st_done": ("已完成", "Done"),
-    "completed_header": ("已完成 · {n}", "Completed · {n}"),
-    "empty_title": ("一片清爽", "All clear"),
-    "empty_body": ("把脑子里的事倒出来，Mote 帮你排成一份能完成的计划。",
-                   "Brain-dump what's on your mind and Mote will shape it into a plan you can finish."),
-    "empty_cta": ("开始 1 分钟导入", "Start 1-minute intake"),
-    "empty_done_title": ("还没有完成的任务", "Nothing completed yet"),
-    "empty_done_body": ("完成第一件事后，它会出现在这里。", "Finish your first task and it will show up here."),
-    "confirm_delete_title": ("删除任务", "Delete task"),
-    "confirm_delete": ("确定删除「{t}」吗？此操作可在计划中撤销。", "Delete “{t}”? You can undo this from the plan."),
-    "busy": ("同步中…", "Syncing…"),
+    # Companion & Prominent Status Buttons
+    "change_avatar": ("换 AI 娘", "Switch"),
+    "pat_hint": ("点点我打气 ✨", "Click to pat ✨"),
+    "status_heading": ("计划突然有变？", "Plans Changed?"),
+    "status_sub": ("一键告诉 AI 娘，马上帮你重排", "One tap for instant smart replanning"),
+    "btn_late": ("晚了 {m} 分钟", "Running {m}m Late"),
+    "btn_tired": ("有点累了", "Feeling Tired"),
+    "btn_tired_on": ("轻松模式中 · 点我重排", "Low Energy · Replan"),
+    "btn_urgent": ("紧急插入", "Urgent Drop-in"),
+    "stat_open": ("待办", "Open"),
+    "stat_due": ("24h急", "<24h"),
+    "stat_done": ("今日完成", "Done"),
+    "level": ("Lv.{n}", "Lv.{n}"),
+    "streak": ("连胜 {n} 天", "{n}d streak"),
+    "default_whisper": ("今天想先做哪件小事呀？点击左边空白时间格就能直接记下哦～",
+                        "What small step shall we start with? Click any blank slot to jot it down!"),
 }
 
-_CATEGORIES = [
-    ("study", "学习", "Study"),
-    ("work", "工作", "Work"),
-    ("life", "生活", "Life"),
-    ("health", "健康", "Health"),
-    ("social", "社交", "Social"),
-    ("other", "其他", "Other"),
-]
+_WEEK_SUN_ZH = ("周日", "周一", "周二", "周三", "周四", "周五", "周六")
+_WEEK_SUN_EN = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+_MONTH_EN = ("", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
-_PRIORITY_TONE = {"P0": "danger", "P1": "warning", "P2": "", "P3": "slate"}
-_ENERGIES = ("low", "medium", "high")
-_LATE_CHOICES = (15, 30, 45, 60, 90)
+_CATEGORIES = (
+    ("study", "学习", "Study"),
+    ("project", "项目", "Project"),
+    ("exam", "考试", "Exam"),
+    ("life", "生活", "Life"),
+    ("other", "其他", "Other"),
+)
 
 
 def _t(key: str, lang: str, **kw) -> str:
     zh, en = _T[key]
-    text = en if lang == "en" else zh
-    return text.format(**kw) if kw else text
+    txt = en if normalize_lang(lang) == "en" else zh
+    return txt.format(**kw) if kw else txt
 
 
-def _priority_label(priority: str, lang: str) -> str:
-    style = PRIORITY_STYLES.get(priority, PRIORITY_STYLES["P2"])
-    return style["label_en"] if lang == "en" else style["label_zh"]
+def _weekday_label(d: date, lang: str) -> str:
+    idx = (d.weekday() + 1) % 7  # 0=Sun..6=Sat
+    return _WEEK_SUN_EN[idx] if normalize_lang(lang) == "en" else _WEEK_SUN_ZH[idx]
 
 
-def _category_label(key: str, lang: str) -> str:
-    for k, zh, en in _CATEGORIES:
-        if k == key:
-            return en if lang == "en" else zh
-    return key or ""
+def _task_day(task: dict, today: date) -> date:
+    s = parse_iso(task.get("scheduled_start"))
+    if s is not None:
+        return s.astimezone(local_tz()).date()
+    dl = parse_iso(task.get("deadline"))
+    if dl is not None:
+        return dl.astimezone(local_tz()).date()
+    return today
 
 
-class IconChip(QFrame):
-    """Compact metadata chip: small vector icon + text, tinted by tone."""
+def _task_period(task: dict) -> str:
+    s = parse_iso(task.get("scheduled_start"))
+    if s is None:
+        return "flex"
+    hr = s.astimezone(local_tz()).hour
+    if hr < 12:
+        return "morning"
+    if hr < 18:
+        return "afternoon"
+    return "evening"
 
-    def __init__(self, icon: str = "", text: str = "", tone: str = "plain", parent: QWidget | None = None):
-        super().__init__(parent)
-        self.setObjectName("IconChip")
-        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(7, 2, 9, 2)
-        lay.setSpacing(4)
-        self._icon = QLabel(self)
-        self._icon.setFixedSize(12, 12)
-        self._text = QLabel(self)
-        lay.addWidget(self._icon)
-        lay.addWidget(self._text)
-        self._icon_name = icon
-        self.set_chip(icon, text, tone)
 
-    def set_chip(self, icon: str, text: str, tone: str = "plain") -> None:
-        if tone in BADGE_TONES:
-            fg, bg = BADGE_TONES[tone]
-            border = bg
-        else:
-            fg, bg, border = COLORS["muted"], COLORS["canvas"], COLORS["border"]
-        self.setStyleSheet(
-            f"QFrame#IconChip {{ background: {bg}; border: 1px solid {border}; border-radius: 10px; }}"
-            f"QFrame#IconChip QLabel {{ color: {fg}; font-size: 11px; font-weight: 500; background: transparent; }}"
-        )
-        self._icon.setVisible(bool(icon))
-        if icon:
-            self._icon.setPixmap(icon_pixmap(icon, fg, 12))
-        self._text.setText(text)
+def _time_range_text(task: dict) -> str:
+    s = parse_iso(task.get("scheduled_start"))
+    e = parse_iso(task.get("scheduled_end"))
+    if s is None:
+        return ""
+    sl = s.astimezone(local_tz())
+    if e is not None:
+        el = e.astimezone(local_tz())
+        return f"{sl:%H:%M}–{el:%H:%M}"
+    return f"{sl:%H:%M}"
 
 
 # ---------------------------------------------------------------------------
-# Dialogs
+# Dialogs: TaskDialog & UrgentDropInDialog
 # ---------------------------------------------------------------------------
-class _DialogBase(QDialog):
-    def __init__(self, lang: str, parent: QWidget | None):
+class TaskDialog(QDialog):
+    """Create / Edit task dialog with optional pre-filled calendar slot start time."""
+
+    def __init__(
+        self,
+        task: dict | None = None,
+        lang: str = "zh",
+        default_start: datetime | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
-        self._lang = normalize_lang(lang)
         ensure_styled(self)
-        self.setModal(True)
-        self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
-
-    @staticmethod
-    def _field(caption: QLabel, widget: QWidget | QHBoxLayout) -> QVBoxLayout:
-        box = QVBoxLayout()
-        box.setSpacing(6)
-        box.addWidget(caption)
-        if isinstance(widget, QWidget):
-            box.addWidget(widget)
-        else:
-            box.addLayout(widget)
-        return box
-
-
-class TaskDialog(_DialogBase):
-    """Create / edit a single task. ``get_payload()`` returns the API body."""
-
-    def __init__(self, task: dict | None = None, lang: str = "zh", parent: QWidget | None = None):
-        super().__init__(lang, parent)
+        self._lang = normalize_lang(lang)
+        self._editing = task is not None
         self._task = dict(task or {})
-        self._editing = bool(self._task.get("id"))
-        self._has_deadline = True
-        self.setMinimumWidth(620)
+        self.setModal(True)
+        self.resize(520, 560)
+        self.setStyleSheet(f"QDialog {{ background: {COLORS['paper']}; }}")
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(28, 24, 28, 22)
-        root.setSpacing(16)
+        root.setContentsMargins(22, 18, 22, 18)
+        root.setSpacing(10)
 
-        head = QHBoxLayout()
-        head.setSpacing(12)
-        self._orb = MoteOrbAvatar(36, "calm", self)
-        titles = QVBoxLayout()
-        titles.setSpacing(2)
         self._title_lbl = make_label("", "H1")
         self._sub_lbl = make_label("", "Muted", wrap=True)
-        titles.addWidget(self._title_lbl)
-        titles.addWidget(self._sub_lbl)
-        head.addWidget(self._orb, 0, Qt.AlignmentFlag.AlignTop)
-        head.addLayout(titles, 1)
-        root.addLayout(head)
+        root.addWidget(self._title_lbl)
+        root.addWidget(self._sub_lbl)
 
-        # title
+        # Title
         self._cap_title = make_label("", "Caption")
         self._title_edit = QLineEdit(self)
-        self._title_edit.textChanged.connect(self._validate)
-        root.addLayout(self._field(self._cap_title, self._title_edit))
+        self._title_edit.setText(str(self._task.get("title") or ""))
+        root.addWidget(self._cap_title)
+        root.addWidget(self._title_edit)
 
-        # priority
-        self._cap_priority = make_label("", "Caption")
-        prow = QHBoxLayout()
-        prow.setSpacing(8)
-        self._prio_group = QButtonGroup(self)
+        # Priority
+        self._cap_prio = make_label("", "Caption")
+        root.addWidget(self._cap_prio)
+        prio_row = QHBoxLayout()
+        prio_row.setSpacing(6)
         self._prio_btns: dict[str, QPushButton] = {}
+        cur_p = str(self._task.get("priority") or "P2")
         for key in ("P0", "P1", "P2", "P3"):
-            btn = make_button("", "ChipButton")
+            btn = QPushButton(key, self)
             btn.setCheckable(True)
-            if _PRIORITY_TONE[key]:
-                btn.setProperty("tone", _PRIORITY_TONE[key])
-            self._prio_group.addButton(btn)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _=False, k=key: self._select_prio(k))
             self._prio_btns[key] = btn
-            prow.addWidget(btn)
-        prow.addStretch(1)
-        root.addLayout(self._field(self._cap_priority, prow))
+            prio_row.addWidget(btn)
+        prio_row.addStretch(1)
+        root.addLayout(prio_row)
 
-        # deadline
-        self._cap_deadline = make_label("", "Caption")
-        drow = QHBoxLayout()
-        drow.setSpacing(8)
+        # Scheduled Start Slot
+        self._cap_sched = make_label("", "Caption")
+        root.addWidget(self._cap_sched)
+        sched_row = QHBoxLayout()
+        sched_row.setSpacing(8)
+        self._has_sched = False
+        self._sched_toggle = ToggleSwitch(False, self)
+        self._sched_edit = QDateTimeEdit(self)
+        self._sched_edit.setCalendarPopup(True)
+        self._sched_edit.setDisplayFormat("yyyy-MM-dd HH:mm")
+        existing_start = parse_iso(self._task.get("scheduled_start")) or default_start
+        if existing_start is not None:
+            self._has_sched = True
+            self._sched_toggle.set_checked_silent(True)
+            self._sched_edit.setDateTime(QDateTime(existing_start.astimezone(local_tz()).replace(tzinfo=None)))
+        else:
+            now_dt = now_local().replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+            self._sched_edit.setDateTime(QDateTime(now_dt.replace(tzinfo=None)))
+        self._sched_edit.setEnabled(self._has_sched)
+        self._sched_toggle.toggled.connect(self._on_sched_toggled)
+        sched_row.addWidget(self._sched_toggle)
+        sched_row.addWidget(self._sched_edit, 1)
+        root.addLayout(sched_row)
+
+        # Deadline
+        self._cap_dl = make_label("", "Caption")
+        root.addWidget(self._cap_dl)
+        dl_row = QHBoxLayout()
+        dl_row.setSpacing(6)
         self._deadline_edit = QDateTimeEdit(self)
         self._deadline_edit.setCalendarPopup(True)
-        self._deadline_edit.setDisplayFormat("yyyy-MM-dd  HH:mm")
-        self._deadline_edit.setMinimumWidth(190)
-        drow.addWidget(self._deadline_edit)
-        self._preset_btns: dict[str, QPushButton] = {}
-        for key in ("today", "tomorrow", "plus3", "none"):
-            btn = make_button("", "ChipButton")
-            btn.setCheckable(key == "none")
-            btn.clicked.connect(lambda _=False, k=key: self._apply_preset(k))
-            self._preset_btns[key] = btn
-            drow.addWidget(btn)
-        drow.addStretch(1)
-        root.addLayout(self._field(self._cap_deadline, drow))
+        self._deadline_edit.setDisplayFormat("yyyy-MM-dd HH:mm")
+        existing_dl = parse_iso(self._task.get("deadline"))
+        self._has_deadline = existing_dl is not None
+        if existing_dl is not None:
+            self._deadline_edit.setDateTime(QDateTime(existing_dl.astimezone(local_tz()).replace(tzinfo=None)))
+        elif default_start is not None:
+            # Default deadline at end of clicked day if user wants one, kept optional
+            end_of_day = default_start.replace(hour=23, minute=30, second=0, microsecond=0)
+            self._deadline_edit.setDateTime(QDateTime(end_of_day.replace(tzinfo=None)))
+        else:
+            self._deadline_edit.setDateTime(QDateTime(preset_deadline("tomorrow").replace(tzinfo=None)))
+        self._deadline_edit.setEnabled(self._has_deadline)
+        dl_row.addWidget(self._deadline_edit, 1)
 
-        # duration / category / energy
+        self._preset_btns: dict[str, QPushButton] = {}
+        for pk in ("today", "tomorrow", "plus3", "none"):
+            b = make_button("", "ChipButton")
+            b.clicked.connect(lambda _=False, k=pk: self._apply_dl_preset(k))
+            self._preset_btns[pk] = b
+            dl_row.addWidget(b)
+        root.addLayout(dl_row)
+
+        # Duration / Energy / Category
         grid = QGridLayout()
-        grid.setHorizontalSpacing(16)
+        grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(6)
-        self._cap_duration = make_label("", "Caption")
+        self._cap_dur = make_label("", "Caption")
         self._minutes = QSpinBox(self)
-        self._minutes.setRange(5, 720)
-        self._minutes.setSingleStep(5)
-        self._minutes.setMinimumWidth(120)
-        self._cap_category = make_label("", "Caption")
+        self._minutes.setRange(5, 480)
+        self._minutes.setSingleStep(15)
+        self._minutes.setValue(int(self._task.get("estimated_minutes") or 45))
+
+        self._cap_cat = make_label("", "Caption")
         self._category = QComboBox(self)
-        self._category.setMinimumWidth(130)
+        cur_cat = str(self._task.get("category") or "study")
+        for cid, zh, en in _CATEGORIES:
+            self._category.addItem(en if self._lang == "en" else zh, cid)
+        idx = max(0, self._category.findData(cur_cat))
+        self._category.setCurrentIndex(idx)
+
         self._cap_energy = make_label("", "Caption")
-        seg = QFrame(self)
-        seg.setObjectName("SegGroup")
-        seg_lay = QHBoxLayout(seg)
-        seg_lay.setContentsMargins(3, 3, 3, 3)
-        seg_lay.setSpacing(2)
-        self._energy_group = QButtonGroup(self)
+        e_row = QHBoxLayout()
+        e_row.setSpacing(6)
         self._energy_btns: dict[str, QPushButton] = {}
-        for key in _ENERGIES:
-            btn = make_button("", "SegTab")
-            btn.setCheckable(True)
-            self._energy_group.addButton(btn)
-            self._energy_btns[key] = btn
-            seg_lay.addWidget(btn)
-        grid.addWidget(self._cap_duration, 0, 0)
-        grid.addWidget(self._cap_category, 0, 1)
-        grid.addWidget(self._cap_energy, 0, 2)
+        cur_e = str(self._task.get("energy_required") or "medium")
+        for ek in ("low", "medium", "high"):
+            eb = QPushButton(ek, self)
+            eb.setCheckable(True)
+            eb.setCursor(Qt.CursorShape.PointingHandCursor)
+            eb.clicked.connect(lambda _=False, k=ek: self._select_energy(k))
+            self._energy_btns[ek] = eb
+            e_row.addWidget(eb)
+
+        grid.addWidget(self._cap_dur, 0, 0)
+        grid.addWidget(self._cap_cat, 0, 1)
         grid.addWidget(self._minutes, 1, 0)
         grid.addWidget(self._category, 1, 1)
-        grid.addWidget(seg, 1, 2)
-        grid.setColumnStretch(3, 1)
+        grid.addWidget(self._cap_energy, 2, 0, 1, 2)
+        grid.addLayout(e_row, 3, 0, 1, 2)
         root.addLayout(grid)
 
-        # notes
+        # Notes & Lock
         self._cap_notes = make_label("", "Caption")
         self._notes = QPlainTextEdit(self)
-        self._notes.setFixedHeight(76)
-        root.addLayout(self._field(self._cap_notes, self._notes))
+        self._notes.setFixedHeight(64)
+        self._notes.setPlainText(str(self._task.get("notes") or ""))
+        root.addWidget(self._cap_notes)
+        root.addWidget(self._notes)
 
-        # locked
-        lock_card = QFrame(self)
-        lock_card.setObjectName("SoftCard")
-        lrow = QHBoxLayout(lock_card)
-        lrow.setContentsMargins(14, 10, 14, 10)
-        lrow.setSpacing(12)
-        lock_icon = QLabel(lock_card)
-        lock_icon.setPixmap(icon_pixmap("lock", COLORS["brand"], 18))
-        ltxt = QVBoxLayout()
-        ltxt.setSpacing(1)
+        lock_box = QFrame(self)
+        lock_box.setObjectName("SoftCard")
+        ll = QHBoxLayout(lock_box)
+        ll.setContentsMargins(12, 8, 12, 8)
         self._lock_title = make_label("", "H3")
-        self._lock_hint = make_label("", "Subtle", wrap=True)
-        ltxt.addWidget(self._lock_title)
-        ltxt.addWidget(self._lock_hint)
-        self._locked = ToggleSwitch(False, lock_card)
-        lrow.addWidget(lock_icon, 0, Qt.AlignmentFlag.AlignVCenter)
-        lrow.addLayout(ltxt, 1)
-        lrow.addWidget(self._locked, 0, Qt.AlignmentFlag.AlignVCenter)
-        root.addWidget(lock_card)
-        root.addStretch(1)
+        self._lock_hint = make_label("", "Subtle")
+        lt = QVBoxLayout()
+        lt.setSpacing(1)
+        lt.addWidget(self._lock_title)
+        lt.addWidget(self._lock_hint)
+        self._locked = ToggleSwitch(bool(self._task.get("locked", False)), lock_box)
+        ll.addLayout(lt, 1)
+        ll.addWidget(self._locked)
+        root.addWidget(lock_box)
 
-        # footer
+        # Footer
         self._error = make_label("", "ErrorText")
         foot = QHBoxLayout()
         foot.addWidget(self._error, 1)
         self._cancel_btn = make_button("", "GhostButton")
         self._cancel_btn.clicked.connect(self.reject)
-        self._ok_btn = make_button("", "PrimaryButton", icon="check")
-        self._ok_btn.setDefault(True)
+        self._ok_btn = make_button("", "PrimaryButton", icon="check", icon_size=15)
         self._ok_btn.clicked.connect(self._on_accept)
         foot.addWidget(self._cancel_btn)
         foot.addWidget(self._ok_btn)
         root.addLayout(foot)
 
-        self._load_task()
+        self._select_prio(cur_p)
+        self._select_energy(cur_e)
         self.set_language(self._lang)
+        self._title_edit.setFocus()
 
-    # -------------------------------------------------------------- data
-    def _load_task(self) -> None:
-        t = self._task
-        self._title_edit.setText(str(t.get("title") or ""))
-        prio = t.get("priority") if t.get("priority") in PRIORITY_STYLES else "P2"
-        self._prio_btns[prio].setChecked(True)
-        energy = t.get("energy_required") if t.get("energy_required") in _ENERGIES else "medium"
-        self._energy_btns[energy].setChecked(True)
-        self._minutes.setValue(int(t.get("estimated_minutes") or 45))
-        self._notes.setPlainText(str(t.get("notes") or ""))
-        self._locked.set_checked_silent(bool(t.get("locked")))
-        dl = parse_iso(t.get("deadline"))
-        if self._editing and dl is None:
-            self._set_has_deadline(False)
-            self._deadline_edit.setDateTime(QDateTime(preset_deadline("tomorrow")))
-        else:
-            self._deadline_edit.setDateTime(QDateTime(dl or preset_deadline("tomorrow")))
-        self._category_value = str(t.get("category") or "study")
+    def _on_sched_toggled(self, checked: bool) -> None:
+        self._has_sched = checked
+        self._sched_edit.setEnabled(checked)
 
-    def _set_has_deadline(self, has: bool) -> None:
-        self._has_deadline = has
-        self._deadline_edit.setEnabled(has)
-        self._preset_btns["none"].setChecked(not has)
+    def _select_prio(self, key: str) -> None:
+        for k, btn in self._prio_btns.items():
+            on = k == key
+            btn.setChecked(on)
+            st = PRIORITY_STYLES[k]
+            if on:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background: {st['fg']}; color: #FFFFFF; border: 2px solid {COLORS['line']};"
+                    f" border-bottom: 3px solid {COLORS['line']}; border-radius: 10px; padding: 5px 11px; font-weight: 800; }}"
+                )
+            else:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background: {st['bg']}; color: {st['text']}; border: 1.5px solid {st['border']};"
+                    f" border-radius: 10px; padding: 5px 11px; font-weight: 700; }}"
+                )
 
-    def _apply_preset(self, key: str) -> None:
+    def _select_energy(self, key: str) -> None:
+        for k, btn in self._energy_btns.items():
+            on = k == key
+            btn.setChecked(on)
+            if on:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background: {COLORS['lavender']}; color: #FFFFFF; border: 2px solid {COLORS['line']};"
+                    f" border-radius: 10px; padding: 5px 12px; font-weight: 800; }}"
+                )
+            else:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background: {COLORS['surface']}; color: {COLORS['ink']}; border: 1.5px solid #DCCEC2;"
+                    f" border-radius: 10px; padding: 5px 12px; font-weight: 700; }}"
+                )
+
+    def _apply_dl_preset(self, key: str) -> None:
         if key == "none":
-            self._set_has_deadline(not self._preset_btns["none"].isChecked())
+            self._has_deadline = False
+            self._deadline_edit.setEnabled(False)
             return
-        self._set_has_deadline(True)
-        self._deadline_edit.setDateTime(QDateTime(preset_deadline(key)))
-
-    def _validate(self) -> bool:
-        ok = bool(self._title_edit.text().strip())
-        self._ok_btn.setEnabled(ok)
-        if ok:
-            self._error.setText("")
-            set_prop(self._title_edit, "error", False)
-        return ok
+        self._has_deadline = True
+        self._deadline_edit.setEnabled(True)
+        dt = preset_deadline(key)
+        self._deadline_edit.setDateTime(QDateTime(dt.astimezone(local_tz()).replace(tzinfo=None)))
 
     def _on_accept(self) -> None:
-        if not self._validate():
+        if not self._title_edit.text().strip():
             self._error.setText(_t("title_required", self._lang))
             set_prop(self._title_edit, "error", True)
             self._title_edit.setFocus()
@@ -453,849 +448,1254 @@ class TaskDialog(_DialogBase):
     def get_payload(self) -> dict:
         priority = next((k for k, b in self._prio_btns.items() if b.isChecked()), "P2")
         energy = next((k for k, b in self._energy_btns.items() if b.isChecked()), "medium")
+        sched = None
+        if self._has_sched:
+            dt: datetime = self._sched_edit.dateTime().toPython()
+            sched = to_iso(dt.replace(second=0, microsecond=0))
         deadline = None
         if self._has_deadline:
-            dt: datetime = self._deadline_edit.dateTime().toPython()
-            deadline = to_iso(dt.replace(second=0, microsecond=0))
-        category = self._category.currentData() or self._category.currentText().strip() or "other"
+            dt2: datetime = self._deadline_edit.dateTime().toPython()
+            deadline = to_iso(dt2.replace(second=0, microsecond=0))
+        category = self._category.currentData() or "study"
         return {
             "title": self._title_edit.text().strip(),
             "notes": self._notes.toPlainText().strip(),
             "category": category,
             "priority": priority,
+            "scheduled_start": sched,
             "deadline": deadline,
             "estimated_minutes": int(self._minutes.value()),
             "energy_required": energy,
             "locked": bool(self._locked.isChecked()),
         }
 
-    # --------------------------------------------------------- language
     def set_language(self, lang: str) -> None:
-        lang = self._lang = normalize_lang(lang)
-        self.setWindowTitle(_t("dlg_edit" if self._editing else "dlg_new", lang))
-        self._title_lbl.setText(_t("dlg_edit" if self._editing else "dlg_new", lang))
-        self._sub_lbl.setText(_t("dlg_sub_edit" if self._editing else "dlg_sub_new", lang))
-        self._cap_title.setText(_t("f_title", lang))
-        self._title_edit.setPlaceholderText(_t("f_title_ph", lang))
-        self._cap_priority.setText(_t("f_priority", lang))
-        for key, btn in self._prio_btns.items():
-            btn.setText(_priority_label(key, lang))
-        self._cap_deadline.setText(_t("f_deadline", lang))
-        for key, btn in self._preset_btns.items():
-            btn.setText(_t({"today": "p_today", "tomorrow": "p_tomorrow", "plus3": "p_plus3", "none": "p_none"}[key], lang))
-        self._cap_duration.setText(_t("f_duration", lang))
-        self._minutes.setSuffix(_t("min_suffix", lang))
-        self._cap_category.setText(_t("f_category", lang))
-        current = self._category.currentData() if self._category.count() else self._category_value
-        self._category.blockSignals(True)
-        self._category.clear()
-        for key, zh, en in _CATEGORIES:
-            self._category.addItem(en if lang == "en" else zh, key)
-        idx = self._category.findData(current)
-        if idx < 0:
-            self._category.addItem(str(current), current)
-            idx = self._category.count() - 1
-        self._category.setCurrentIndex(idx)
-        self._category.blockSignals(False)
-        self._cap_energy.setText(_t("f_energy", lang))
-        for key, btn in self._energy_btns.items():
-            btn.setText(_t(f"e_{key}", lang))
-        self._cap_notes.setText(_t("f_notes", lang))
-        self._notes.setPlaceholderText(_t("f_notes_ph", lang))
-        self._lock_title.setText(_t("f_locked", lang))
-        self._lock_hint.setText(_t("f_locked_hint", lang))
-        self._cancel_btn.setText(_t("cancel", lang))
-        self._ok_btn.setText(_t("save" if self._editing else "create", lang))
-        if self._error.text():
-            self._error.setText(_t("title_required", lang))
-        self._validate()
+        self._lang = normalize_lang(lang)
+        self.setWindowTitle(_t("dlg_edit" if self._editing else "dlg_new", self._lang))
+        self._title_lbl.setText(_t("dlg_edit" if self._editing else "dlg_new", self._lang))
+        self._sub_lbl.setText(_t("dlg_sub_edit" if self._editing else "dlg_sub_new", self._lang))
+        self._cap_title.setText(_t("f_title", self._lang))
+        self._title_edit.setPlaceholderText(_t("f_title_ph", self._lang))
+        self._cap_prio.setText(_t("f_priority", self._lang))
+        for k, btn in self._prio_btns.items():
+            btn.setText(PRIORITY_STYLES[k]["label_en" if self._lang == "en" else "label_zh"])
+        self._cap_sched.setText(_t("f_schedule", self._lang))
+        self._cap_dl.setText(_t("f_deadline", self._lang))
+        for k, btn in self._preset_btns.items():
+            btn.setText(_t({"today": "p_today", "tomorrow": "p_tomorrow", "plus3": "p_plus3", "none": "p_none"}[k], self._lang))
+        self._cap_dur.setText(_t("f_duration", self._lang))
+        self._minutes.setSuffix(_t("min_suffix", self._lang))
+        self._cap_cat.setText(_t("f_category", self._lang))
+        for idx, (_cid, zh, en) in enumerate(_CATEGORIES):
+            self._category.setItemText(idx, en if self._lang == "en" else zh)
+        self._cap_energy.setText(_t("f_energy", self._lang))
+        for ek, btn in self._energy_btns.items():
+            btn.setText(_t(f"e_{ek}", self._lang))
+        self._cap_notes.setText(_t("f_notes", self._lang))
+        self._notes.setPlaceholderText(_t("f_notes_ph", self._lang))
+        self._lock_title.setText(_t("f_locked", self._lang))
+        self._lock_hint.setText(_t("f_locked_hint", self._lang))
+        self._cancel_btn.setText(_t("cancel", self._lang))
+        self._ok_btn.setText(_t("save" if self._editing else "create", self._lang))
 
 
-class UrgentDropInDialog(_DialogBase):
-    """Compact two-field modal for an urgent surprise task."""
+class UrgentDropInDialog(QDialog):
+    """Compact 2D modal for inserting a surprise urgent task."""
 
-    def __init__(self, lang: str = "zh", parent: QWidget | None = None):
-        super().__init__(lang, parent)
-        self.setMinimumWidth(440)
+    def __init__(self, lang: str = "zh", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        ensure_styled(self)
+        self._lang = normalize_lang(lang)
         self._deadline_key = "in2h"
+        self.setModal(True)
+        self.resize(440, 310)
+        self.setStyleSheet(f"QDialog {{ background: {COLORS['paper']}; }}")
+        self.setWindowTitle(_t("urgent_title", self._lang))
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(26, 22, 26, 20)
-        root.setSpacing(14)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(10)
 
-        head = QHBoxLayout()
-        head.setSpacing(12)
-        badge = QLabel(self)
-        badge.setFixedSize(38, 38)
-        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        badge.setPixmap(icon_pixmap("bolt", COLORS["warning"], 20))
-        badge.setStyleSheet(f"background: {COLORS['warning_soft']}; border-radius: 12px;")
-        titles = QVBoxLayout()
-        titles.setSpacing(2)
-        self._title_lbl = make_label("", "H2")
-        self._sub_lbl = make_label("", "Muted", wrap=True)
-        titles.addWidget(self._title_lbl)
-        titles.addWidget(self._sub_lbl)
-        head.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
-        head.addLayout(titles, 1)
-        root.addLayout(head)
+        root.addWidget(make_label(_t("urgent_title", self._lang), "H1"))
+        root.addWidget(make_label(_t("urgent_sub", self._lang), "Muted", wrap=True))
 
-        self._cap_what = make_label("", "Caption")
+        root.addWidget(make_label(_t("urgent_what", self._lang), "Caption"))
         self._title_edit = QLineEdit(self)
-        self._title_edit.textChanged.connect(lambda txt: self._ok_btn.setEnabled(bool(txt.strip())))
-        root.addLayout(self._field(self._cap_what, self._title_edit))
+        self._title_edit.setPlaceholderText(_t("urgent_ph", self._lang))
+        root.addWidget(self._title_edit)
 
-        self._cap_minutes = make_label("", "Caption")
-        mrow = QHBoxLayout()
-        mrow.setSpacing(6)
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        c1 = QVBoxLayout()
+        c1.addWidget(make_label(_t("urgent_minutes", self._lang), "Caption"))
         self._minutes = QSpinBox(self)
-        self._minutes.setRange(5, 480)
-        self._minutes.setSingleStep(5)
+        self._minutes.setRange(10, 240)
+        self._minutes.setSingleStep(10)
         self._minutes.setValue(30)
-        self._minutes.setFixedWidth(118)
-        mrow.addWidget(self._minutes)
-        for m in (15, 30, 60, 90):
-            chip = make_button(f"{m}m", "ChipButton")
-            chip.clicked.connect(lambda _=False, v=m: self._minutes.setValue(v))
-            mrow.addWidget(chip)
-        mrow.addStretch(1)
-        root.addLayout(self._field(self._cap_minutes, mrow))
+        self._minutes.setSuffix(_t("min_suffix", self._lang))
+        c1.addWidget(self._minutes)
 
-        self._cap_due = make_label("", "Caption")
-        drow = QHBoxLayout()
-        drow.setSpacing(6)
-        self._due_group = QButtonGroup(self)
-        self._due_btns: dict[str, QPushButton] = {}
-        for key in ("in2h", "tonight", "tomorrow"):
-            btn = make_button("", "ChipButton")
-            btn.setCheckable(True)
-            btn.setChecked(key == self._deadline_key)
-            btn.clicked.connect(lambda _=False, k=key: setattr(self, "_deadline_key", k))
-            self._due_group.addButton(btn)
-            self._due_btns[key] = btn
-            drow.addWidget(btn)
-        drow.addStretch(1)
-        root.addLayout(self._field(self._cap_due, drow))
+        c2 = QVBoxLayout()
+        c2.addWidget(make_label(_t("urgent_due", self._lang), "Caption"))
+        pr = QHBoxLayout()
+        pr.setSpacing(6)
+        self._dl_btns: dict[str, QPushButton] = {}
+        for k, tk in (("in2h", "u_in2h"), ("tonight", "u_tonight"), ("tomorrow", "u_tomorrow")):
+            b = QPushButton(_t(tk, self._lang), self)
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, key=k: self._select_dl(key))
+            self._dl_btns[k] = b
+            pr.addWidget(b)
+        c2.addLayout(pr)
+        row.addLayout(c1)
+        row.addLayout(c2, 1)
+        root.addLayout(row)
 
+        self._err = make_label("", "ErrorText")
         foot = QHBoxLayout()
-        foot.addStretch(1)
-        self._cancel_btn = make_button("", "GhostButton")
-        self._cancel_btn.clicked.connect(self.reject)
-        self._ok_btn = make_button("", "PrimaryButton", icon="bolt")
-        self._ok_btn.setDefault(True)
-        self._ok_btn.setEnabled(False)
-        self._ok_btn.clicked.connect(self.accept)
-        foot.addWidget(self._cancel_btn)
-        foot.addWidget(self._ok_btn)
+        foot.addWidget(self._err, 1)
+        cancel = make_button(_t("cancel", self._lang), "GhostButton")
+        cancel.clicked.connect(self.reject)
+        go = make_button(_t("urgent_go", self._lang), "PrimaryButton", icon="bolt", icon_size=15)
+        go.clicked.connect(self._accept)
+        foot.addWidget(cancel)
+        foot.addWidget(go)
         root.addLayout(foot)
-        self.set_language(self._lang)
+
+        self._select_dl("in2h")
+        self._title_edit.setFocus()
+
+    def _select_dl(self, key: str) -> None:
+        self._deadline_key = key
+        for k, b in self._dl_btns.items():
+            on = k == key
+            b.setChecked(on)
+            b.setStyleSheet(
+                f"QPushButton {{ background: {COLORS['coral'] if on else COLORS['surface']};"
+                f" color: {'#FFFFFF' if on else COLORS['ink']};"
+                f" border: {'2px' if on else '1.5px'} solid {COLORS['line'] if on else '#DCCEC2'};"
+                f" border-radius: 10px; padding: 5px 10px; font-weight: 700; }}"
+            )
+
+    def _accept(self) -> None:
+        if not self._title_edit.text().strip():
+            self._err.setText(_t("title_required", self._lang))
+            return
+        self.accept()
 
     def get_payload(self) -> dict:
+        if self._deadline_key == "in2h":
+            dl = now_local() + timedelta(hours=2)
+        elif self._deadline_key == "tonight":
+            dl = now_local().replace(hour=21, minute=0, second=0, microsecond=0)
+            if dl <= now_local():
+                dl = now_local() + timedelta(hours=2)
+        else:
+            dl = preset_deadline("tomorrow")
         return {
             "urgent_title": self._title_edit.text().strip(),
-            "urgent_deadline": to_iso(preset_deadline(self._deadline_key)),
-            "estimated_minutes": int(self._minutes.value()),
+            "urgent_deadline": to_iso(dl),
+            "minutes_delta": int(self._minutes.value()),
         }
 
-    def set_language(self, lang: str) -> None:
-        lang = self._lang = normalize_lang(lang)
-        self.setWindowTitle(_t("urgent_title", lang))
-        self._title_lbl.setText(_t("urgent_title", lang))
-        self._sub_lbl.setText(_t("urgent_sub", lang))
-        self._cap_what.setText(_t("urgent_what", lang))
-        self._title_edit.setPlaceholderText(_t("urgent_ph", lang))
-        self._cap_minutes.setText(_t("urgent_minutes", lang))
-        self._minutes.setSuffix(_t("min_suffix", lang))
-        self._cap_due.setText(_t("urgent_due", lang))
-        for key, btn in self._due_btns.items():
-            btn.setText(_t(f"u_{key}", lang))
-        self._cancel_btn.setText(_t("cancel", lang))
-        self._ok_btn.setText(_t("urgent_go", lang))
-
 
 # ---------------------------------------------------------------------------
-# Companion banner
-# ---------------------------------------------------------------------------
-class _Stat(QWidget):
-    def __init__(self, parent: QWidget | None = None):
-        super().__init__(parent)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(0)
-        self.value = make_label("0", "StatValue")
-        self.label = make_label("", "StatLabel")
-        lay.addWidget(self.value)
-        lay.addWidget(self.label)
-
-    def set(self, value: int, label: str, color: str | None = None) -> None:
-        self.value.setText(str(value))
-        self.value.setStyleSheet(f"color: {color};" if color else "")
-        self.label.setText(label)
-
-
-class PetCompanionBanner(QFrame):
-    pet_patted = Signal()
-    suggested_action_clicked = Signal(dict)
-
-    def __init__(self, lang: str = "zh", parent: QWidget | None = None):
-        super().__init__(parent)
-        self.setObjectName("BannerCard")
-        self._lang = normalize_lang(lang)
-        self._pet_state: dict = {}
-        self._action: dict | None = None
-        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
-
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(18, 14, 20, 14)
-        lay.setSpacing(16)
-
-        self.pet = MotePetWidget("compact", self)
-        self.pet.clicked.connect(self.pet_patted)
-        lay.addWidget(self.pet, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        center = QVBoxLayout()
-        center.setSpacing(6)
-        top = QHBoxLayout()
-        top.setSpacing(8)
-        self._name = make_label("Mote", "H2")
-        self._level = make_badge("", "solid")
-        self._streak = make_badge("", "warning")
-        self._mood = QLabel(self)
-        top.addWidget(self._name)
-        top.addWidget(self._level)
-        top.addWidget(self._streak)
-        top.addWidget(self._mood)
-        top.addStretch(1)
-        center.addLayout(top)
-
-        self._whisper = make_label("", "Whisper", wrap=True)
-        center.addWidget(self._whisper)
-
-        stats = QHBoxLayout()
-        stats.setSpacing(26)
-        self._stat_open = _Stat(self)
-        self._stat_due = _Stat(self)
-        self._stat_done = _Stat(self)
-        self._overdue = make_badge("", "danger")
-        self._overdue.hide()
-        stats.addWidget(self._stat_open)
-        stats.addWidget(self._stat_due)
-        stats.addWidget(self._stat_done)
-        stats.addWidget(self._overdue, 0, Qt.AlignmentFlag.AlignVCenter)
-        stats.addStretch(1)
-        center.addLayout(stats)
-        lay.addLayout(center, 1)
-
-        self._cta = make_button("", "PrimaryButton", icon="play", icon_size=14)
-        self._cta.clicked.connect(self._on_cta)
-        self._cta.hide()
-        lay.addWidget(self._cta, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        apply_shadow(self, blur=30, y_offset=8, alpha=14)
-        self._apply_mood_style("calm")
-        self._refresh()
-
-    def _on_cta(self) -> None:
-        if self._action:
-            self.suggested_action_clicked.emit(dict(self._action))
-
-    def _apply_mood_style(self, mood: str) -> None:
-        pal = MOOD_PALETTES.get(mood, MOOD_PALETTES["calm"])
-        tint = blend(pal["aura"], "#FFFFFF", 0.35).name()
-        self.setStyleSheet(
-            "QFrame#BannerCard { background: qlineargradient(x1:0, y1:0, x2:1, y2:0.6,"
-            f" stop:0 {tint}, stop:0.42 #FFFFFF, stop:1 #FFFFFF);"
-            f" border: 1px solid {COLORS['border']}; border-radius: 22px; }}"
-        )
-        style_pill(self._mood, blend(pal["end"], "#15201D", 0.25).name(), blend(pal["aura"], "#FFFFFF", 0.35).name())
-
-    def update_pet(self, pet: dict, lang: str = "zh") -> None:
-        self._pet_state = dict(pet or {})
-        self._lang = normalize_lang(lang)
-        mood = self._pet_state.get("mood") or "calm"
-        self.pet.set_mood(mood)
-        self._apply_mood_style(mood)
-        self._refresh()
-
-    def set_language(self, lang: str) -> None:
-        self._lang = normalize_lang(lang)
-        self._refresh()
-
-    def _refresh(self) -> None:
-        lang, pet = self._lang, self._pet_state
-        self.pet.setToolTip(_t("pat_tip", lang))
-        self._name.setText(str(pet.get("name") or "Mote"))
-        self._level.setText(_t("level", lang, n=int(pet.get("level") or 1)))
-        streak = int(pet.get("streak_days") or 0)
-        self._streak.setText(_t("streak", lang, n=streak))
-        self._streak.setVisible(streak > 0)
-        mood = pet.get("mood") if pet.get("mood") in MOOD_LABELS else "calm"
-        zh, en = MOOD_LABELS[mood]
-        self._mood.setText(en if lang == "en" else zh)
-        whisper = pet.get("whisper_en") if lang == "en" else pet.get("whisper")
-        self._whisper.setText(str(whisper or pet.get("whisper") or _t("default_whisper", lang)))
-        stats = pet.get("stats") or {}
-        due = int(stats.get("due_within_24h") or 0)
-        overdue = int(stats.get("overdue") or 0)
-        self._stat_open.set(int(stats.get("total_open") or 0), _t("stat_open", lang))
-        self._stat_due.set(due, _t("stat_due", lang), COLORS["warning"] if due else None)
-        self._stat_done.set(int(stats.get("completed_today") or 0), _t("stat_done", lang), COLORS["brand"])
-        self._overdue.setText(_t("stat_overdue", lang, n=overdue))
-        self._overdue.setVisible(overdue > 0)
-        action = pet.get("suggested_action") or None
-        self._action = dict(action) if isinstance(action, dict) else None
-        if self._action:
-            label = self._action.get("label_en") if lang == "en" else self._action.get("label")
-            self._cta.setText(str(label or self._action.get("label") or self._action.get("label_en") or ""))
-            self._cta.show()
-        else:
-            self._cta.hide()
-
-
-# ---------------------------------------------------------------------------
-# Quick disruption bar
-# ---------------------------------------------------------------------------
-class QuickDisruptionBar(QFrame):
-    signal_triggered = Signal(str, dict)
-
-    def __init__(self, lang: str = "zh", parent: QWidget | None = None):
-        super().__init__(parent)
-        self.setObjectName("Transparent")
-        self._lang = normalize_lang(lang)
-        self._late_minutes = 45
-        self._energy_mode = "normal"
-
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(2, 0, 2, 0)
-        lay.setSpacing(12)
-        self._caption = make_label("", "Caption")
-        lay.addWidget(self._caption, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        chips_host = QWidget(self)
-        chips_host.setObjectName("Transparent")
-        self._flow = FlowLayout(chips_host, 8, 8)
-        lay.addWidget(chips_host, 1)
-
-        # running late: main chip + quick-choice chevron
-        late_box = QWidget(chips_host)
-        late_box.setObjectName("Transparent")
-        lb = QHBoxLayout(late_box)
-        lb.setContentsMargins(0, 0, 0, 0)
-        lb.setSpacing(2)
-        self._late_btn = make_button("", "ChipButton", icon="clock", icon_color=COLORS["warning"], icon_size=14)
-        self._late_btn.clicked.connect(lambda: self._emit_late(self._late_minutes))
-        self._late_more = make_button("", "ChipButton", icon="chevron_down", icon_size=12)
-        self._late_more.setFixedWidth(30)
-        self._late_more.clicked.connect(self._show_late_menu)
-        lb.addWidget(self._late_btn)
-        lb.addWidget(self._late_more)
-        self._flow.addWidget(late_box)
-
-        self._low_btn = make_button("", "ChipButton", icon="battery", icon_color=COLORS["violet"], icon_size=14)
-        self._low_btn.setCheckable(True)
-        self._low_btn.setProperty("tone", "slate")
-        self._low_btn.clicked.connect(self._on_low)
-        self._urgent_btn = make_button("", "ChipButton", icon="bolt", icon_color=COLORS["danger"], icon_size=14)
-        self._urgent_btn.clicked.connect(self._on_urgent)
-        self._early_btn = make_button("", "ChipButton", icon="check", icon_color=COLORS["brand"], icon_size=14)
-        self._early_btn.clicked.connect(lambda: self.signal_triggered.emit("finished_early", {}))
-        self._tomorrow_btn = make_button("", "ChipButton", icon="moon", icon_color=COLORS["info"], icon_size=14)
-        self._tomorrow_btn.clicked.connect(lambda: self.signal_triggered.emit("push_tomorrow", {}))
-        for btn in (self._low_btn, self._urgent_btn, self._early_btn, self._tomorrow_btn):
-            self._flow.addWidget(btn)
-        self.set_language(self._lang)
-
-    def _emit_late(self, minutes: int) -> None:
-        self.signal_triggered.emit("running_late", {"minutes_delta": int(minutes)})
-
-    def _show_late_menu(self) -> None:
-        menu = QMenu(self)
-        title = menu.addAction(_t("qb_late_menu", self._lang))
-        title.setEnabled(False)
-        menu.addSeparator()
-        for m in _LATE_CHOICES:
-            act = menu.addAction(make_icon("clock", COLORS["warning"], 14), _t("qb_late_item", self._lang, m=m))
-            act.setData(m)
-        chosen = menu.exec(self._late_more.mapToGlobal(QPoint(0, self._late_more.height() + 4)))
-        if chosen is not None and chosen.data():
-            self._late_minutes = int(chosen.data())
-            self._late_btn.setText(_t("qb_late", self._lang, m=self._late_minutes))
-            self._emit_late(self._late_minutes)
-
-    def _on_low(self) -> None:
-        self._low_btn.setChecked(self._energy_mode == "low_energy")  # state is controller-owned
-        self.signal_triggered.emit("low_energy", {})
-
-    def _on_urgent(self) -> None:
-        dlg = UrgentDropInDialog(self._lang, self.window())
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            self.signal_triggered.emit("urgent_dropin", dlg.get_payload())
-
-    def set_energy_mode(self, mode: str) -> None:
-        self._energy_mode = mode or "normal"
-        self._low_btn.setChecked(self._energy_mode == "low_energy")
-        self._low_btn.setText(_t("qb_low_on" if self._energy_mode == "low_energy" else "qb_low", self._lang))
-
-    def set_language(self, lang: str) -> None:
-        lang = self._lang = normalize_lang(lang)
-        self._caption.setText(_t("qb_caption", lang))
-        self._late_btn.setText(_t("qb_late", lang, m=self._late_minutes))
-        self._late_btn.setToolTip(_t("qb_late_tip", lang))
-        self._late_more.setToolTip(_t("qb_late_menu", lang))
-        self._low_btn.setToolTip(_t("qb_low_tip", lang))
-        self._urgent_btn.setText(_t("qb_urgent", lang))
-        self._urgent_btn.setToolTip(_t("qb_urgent_tip", lang))
-        self._early_btn.setText(_t("qb_early", lang))
-        self._early_btn.setToolTip(_t("qb_early_tip", lang))
-        self._tomorrow_btn.setText(_t("qb_tomorrow", lang))
-        self._tomorrow_btn.setToolTip(_t("qb_tomorrow_tip", lang))
-        self.set_energy_mode(self._energy_mode)
-
-
-# ---------------------------------------------------------------------------
-# Task card
+# Cute 2D Task Card (with inline '提前完成' / '推到明天' / '推到后面' at back)
 # ---------------------------------------------------------------------------
 class TaskCardWidget(QFrame):
     complete_clicked = Signal(str)
+    early_complete_clicked = Signal(str)
+    push_tomorrow_clicked = Signal(str)
+    push_later_clicked = Signal(str)
     lock_clicked = Signal(str)
     edit_clicked = Signal(dict)
     delete_clicked = Signal(str)
     focus_clicked = Signal(str)
 
-    def __init__(self, task: dict, lang: str = "zh", parent: QWidget | None = None):
+    def __init__(self, task: dict, lang: str = "zh", compact: bool = False, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setObjectName("Card")
-        self.setProperty("hoverable", True)
-        self._task = dict(task or {})
+        self._task = dict(task)
         self._lang = normalize_lang(lang)
-        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        self._compact = compact
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        self._build()
 
-        outer = QHBoxLayout(self)
-        outer.setContentsMargins(0, 0, 14, 0)
-        outer.setSpacing(0)
-        self._stripe = QFrame(self)
-        self._stripe.setFixedWidth(4)
-        outer.addWidget(self._stripe)
-        outer.addSpacing(12)
-
-        body = QVBoxLayout()
-        body.setContentsMargins(0, 12, 0, 12)
-        body.setSpacing(6)
-        outer.addLayout(body, 1)
-
-        row = QHBoxLayout()
-        row.setSpacing(10)
-        self._check = QPushButton(self)
-        self._check.setObjectName("CheckCircle")
-        self._check.setCheckable(True)
-        self._check.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._check.setIconSize(QSize(12, 12))
-        self._check.clicked.connect(self._on_complete)
-        self._priority = QLabel(self)
-        self._title = make_label("", "H3", wrap=True)
-        self._title.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        row.addWidget(self._check, 0, Qt.AlignmentFlag.AlignTop)
-        row.addWidget(self._priority, 0, Qt.AlignmentFlag.AlignTop)
-        row.addWidget(self._title, 1)
-
-        self._lock_btn = make_icon_button("unlock", size=16)
-        self._lock_btn.setCheckable(True)
-        self._lock_btn.clicked.connect(self._on_lock)
-        self._focus_btn = make_icon_button("focus", color=COLORS["brand"], size=16)
-        self._focus_btn.clicked.connect(lambda: self.focus_clicked.emit(self.task_id))
-        self._edit_btn = make_icon_button("edit", size=16)
-        self._edit_btn.clicked.connect(lambda: self.edit_clicked.emit(dict(self._task)))
-        self._delete_btn = make_icon_button("trash", size=16)
-        self._delete_btn.setProperty("tone", "danger")
-        self._delete_btn.clicked.connect(lambda: self.delete_clicked.emit(self.task_id))
-        for b in (self._lock_btn, self._focus_btn, self._edit_btn, self._delete_btn):
-            row.addWidget(b, 0, Qt.AlignmentFlag.AlignTop)
-        body.addLayout(row)
-
-        indent = 30
-        self._notes = ElidedLabel("", "Subtle", self)
-        notes_row = QHBoxLayout()
-        notes_row.setContentsMargins(indent, 0, 0, 0)
-        notes_row.addWidget(self._notes)
-        body.addLayout(notes_row)
-
-        chips_host = QWidget(self)
-        chips_host.setObjectName("Transparent")
-        self._chips = FlowLayout(chips_host, 6, 6)
-        self._chips.setContentsMargins(indent, 2, 0, 0)
-        body.addWidget(chips_host)
-
-        apply_shadow(self, blur=18, y_offset=3, alpha=10)
-        self._render()
-
-    @property
     def task_id(self) -> str:
         return str(self._task.get("id") or "")
 
     def task(self) -> dict:
         return dict(self._task)
 
-    def set_task(self, task: dict) -> None:
-        self._task = dict(task or {})
-        self._render()
+    def _build(self) -> None:
+        task = self._task
+        lang = self._lang
+        done = task.get("status") == "done"
+        prio = str(task.get("priority") or "P2")
+        pst = PRIORITY_STYLES.get(prio, PRIORITY_STYLES["P2"])
+        locked = bool(task.get("locked"))
 
-    def set_language(self, lang: str) -> None:
-        self._lang = normalize_lang(lang)
-        self._render()
+        bg = "#FAF6F1" if done else COLORS["surface"]
+        border = "#C9BEB5" if done else COLORS["line"]
+        depth = "#E5D6C8" if done else pst["fg"]
+        self.setStyleSheet(
+            f"QFrame#CuteTaskCard {{ background: {bg}; border: 1.8px solid {border};"
+            f" border-left: 6px solid {pst['fg']}; border-bottom: 3px solid {depth}; border-radius: 13px; }}"
+            "QLabel { border: none; background: transparent; }"
+        )
+        self.setObjectName("CuteTaskCard")
 
-    def _on_complete(self) -> None:
-        self._check.setChecked(self._task.get("status") == "done")  # controller owns the state
-        self.complete_clicked.emit(self.task_id)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(11, 9, 11, 9)
+        outer.setSpacing(6)
 
-    def _on_lock(self) -> None:
-        self._lock_btn.setChecked(bool(self._task.get("locked")))
-        self.lock_clicked.emit(self.task_id)
+        # Row 1: Check + Title + Per-task Quick Actions at the Back
+        top = QHBoxLayout()
+        top.setSpacing(8)
 
-    def _render(self) -> None:
-        lang, t = self._lang, self._task
-        done = t.get("status") == "done"
-        locked = bool(t.get("locked"))
-        prio = t.get("priority") if t.get("priority") in PRIORITY_STYLES else "P2"
-        ps = PRIORITY_STYLES[prio]
-        risk = t.get("risk_flag") or "none"
+        check = QPushButton("✓" if done else "", self)
+        check.setFixedSize(24, 24)
+        check.setCursor(Qt.CursorShape.PointingHandCursor)
+        check.setStyleSheet(
+            f"QPushButton {{ background: {COLORS['brand'] if done else '#FFFFFF'}; color: #FFFFFF;"
+            f" border: 2px solid {COLORS['line']}; border-radius: 12px; font-weight: 900; font-size: 12px; padding: 0; }}"
+            f"QPushButton:hover {{ background: {COLORS['brand_soft'] if not done else COLORS['brand_hover']}; }}"
+        )
+        check.clicked.connect(lambda: self.complete_clicked.emit(self.task_id()))
+        top.addWidget(check, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        set_prop(self, "state", "done" if done else "open")
-        set_prop(self, "accent", "danger" if (risk in ("overdue", "conflict") and not done) else "")
-        stripe_col = COLORS["border"] if done else ps["fg"]
-        self._stripe.setStyleSheet(
-            f"background: {stripe_col}; border: none; border-top-left-radius: 15px; border-bottom-left-radius: 15px;"
+        # Priority cute pill
+        p_lbl = QLabel(prio, self)
+        style_pill(p_lbl, pst["text"], pst["bg"], bold=True, border=pst["border"])
+        top.addWidget(p_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        # Title
+        title_txt = str(task.get("title") or "")
+        if self._compact:
+            title_lbl = QLabel(title_txt, self)
+            title_lbl.setWordWrap(True)
+        else:
+            title_lbl = ElidedLabel(title_txt, "H3", self)
+        if done:
+            title_lbl.setStyleSheet(f"color: {COLORS['subtle']}; text-decoration: line-through; font-weight: 600;")
+        else:
+            title_lbl.setStyleSheet(f"color: {COLORS['ink']}; font-size: 13px; font-weight: 800;")
+        top.addWidget(title_lbl, 1)
+
+        # Per-Task Action Buttons RIGHT AT THE BACK OF EACH TASK (when open & not compact horizontal column)
+        if not done and not self._compact:
+            for lbl_key, bg_c, fg_c, sig in (
+                ("btn_early", COLORS["mint_soft"], COLORS["brand_text"], self.early_complete_clicked),
+                ("btn_tomorrow", COLORS["peach_soft"], COLORS["peach_text"], self.push_tomorrow_clicked),
+                ("btn_later", COLORS["sky_soft"], COLORS["sky_text"], self.push_later_clicked),
+            ):
+                b = QPushButton(_t(lbl_key, lang), self)
+                b.setCursor(Qt.CursorShape.PointingHandCursor)
+                b.setStyleSheet(
+                    f"QPushButton {{ background: {bg_c}; color: {fg_c}; border: 1.5px solid {COLORS['line']};"
+                    f" border-bottom: 2.5px solid {COLORS['line']}; border-radius: 9px; padding: 3px 8px; font-size: 11px; font-weight: 800; }}"
+                    f"QPushButton:hover {{ background: {COLORS['lemon_soft']}; }}"
+                )
+                b.clicked.connect(lambda _=False, s=sig: s.emit(self.task_id()))
+                top.addWidget(b, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        # Compact icons: lock, edit, delete (on Row 1 for vertical, on bottom row for compact horizontal)
+        lock_btn = make_icon_button(
+            "lock" if locked else "unlock",
+            _t("locked_badge", lang),
+            COLORS["brand"] if locked else COLORS["subtle"],
+            14,
+            self,
+        )
+        lock_btn.clicked.connect(lambda: self.lock_clicked.emit(self.task_id()))
+        edit_btn = make_icon_button("edit", _t("dlg_edit", lang), COLORS["muted"], 14, self)
+        edit_btn.clicked.connect(lambda: self.edit_clicked.emit(self.task()))
+        del_btn = make_icon_button("trash", _t("delete", lang), COLORS["coral"], 14, self)
+        del_btn.clicked.connect(self._confirm_delete)
+        if not self._compact:
+            top.addWidget(lock_btn)
+            top.addWidget(edit_btn)
+            top.addWidget(del_btn)
+        outer.addLayout(top)
+
+        # Row 2: Compact metadata chips (wraps cleanly in horizontal 3-column timetable!)
+        meta_wrap = QWidget(self)
+        meta_wrap.setObjectName("Transparent")
+        meta_row = FlowLayout(meta_wrap, h_spacing=5, v_spacing=4)
+        meta_row.setContentsMargins(32 if not self._compact else 4, 0, 0, 0)
+
+        tr = _time_range_text(task)
+        if tr:
+            chip = QLabel(f"🕒 {tr}", meta_wrap)
+            style_pill(chip, COLORS["sky_text"], COLORS["sky_soft"], bold=True, border="#C4DEFF")
+            meta_row.addWidget(chip)
+
+        dur = int(task.get("estimated_minutes") or 0)
+        if dur:
+            dchip = QLabel(format_minutes(dur, lang), meta_wrap)
+            style_pill(dchip, COLORS["muted"], COLORS["soft"], bold=False)
+            meta_row.addWidget(dchip)
+
+        dl = task.get("deadline")
+        if dl:
+            cd_text, _urgent = format_countdown(dl, lang)
+            if cd_text:
+                dl_chip = QLabel(cd_text, meta_wrap)
+                style_pill(dl_chip, COLORS["peach_text"], COLORS["peach_soft"], bold=True)
+                meta_row.addWidget(dl_chip)
+
+        risk = str(task.get("risk_flag") or "none")
+        if risk != "none" and risk in RISK_STYLES:
+            rst = RISK_STYLES[risk]
+            r_chip = QLabel(rst["label_en" if lang == "en" else "label_zh"], meta_wrap)
+            style_pill(r_chip, rst["fg"], rst["bg"], bold=True)
+            if task.get("risk_reason"):
+                r_chip.setToolTip(str(task["risk_reason"]))
+            meta_row.addWidget(r_chip)
+
+        if locked:
+            l_chip = QLabel(f"🔒 {_t('locked_badge', lang)}", meta_wrap)
+            style_pill(l_chip, COLORS["brand_text"], COLORS["brand_soft"], bold=True)
+            meta_row.addWidget(l_chip)
+
+        outer.addWidget(meta_wrap)
+
+        if self._compact:
+            act_wrap = QWidget(self)
+            act_wrap.setObjectName("Transparent")
+            act_row = FlowLayout(act_wrap, h_spacing=4, v_spacing=4)
+            act_row.setContentsMargins(4, 2, 0, 0)
+            if not done:
+                for lbl_key, bg_c, fg_c, sig in (
+                    ("btn_early", COLORS["mint_soft"], COLORS["brand_text"], self.early_complete_clicked),
+                    ("btn_tomorrow", COLORS["peach_soft"], COLORS["peach_text"], self.push_tomorrow_clicked),
+                    ("btn_later", COLORS["sky_soft"], COLORS["sky_text"], self.push_later_clicked),
+                ):
+                    b = QPushButton(_t(lbl_key, lang), act_wrap)
+                    b.setCursor(Qt.CursorShape.PointingHandCursor)
+                    b.setStyleSheet(
+                        f"QPushButton {{ background: {bg_c}; color: {fg_c}; border: 1.5px solid {COLORS['line']};"
+                        f" border-radius: 8px; padding: 2px 6px; font-size: 10.5px; font-weight: 800; }}"
+                        f"QPushButton:hover {{ background: {COLORS['lemon_soft']}; }}"
+                    )
+                    b.clicked.connect(lambda _=False, s=sig: s.emit(self.task_id()))
+                    act_row.addWidget(b)
+            act_row.addWidget(lock_btn)
+            act_row.addWidget(edit_btn)
+            act_row.addWidget(del_btn)
+            outer.addWidget(act_wrap)
+
+    def _confirm_delete(self) -> None:
+        box = QMessageBox(self)
+        box.setWindowTitle(_t("del_title", self._lang))
+        box.setText(_t("del_msg", self._lang, title=self._task.get("title", "")))
+        ok = box.addButton(_t("delete", self._lang), QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(_t("cancel", self._lang), QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is ok:
+            self.delete_clicked.emit(self.task_id())
+
+
+# ---------------------------------------------------------------------------
+# Small Calendar Day Cell (Sun -> Sat)
+# ---------------------------------------------------------------------------
+class _MiniDayCell(QFrame):
+    clicked = Signal(object)  # datetime.date
+
+    def __init__(
+        self,
+        day: date,
+        *,
+        is_today: bool,
+        is_selected: bool,
+        task_priorities: list[str],
+        lang: str,
+        horizontal: bool,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.day = day
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        if horizontal:
+            self.setMinimumHeight(64)
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        else:
+            self.setFixedHeight(66)
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        if is_selected:
+            bg = COLORS["lemon_soft"]
+            border = COLORS["line"]
+            depth = COLORS["line"]
+            bw = 2
+            db = 4
+        elif is_today:
+            bg = COLORS["brand_soft"]
+            border = COLORS["brand"]
+            depth = COLORS["brand"]
+            bw = 2
+            db = 3
+        else:
+            bg = COLORS["surface"]
+            border = "#D8C8BC"
+            depth = "#E5D6C8"
+            bw = 1.5
+            db = 2.5
+
+        self.setStyleSheet(
+            f"QFrame#MiniDay {{ background: {bg}; border: {bw}px solid {border};"
+            f" border-bottom: {db}px solid {depth}; border-radius: 13px; }}"
+            f"QFrame#MiniDay:hover {{ background: {COLORS['soft'] if not is_selected else COLORS['lemon_soft']}; border-color: {COLORS['line']}; }}"
+            "QLabel { border: none; background: transparent; }"
+        )
+        self.setObjectName("MiniDay")
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(9, 6, 9, 6)
+        lay.setSpacing(2)
+
+        top = QHBoxLayout()
+        top.setSpacing(4)
+        wk = QLabel(_weekday_label(day, lang), self)
+        wk.setStyleSheet(f"color: {COLORS['ink'] if is_selected else COLORS['muted']}; font-size: 11px; font-weight: 800;")
+        top.addWidget(wk)
+        top.addStretch(1)
+        if is_today:
+            tg = QLabel(_t("today_tag", lang), self)
+            style_pill(tg, "#FFFFFF", COLORS["brand"], bold=True)
+            tg.setStyleSheet(
+                f"QLabel {{ color: #FFFFFF; background: {COLORS['brand']}; border-radius: 7px;"
+                " padding: 1px 5px; font-size: 9.5px; font-weight: 800; }"
+            )
+            top.addWidget(tg)
+        lay.addLayout(top)
+
+        bot = QHBoxLayout()
+        bot.setSpacing(5)
+        num = QLabel(str(day.day), self)
+        num.setStyleSheet(f"color: {COLORS['ink']}; font-size: 18px; font-weight: 900;")
+        bot.addWidget(num)
+        bot.addStretch(1)
+
+        # Cute colored dots representing tasks on this day
+        if task_priorities:
+            dot_box = QHBoxLayout()
+            dot_box.setSpacing(3)
+            for p in task_priorities[:4]:
+                dot = QLabel(self)
+                dot.setFixedSize(7, 7)
+                c = PRIORITY_STYLES.get(p, PRIORITY_STYLES["P2"])["fg"]
+                dot.setStyleSheet(f"background: {c}; border-radius: 3.5px;")
+                dot_box.addWidget(dot)
+            if len(task_priorities) > 4:
+                more = QLabel(f"+{len(task_priorities)-4}", self)
+                more.setStyleSheet(f"color: {COLORS['muted']}; font-size: 10px; font-weight: 800;")
+                dot_box.addWidget(more)
+            bot.addLayout(dot_box)
+        lay.addLayout(bot)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.day)
+        super().mouseReleaseEvent(event)
+
+
+# ---------------------------------------------------------------------------
+# Clickable Blank Time-Slot Band inside the Giant Center Day Cell
+# ---------------------------------------------------------------------------
+class _ClickableSlotZone(QFrame):
+    """A time-segmented timetable lane whose blank space creates a new task at that slot."""
+
+    blank_clicked = Signal(int)  # default start hour
+
+    def __init__(
+        self,
+        *,
+        title: str,
+        time_range: str,
+        accent: str,
+        soft_bg: str,
+        default_hour: int,
+        empty_hint: str,
+        horizontal: bool,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._default_hour = default_hour
+        self._horizontal = horizontal
+        self.setObjectName("SlotZone")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet(
+            f"QFrame#SlotZone {{ background: rgba(255, 255, 255, 0.88); border: 1.5px dashed #D6C4B4;"
+            f" border-radius: 14px; }}"
+            f"QFrame#SlotZone:hover {{ background: {soft_bg}; border: 1.8px solid {accent}; }}"
+            "QLabel { border: none; background: transparent; }"
         )
 
-        self._check.setChecked(done)
-        self._check.setIcon(make_icon("check", "#FFFFFF", 12) if done else make_icon("check", "#00000000", 12))
-        self._check.setToolTip(_t("reopen" if done else "complete", lang))
+        self.root = QVBoxLayout(self)
+        self.root.setContentsMargins(12, 10, 12, 10)
+        self.root.setSpacing(8)
 
-        self._priority.setText(prio)
-        style_pill(self._priority, ps["fg"] if not done else COLORS["subtle"], ps["bg"] if not done else COLORS["canvas"])
-        self._priority.setToolTip(_priority_label(prio, lang))
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        dot = QLabel(self)
+        dot.setFixedSize(10, 10)
+        dot.setStyleSheet(f"background: {accent}; border: 1.5px solid {COLORS['line']}; border-radius: 5px;")
+        lbl = QLabel(title, self)
+        lbl.setStyleSheet(f"color: {COLORS['ink']}; font-size: 13px; font-weight: 900;")
+        rng = QLabel(time_range, self)
+        rng.setStyleSheet(f"color: {COLORS['muted']}; font-size: 11px; font-weight: 700;")
+        head.addWidget(dot)
+        head.addWidget(lbl)
+        head.addWidget(rng)
+        head.addStretch(1)
+        plus = QLabel("＋", self)
+        plus.setStyleSheet(f"color: {accent}; font-size: 15px; font-weight: 900;")
+        head.addWidget(plus)
+        self.root.addLayout(head)
 
-        self._title.setText(str(t.get("title") or ""))
-        font = QFont(self._title.font())
-        font.setStrikeOut(done)
-        self._title.setFont(font)
-        self._title.setStyleSheet(f"color: {COLORS['subtle']};" if done else "")
+        self.cards_lay = QVBoxLayout()
+        self.cards_lay.setSpacing(7)
+        self.root.addLayout(self.cards_lay)
 
-        notes = str(t.get("notes") or "").strip()
-        self._notes.set_full_text(notes)
-        self._notes.setVisible(bool(notes))
+        self._hint = QLabel(empty_hint, self)
+        self._hint.setWordWrap(True)
+        self._hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._hint.setStyleSheet(
+            f"color: {COLORS['subtle']}; font-size: 11.5px; font-weight: 700; padding: 10px 6px;"
+        )
+        self.root.addWidget(self._hint)
+        if horizontal:
+            self.root.addStretch(1)
 
-        self._lock_btn.setChecked(locked)
-        self._lock_btn.setIcon(make_icon("lock" if locked else "unlock", COLORS["brand"] if locked else COLORS["subtle"], 16))
-        self._lock_btn.setToolTip(_t("unlock" if locked else "lock", lang))
-        self._focus_btn.setToolTip(_t("focus", lang))
-        self._edit_btn.setToolTip(_t("edit", lang))
-        self._delete_btn.setToolTip(_t("delete", lang))
-        self._lock_btn.setVisible(not done)
-        self._focus_btn.setVisible(not done)
+    def add_card(self, card: QWidget) -> None:
+        self._hint.setStyleSheet(
+            f"color: {COLORS['subtle']}; font-size: 10.5px; font-weight: 700; padding: 3px 4px;"
+        )
+        self.cards_lay.addWidget(card)
 
-        clear_layout(self._chips)
-        host = self._chips.parentWidget()
-
-        def chip(icon: str, text: str, tone: str = "plain", tip: str = "") -> None:
-            c = IconChip(icon, text, tone, host)
-            if tip:
-                c.setToolTip(tip)
-            self._chips.addWidget(c)
-
-        status = t.get("status")
-        if status == "in_progress":
-            chip("play", _t("in_progress", lang), "info")
-        elif status == "deferred":
-            chip("moon", _t("deferred", lang), "slate")
-        if t.get("deadline") or not done:
-            text, urgency = format_countdown(t.get("deadline"), lang)
-            tone = {"overdue": "danger", "urgent": "warning"}.get(urgency, "plain")
-            chip("clock", text, "plain" if done else tone)
-        if t.get("scheduled_start"):
-            chip("calendar", format_window(t.get("scheduled_start"), t.get("scheduled_end"), lang))
-        if t.get("estimated_minutes"):
-            chip("wave", format_minutes(t.get("estimated_minutes"), lang))
-        energy = t.get("energy_required")
-        if energy in _ENERGIES:
-            chip("bolt" if energy == "high" else ("leaf" if energy == "low" else "battery"), _t(f"energy_{energy}", lang))
-        if t.get("category"):
-            chip("", _category_label(str(t.get("category")), lang))
-        if locked:
-            chip("lock", _t("locked_chip", lang), "brand")
-        if risk != "none" and risk in RISK_STYLES and not done:
-            rs = RISK_STYLES[risk]
-            chip("flag", rs["label_en"] if lang == "en" else rs["label_zh"],
-                 "warning" if risk == "tight" else "danger", str(t.get("risk_reason") or ""))
-        self._chips.parentWidget().updateGeometry()
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            # Only trigger when clicking blank zone (not bubbling from an interactive child button)
+            child = self.childAt(event.position().toPoint())
+            if child is None or child is self._hint or isinstance(child, QLabel):
+                self.blank_clicked.emit(self._default_hour)
+        super().mouseReleaseEvent(event)
 
 
 # ---------------------------------------------------------------------------
-# Task list page
+# Giant Center Notebook Frame (subtle dot-grid paper inside crisp 2px ink border)
 # ---------------------------------------------------------------------------
-class _SegmentedControl(QFrame):
-    changed = Signal(str)
-
-    def __init__(self, keys: list[str], current: str, parent: QWidget | None = None):
+class _NotebookCenterCard(QFrame):
+    def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setObjectName("SegGroup")
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(3, 3, 3, 3)
-        lay.setSpacing(2)
-        self._group = QButtonGroup(self)
-        self._btns: dict[str, QPushButton] = {}
-        for key in keys:
-            btn = make_button("", "SegTab")
-            btn.setCheckable(True)
-            btn.setChecked(key == current)
-            btn.clicked.connect(lambda _=False, k=key: self.changed.emit(k))
-            self._group.addButton(btn)
-            self._btns[key] = btn
-            lay.addWidget(btn)
+        self.setObjectName("NotebookCenter")
+        self.setStyleSheet(
+            f"QFrame#NotebookCenter {{ background: transparent; border: 2.2px solid {COLORS['line']};"
+            f" border-bottom: 5px solid {COLORS['line']}; border-radius: 20px; }}"
+        )
 
-    def set_labels(self, labels: dict[str, str]) -> None:
-        for key, text in labels.items():
-            if key in self._btns:
-                self._btns[key].setText(text)
-
-    def set_current(self, key: str) -> None:
-        if key in self._btns:
-            self._btns[key].setChecked(True)
-
-    def current(self) -> str:
-        return next((k for k, b in self._btns.items() if b.isChecked()), "")
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        inner = QRectF(self.rect()).adjusted(2, 2, -2, -5)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#FFFDF9"))
+        p.drawRoundedRect(inner, 18, 18)
+        paint_dot_grid(p, inner.adjusted(8, 8, -8, -8), spacing=20.0, color="#EFE2D2", radius=1.15)
+        p.end()
+        super().paintEvent(event)
 
 
-class TaskListPage(QWidget):
+# ---------------------------------------------------------------------------
+# Main Page 1: TaskListPage (Week Calendar + Giant Center Timetable + 2D AI-chan)
+# ---------------------------------------------------------------------------
+class TaskListPage(PaperCanvas):
     pet_patted = Signal()
     pet_action_clicked = Signal(dict)
     quick_signal_triggered = Signal(str, dict)
     task_complete_clicked = Signal(str)
+    task_early_complete_clicked = Signal(str)
+    task_push_tomorrow_clicked = Signal(str)
+    task_push_later_clicked = Signal(str)
     task_lock_clicked = Signal(str)
     task_create_requested = Signal(dict)
     task_edit_requested = Signal(str, dict)
     task_delete_requested = Signal(str)
     task_focus_requested = Signal(str)
     open_onboarding_requested = Signal()
+    open_settings_requested = Signal()
+    timetable_orientation_toggled = Signal(str)
     filter_changed = Signal(str, str)
 
-    def __init__(self, lang: str = "zh", parent: QWidget | None = None):
-        super().__init__(parent)
-        self.setObjectName("Canvas")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+    def __init__(self, lang: str = "zh", parent: QWidget | None = None) -> None:
+        super().__init__(parent, spacing=24.0, fill=COLORS["paper"])
+        ensure_styled(self)
         self._lang = normalize_lang(lang)
         self._tasks: list[dict] = []
         self._pet: dict = {}
-        self._sort = "priority"
-        self._status = "all"
-        self._cards: list[TaskCardWidget] = []
+        self._energy_mode = "normal"
+        self._late_minutes = 45
+        self._status_filter = "all"
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(28, 22, 28, 12)
-        root.setSpacing(14)
+        self._week_start = "sunday"
+        self._cal_orient = "vertical"
+        self._tt_orient = "vertical"
+        self._selected_date: date = now_local().date()
 
-        header = QHBoxLayout()
-        header.setSpacing(10)
-        titles = QVBoxLayout()
-        titles.setSpacing(2)
-        self._title = make_label("", "Display")
-        self._subtitle = make_label("", "Muted")
-        titles.addWidget(self._title)
-        titles.addWidget(self._subtitle)
-        header.addLayout(titles, 1)
-        self._intake_btn = make_button("", "GhostButton", icon="sparkle", icon_color=COLORS["brand"])
-        self._intake_btn.clicked.connect(self.open_onboarding_requested)
-        self._new_btn = make_button("", "PrimaryButton", icon="plus")
-        self._new_btn.clicked.connect(self._on_new_task)
-        header.addWidget(self._intake_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-        header.addWidget(self._new_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-        root.addLayout(header)
+        self._root = QVBoxLayout(self)
+        self._root.setContentsMargins(16, 12, 16, 14)
+        self._root.setSpacing(10)
 
-        self.banner = PetCompanionBanner(self._lang, self)
-        self.banner.pet_patted.connect(self.pet_patted)
-        self.banner.suggested_action_clicked.connect(self.pet_action_clicked)
-        root.addWidget(self.banner)
+        self._busy = BusyIndicator(self, height=3)
+        self._root.addWidget(self._busy)
 
-        self.quick_bar = QuickDisruptionBar(self._lang, self)
-        self.quick_bar.signal_triggered.connect(self.quick_signal_triggered)
-        root.addWidget(self.quick_bar)
+        self._shell_host = QWidget(self)
+        self._shell_host.setObjectName("Transparent")
+        self._shell_lay = QVBoxLayout(self._shell_host)
+        self._shell_lay.setContentsMargins(0, 0, 0, 0)
+        self._shell_lay.setSpacing(12)
+        self._root.addWidget(self._shell_host, 1)
 
-        toolbar = QHBoxLayout()
-        toolbar.setSpacing(10)
-        self._section = make_label("", "H2")
-        self._count = make_badge("0", "neutral")
-        toolbar.addWidget(self._section)
-        toolbar.addWidget(self._count)
-        toolbar.addStretch(1)
-        self._sort_seg = _SegmentedControl(["priority", "deadline", "scheduled"], self._sort, self)
-        self._sort_seg.changed.connect(self._on_sort)
-        self._status_seg = _SegmentedControl(["all", "open", "done"], self._status, self)
-        self._status_seg.changed.connect(self._on_status)
-        toolbar.addWidget(self._sort_seg)
-        toolbar.addWidget(self._status_seg)
-        root.addLayout(toolbar)
+        self._build_layout_shell()
+        self._refresh_all()
 
-        self._busy = BusyIndicator(self)
-        root.addWidget(self._busy)
+    # ------------------------------------------------------------------ Public API
+    def selected_date(self) -> date:
+        return self._selected_date
 
-        self._scroll = QScrollArea(self)
-        self._scroll.setWidgetResizable(True)
-        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        content = QWidget()
-        content.setObjectName("ScrollContent")
-        self._list = QVBoxLayout(content)
-        self._list.setContentsMargins(4, 2, 8, 16)
-        self._list.setSpacing(10)
-        self._scroll.setWidget(content)
-        root.addWidget(self._scroll, 1)
+    def select_date(self, target: date) -> None:
+        self._selected_date = target
+        self._render_week_strip()
+        self._render_center_timetable()
 
-        self._retranslate()
-        self._rebuild()
-
-    # ------------------------------------------------------------ public
     def set_tasks(self, tasks: list[dict]) -> None:
-        self._tasks = [dict(t) for t in (tasks or [])]
-        self._rebuild()
-        self._update_header()
+        self._tasks = list(tasks or [])
+        self._render_week_strip()
+        self._render_center_timetable()
 
     def set_pet(self, pet: dict) -> None:
         self._pet = dict(pet or {})
-        self.banner.update_pet(self._pet, self._lang)
+        self._render_companion_panel()
 
     def set_energy_mode(self, mode: str) -> None:
-        self.quick_bar.set_energy_mode(mode)
+        self._energy_mode = str(mode or "normal")
+        self._sync_status_buttons()
 
-    def set_filters(self, sort_by: str, status_filter: str) -> None:
-        """Silently sync the segmented filters (no ``filter_changed`` emission)."""
-        self._sort, self._status = sort_by, status_filter
-        self._sort_seg.set_current(sort_by)
-        self._status_seg.set_current(status_filter)
+    def set_preferences(self, prefs: dict) -> None:
+        ws = str(prefs.get("week_start") or "sunday")
+        co = str(prefs.get("calendar_orientation") or "vertical")
+        to = str(prefs.get("timetable_orientation") or "vertical")
+        need_rebuild = (co != self._cal_orient)
+        self._week_start = ws if ws in ("sunday", "monday") else "sunday"
+        self._cal_orient = co if co in ("vertical", "horizontal") else "vertical"
+        self._tt_orient = to if to in ("vertical", "horizontal") else "vertical"
+        if need_rebuild:
+            self._build_layout_shell()
+        self._refresh_all()
+
+    def set_filters(self, _sort_by: str, status_filter: str) -> None:
+        self._status_filter = status_filter
+        self._render_center_timetable()
 
     def set_language(self, lang: str) -> None:
         self._lang = normalize_lang(lang)
-        self.banner.update_pet(self._pet, self._lang)
-        self.quick_bar.set_language(self._lang)
-        self._retranslate()
-        self._rebuild()
+        self._refresh_all()
 
     def set_busy(self, busy: bool) -> None:
-        self._busy.set_running(bool(busy))
-        self.quick_bar.setEnabled(not busy)
-        self._new_btn.setEnabled(not busy)
+        self._busy.set_running(busy)
 
-    # ----------------------------------------------------------- private
-    def _on_sort(self, key: str) -> None:
-        self._sort = key
-        self.filter_changed.emit(self._sort, self._status)
+    # ------------------------------------------------------------------ Adaptive Shell
+    def _build_layout_shell(self) -> None:
+        clear_layout(self._shell_lay)
 
-    def _on_status(self, key: str) -> None:
-        self._status = key
-        self.filter_changed.emit(self._sort, self._status)
+        # 1. Week strip container (left vertical OR top horizontal)
+        self._week_frame = QFrame(self._shell_host)
+        self._week_frame.setObjectName("WeekStrip")
+        self._week_frame.setStyleSheet(
+            f"QFrame#WeekStrip {{ background: rgba(255, 244, 230, 0.72); border: 2px solid {COLORS['line']};"
+            f" border-bottom: 4px solid {COLORS['depth']}; border-radius: 18px; }}"
+            "QLabel { border: none; background: transparent; }"
+        )
+        wf_lay = QVBoxLayout(self._week_frame)
+        wf_lay.setContentsMargins(10, 10, 10, 10)
+        wf_lay.setSpacing(8)
 
-    def _on_new_task(self) -> None:
-        dlg = TaskDialog(None, self._lang, self.window())
+        # Week header nav
+        wnav = QHBoxLayout()
+        wnav.setSpacing(4)
+        self._prev_wk_btn = make_icon_button("chevron_left", "Prev week", COLORS["ink"], 14, self._week_frame)
+        self._prev_wk_btn.clicked.connect(lambda: self._shift_week(-7))
+        self._wk_title = QLabel("", self._week_frame)
+        self._wk_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._wk_title.setStyleSheet(f"color: {COLORS['ink']}; font-size: 11.5px; font-weight: 900;")
+        self._next_wk_btn = make_icon_button("chevron_right", "Next week", COLORS["ink"], 14, self._week_frame)
+        self._next_wk_btn.clicked.connect(lambda: self._shift_week(7))
+        wnav.addWidget(self._prev_wk_btn)
+        wnav.addWidget(self._wk_title, 1)
+        wnav.addWidget(self._next_wk_btn)
+        wf_lay.addLayout(wnav)
+
+        self._today_jump_btn = QPushButton("", self._week_frame)
+        self._today_jump_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._today_jump_btn.setStyleSheet(
+            f"QPushButton {{ background: {COLORS['brand_soft']}; color: {COLORS['brand_text']};"
+            f" border: 1.5px solid {COLORS['line']}; border-radius: 9px; padding: 3px 8px; font-size: 11px; font-weight: 800; }}"
+            f"QPushButton:hover {{ background: {COLORS['lemon_soft']}; }}"
+        )
+        self._today_jump_btn.clicked.connect(lambda: self.select_date(now_local().date()))
+        wf_lay.addWidget(self._today_jump_btn)
+
+        self._days_host = QWidget(self._week_frame)
+        self._days_host.setObjectName("Transparent")
+        if self._cal_orient == "horizontal":
+            self._days_lay: QHBoxLayout | QVBoxLayout = QHBoxLayout(self._days_host)
+            self._days_lay.setSpacing(8)
+            self._week_frame.setMinimumWidth(0)
+            self._week_frame.setMaximumWidth(16777215)
+            self._week_frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        else:
+            self._days_lay = QVBoxLayout(self._days_host)
+            self._days_lay.setSpacing(6)
+            self._week_frame.setFixedWidth(154)
+            self._week_frame.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+        self._days_lay.setContentsMargins(0, 0, 0, 0)
+        wf_lay.addWidget(self._days_host, 1)
+
+        # 2. Giant Center Focal Day Timetable Card
+        self._center_card = _NotebookCenterCard(self._shell_host)
+        self._center_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        cc_lay = QVBoxLayout(self._center_card)
+        cc_lay.setContentsMargins(18, 15, 18, 16)
+        cc_lay.setSpacing(10)
+
+        # Center Header
+        ch = QHBoxLayout()
+        ch.setSpacing(8)
+        self._center_date_lbl = QLabel("", self._center_card)
+        self._center_date_lbl.setStyleSheet(f"color: {COLORS['ink']}; font-size: 20px; font-weight: 900;")
+        self._center_today_pill = make_badge("", "solid")
+        ch.addWidget(self._center_date_lbl)
+        ch.addWidget(self._center_today_pill)
+        ch.addStretch(1)
+
+        # Inline Vertical / Horizontal Timetable toggle
+        self._tt_toggle_btn = make_button("", "ChipButton", icon="calendar", icon_size=14)
+        self._tt_toggle_btn.clicked.connect(self._toggle_timetable_orientation)
+        ch.addWidget(self._tt_toggle_btn)
+
+        # Filter pills (All / Open / Done)
+        self._filter_btns: dict[str, QPushButton] = {}
+        for fk in ("all", "open", "done"):
+            fb = QPushButton("", self._center_card)
+            fb.setCheckable(True)
+            fb.setCursor(Qt.CursorShape.PointingHandCursor)
+            fb.clicked.connect(lambda _=False, k=fk: self._set_status_filter(k))
+            self._filter_btns[fk] = fb
+            ch.addWidget(fb)
+
+        self._quick_import_btn = make_button("", "SecondaryButton", icon="sparkle", icon_size=14)
+        self._quick_import_btn.clicked.connect(self.open_onboarding_requested.emit)
+        self._add_btn = make_button("", "PrimaryButton", icon="plus", icon_size=14)
+        self._add_btn.clicked.connect(lambda: self._open_create_dialog(None))
+        ch.addWidget(self._quick_import_btn)
+        ch.addWidget(self._add_btn)
+        cc_lay.addLayout(ch)
+
+        # Scrollable Timetable Body
+        self._tt_scroll = QScrollArea(self._center_card)
+        self._tt_scroll.setWidgetResizable(True)
+        self._tt_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._tt_scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        self._tt_body = QWidget()
+        self._tt_body.setObjectName("Transparent")
+        self._tt_body.setStyleSheet("background: transparent;")
+        self._tt_body_lay = QVBoxLayout(self._tt_body)
+        self._tt_body_lay.setContentsMargins(2, 2, 6, 6)
+        self._tt_body_lay.setSpacing(10)
+        self._tt_scroll.setWidget(self._tt_body)
+        cc_lay.addWidget(self._tt_scroll, 1)
+
+        # 3. Right Column: Cute 2D AI-chan Companion + SUPER PROMINENT Status Buttons
+        self._right_col = QWidget(self._shell_host)
+        self._right_col.setObjectName("Transparent")
+        self._right_col.setFixedWidth(258)
+        rc_lay = QVBoxLayout(self._right_col)
+        rc_lay.setContentsMargins(0, 0, 0, 0)
+        rc_lay.setSpacing(12)
+
+        # Top Companion Card
+        self._pet_card = QFrame(self._right_col)
+        self._pet_card.setObjectName("PetStageCard")
+        self._pet_card.setStyleSheet(
+            f"QFrame#PetStageCard {{ background: {COLORS['surface']}; border: 2px solid {COLORS['line']};"
+            f" border-bottom: 4px solid {COLORS['depth']}; border-radius: 18px; }}"
+            "QLabel { border: none; background: transparent; }"
+        )
+        pc_lay = QVBoxLayout(self._pet_card)
+        pc_lay.setContentsMargins(12, 10, 12, 12)
+        pc_lay.setSpacing(6)
+
+        pet_top = QHBoxLayout()
+        self._pet_name_lbl = QLabel("", self._pet_card)
+        self._pet_name_lbl.setStyleSheet(f"color: {COLORS['ink']}; font-size: 12.5px; font-weight: 900;")
+        self._switch_avatar_btn = QPushButton("", self._pet_card)
+        self._switch_avatar_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._switch_avatar_btn.setStyleSheet(
+            f"QPushButton {{ background: {COLORS['soft']}; color: {COLORS['ink']}; border: 1.5px solid {COLORS['line']};"
+            f" border-radius: 9px; padding: 2px 8px; font-size: 10.5px; font-weight: 800; }}"
+            f"QPushButton:hover {{ background: {COLORS['lemon_soft']}; }}"
+        )
+        self._switch_avatar_btn.clicked.connect(self.open_settings_requested.emit)
+        pet_top.addWidget(self._pet_name_lbl, 1)
+        pet_top.addWidget(self._switch_avatar_btn)
+        pc_lay.addLayout(pet_top)
+
+        self._pet_widget = MotePetWidget("stage", self._pet_card)
+        self._pet_widget.setFixedSize(196, 196)
+        self._pet_widget.clicked.connect(self.pet_patted.emit)
+        pc_lay.addWidget(self._pet_widget, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        # Comic speech bubble
+        self._speech = QFrame(self._pet_card)
+        self._speech.setStyleSheet(
+            f"QFrame {{ background: {COLORS['soft']}; border: 1.5px solid {COLORS['line']}; border-radius: 12px; }}"
+            "QLabel { border: none; background: transparent; }"
+        )
+        sp_lay = QVBoxLayout(self._speech)
+        sp_lay.setContentsMargins(10, 8, 10, 8)
+        sp_lay.setSpacing(4)
+        self._whisper_lbl = QLabel("", self._speech)
+        self._whisper_lbl.setWordWrap(True)
+        self._whisper_lbl.setStyleSheet(f"color: {COLORS['ink']}; font-size: 11.5px; font-weight: 700; line-height: 1.35;")
+        sp_lay.addWidget(self._whisper_lbl)
+
+        stat_row = QHBoxLayout()
+        stat_row.setSpacing(5)
+        self._lvl_badge = make_badge("Lv.1", "mint")
+        self._mood_badge = make_badge("", "peach")
+        self._stats_lbl = QLabel("", self._speech)
+        self._stats_lbl.setStyleSheet(f"color: {COLORS['muted']}; font-size: 10.5px; font-weight: 700;")
+        stat_row.addWidget(self._lvl_badge)
+        stat_row.addWidget(self._mood_badge)
+        stat_row.addStretch(1)
+        stat_row.addWidget(self._stats_lbl)
+        sp_lay.addLayout(stat_row)
+        pc_lay.addWidget(self._speech)
+
+        self._pet_cta_btn = make_button("", "SecondaryButton", icon="play", icon_size=14)
+        self._pet_cta_btn.clicked.connect(self._on_pet_cta)
+        pc_lay.addWidget(self._pet_cta_btn)
+
+        rc_lay.addWidget(self._pet_card)
+
+        # Bottom SUPER PROMINENT Status Buttons Card
+        self._status_card = QFrame(self._right_col)
+        self._status_card.setObjectName("ProminentStatusCard")
+        self._status_card.setStyleSheet(
+            f"QFrame#ProminentStatusCard {{ background: {COLORS['surface']}; border: 2px solid {COLORS['line']};"
+            f" border-bottom: 4px solid {COLORS['line']}; border-radius: 18px; }}"
+            "QLabel { border: none; background: transparent; }"
+        )
+        sc_lay = QVBoxLayout(self._status_card)
+        sc_lay.setContentsMargins(12, 12, 12, 12)
+        sc_lay.setSpacing(8)
+
+        self._status_head = QLabel("", self._status_card)
+        self._status_head.setStyleSheet(f"color: {COLORS['ink']}; font-size: 13.5px; font-weight: 900;")
+        self._status_sub = QLabel("", self._status_card)
+        self._status_sub.setStyleSheet(f"color: {COLORS['muted']}; font-size: 11px; font-weight: 700;")
+        sc_lay.addWidget(self._status_head)
+        sc_lay.addWidget(self._status_sub)
+
+        # Big Prominent Button 1: 晚了 45 分钟 (+ minute picker)
+        late_row = QHBoxLayout()
+        late_row.setSpacing(5)
+        self._late_btn = QPushButton("", self._status_card)
+        self._late_btn.setFixedHeight(48)
+        self._late_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._late_btn.setIcon(make_icon("clock", "#FFFFFF", 18))
+        self._late_btn.setIconSize(QSize(18, 18))
+        self._late_btn.setStyleSheet(
+            f"QPushButton {{ background: {COLORS['late']}; color: #FFFFFF; border: 2px solid {COLORS['line']};"
+            f" border-bottom: 4px solid {COLORS['line']}; border-radius: 13px; font-size: 14px; font-weight: 900; padding: 0 10px; }}"
+            f"QPushButton:hover {{ background: {COLORS['late_hover']}; }}"
+        )
+        self._late_btn.clicked.connect(
+            lambda: self.quick_signal_triggered.emit("running_late", {"minutes_delta": self._late_minutes})
+        )
+        self._late_menu_btn = QPushButton("▾", self._status_card)
+        self._late_menu_btn.setFixedSize(34, 48)
+        self._late_menu_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._late_menu_btn.setStyleSheet(
+            f"QPushButton {{ background: {COLORS['late_soft']}; color: {COLORS['ink']}; border: 2px solid {COLORS['line']};"
+            f" border-bottom: 4px solid {COLORS['line']}; border-radius: 12px; font-size: 14px; font-weight: 900; }}"
+            f"QPushButton:hover {{ background: {COLORS['lemon_soft']}; }}"
+        )
+        self._late_menu_btn.clicked.connect(self._show_late_menu)
+        late_row.addWidget(self._late_btn, 1)
+        late_row.addWidget(self._late_menu_btn)
+        sc_lay.addLayout(late_row)
+
+        # Big Prominent Button 2: 有点累了
+        self._tired_btn = QPushButton("", self._status_card)
+        self._tired_btn.setFixedHeight(48)
+        self._tired_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._tired_btn.setIcon(make_icon("moon", "#FFFFFF", 18))
+        self._tired_btn.setIconSize(QSize(18, 18))
+        self._tired_btn.clicked.connect(lambda: self.quick_signal_triggered.emit("low_energy", {}))
+        sc_lay.addWidget(self._tired_btn)
+
+        # Big Prominent Button 3: 紧急插入
+        self._urgent_btn = QPushButton("", self._status_card)
+        self._urgent_btn.setFixedHeight(46)
+        self._urgent_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._urgent_btn.setIcon(make_icon("bolt", "#FFFFFF", 18))
+        self._urgent_btn.setIconSize(QSize(18, 18))
+        self._urgent_btn.setStyleSheet(
+            f"QPushButton {{ background: {COLORS['coral']}; color: #FFFFFF; border: 2px solid {COLORS['line']};"
+            f" border-bottom: 4px solid {COLORS['line']}; border-radius: 13px; font-size: 14px; font-weight: 900; }}"
+            f"QPushButton:hover {{ background: {COLORS['coral_hover']}; }}"
+        )
+        self._urgent_btn.clicked.connect(self._open_urgent_dialog)
+        sc_lay.addWidget(self._urgent_btn)
+
+        rc_lay.addWidget(self._status_card)
+        rc_lay.addStretch(1)
+
+        # Assemble according to calendar_orientation
+        if self._cal_orient == "horizontal":
+            self._shell_lay.addWidget(self._week_frame)
+            bottom_row = QHBoxLayout()
+            bottom_row.setSpacing(12)
+            bottom_row.addWidget(self._center_card, 1)
+            bottom_row.addWidget(self._right_col)
+            self._shell_lay.addLayout(bottom_row, 1)
+        else:
+            main_row = QHBoxLayout()
+            main_row.setSpacing(12)
+            main_row.addWidget(self._week_frame)
+            main_row.addWidget(self._center_card, 1)
+            main_row.addWidget(self._right_col)
+            self._shell_lay.addLayout(main_row, 1)
+
+    # ------------------------------------------------------------------ Rendering
+    def _refresh_all(self) -> None:
+        self._render_week_strip()
+        self._render_center_timetable()
+        self._render_companion_panel()
+        self._sync_status_buttons()
+
+    def _week_days(self) -> list[date]:
+        d = self._selected_date
+        if self._week_start == "sunday":
+            offset = (d.weekday() + 1) % 7  # Sun=0..Sat=6
+        else:
+            offset = d.weekday()  # Mon=0..Sun=6
+        start = d - timedelta(days=offset)
+        return [start + timedelta(days=i) for i in range(7)]
+
+    def _shift_week(self, delta_days: int) -> None:
+        self._selected_date = self._selected_date + timedelta(days=delta_days)
+        self._render_week_strip()
+        self._render_center_timetable()
+
+    def _render_week_strip(self) -> None:
+        lang = self._lang
+        today = now_local().date()
+        days = self._week_days()
+        mid = days[3]
+        week_num = (mid.day - 1) // 7 + 1
+        self._wk_title.setText(
+            _t("week_fmt", lang, m=mid.month, mon=_MONTH_EN[mid.month], w=week_num)
+        )
+        self._today_jump_btn.setText(_t("back_today", lang))
+        self._today_jump_btn.setVisible(self._selected_date != today)
+
+        # Bucket open task priorities per day
+        by_day: dict[date, list[str]] = {}
+        for t in self._tasks:
+            if t.get("status") == "done":
+                continue
+            td = _task_day(t, today)
+            by_day.setdefault(td, []).append(str(t.get("priority") or "P2"))
+
+        clear_layout(self._days_lay)
+        horiz = self._cal_orient == "horizontal"
+        for day in days:
+            cell = _MiniDayCell(
+                day,
+                is_today=(day == today),
+                is_selected=(day == self._selected_date),
+                task_priorities=by_day.get(day, []),
+                lang=lang,
+                horizontal=horiz,
+                parent=self._days_host,
+            )
+            cell.clicked.connect(self.select_date)
+            self._days_lay.addWidget(cell)
+        if not horiz:
+            self._days_lay.addStretch(1)
+
+    def _render_center_timetable(self) -> None:
+        lang = self._lang
+        today = now_local().date()
+        sel = self._selected_date
+        if lang == "en":
+            date_txt = f"{_MONTH_EN[sel.month]} {sel.day} · {_weekday_label(sel, lang)}"
+        else:
+            date_txt = f"{sel.month}月{sel.day}日 · {_weekday_label(sel, lang)}"
+        self._center_date_lbl.setText(date_txt)
+        set_badge(self._center_today_pill, _t("today_tag", lang), "solid")
+        self._center_today_pill.setVisible(sel == today)
+
+        self._tt_toggle_btn.setText(_t("tt_horizontal" if self._tt_orient == "vertical" else "tt_vertical", lang))
+        self._quick_import_btn.setText(_t("quick_import", lang))
+        self._add_btn.setText(_t("add_task", lang))
+
+        for fk, fb in self._filter_btns.items():
+            on = fk == self._status_filter
+            fb.setChecked(on)
+            fb.setText(_t(f"f_{fk}", lang))
+            fb.setStyleSheet(
+                f"QPushButton {{ background: {COLORS['ink'] if on else COLORS['surface']};"
+                f" color: {'#FFFFFF' if on else COLORS['muted']};"
+                f" border: 1.5px solid {COLORS['line'] if on else '#DCCEC2'};"
+                f" border-radius: 9px; padding: 4px 9px; font-size: 11px; font-weight: 800; }}"
+            )
+
+        # Filter tasks for selected day
+        day_tasks = []
+        for t in self._tasks:
+            if _task_day(t, today) != sel:
+                continue
+            st = t.get("status")
+            if self._status_filter == "open" and st not in ("todo", "in_progress"):
+                continue
+            if self._status_filter == "done" and st != "done":
+                continue
+            day_tasks.append(t)
+
+        day_tasks.sort(
+            key=lambda t: (
+                t.get("status") == "done",
+                t.get("scheduled_start") is None,
+                t.get("scheduled_start") or "",
+                t.get("priority") or "P2",
+            )
+        )
+
+        buckets: dict[str, list[dict]] = {"morning": [], "afternoon": [], "evening": [], "flex": []}
+        for t in day_tasks:
+            buckets[_task_period(t)].append(t)
+
+        clear_layout(self._tt_body_lay)
+
+        slots_meta = [
+            ("morning", _t("slot_morning", lang), "08:00 – 12:00", COLORS["peach"], COLORS["peach_soft"], 9),
+            ("afternoon", _t("slot_afternoon", lang), "12:00 – 18:00", COLORS["mint"], COLORS["mint_soft"], 14),
+            ("evening", _t("slot_evening", lang), "18:00 – 23:00", COLORS["lavender"], COLORS["lavender_soft"], 19),
+        ]
+        if buckets["flex"]:
+            slots_meta.append(("flex", _t("slot_flex", lang), "Flexible", COLORS["sky"], COLORS["sky_soft"], 15))
+
+        horiz_tt = self._tt_orient == "horizontal"
+        container = QWidget(self._tt_body)
+        container.setObjectName("Transparent")
+        container.setStyleSheet("background: transparent;")
+        cl: QHBoxLayout | QVBoxLayout = QHBoxLayout(container) if horiz_tt else QVBoxLayout(container)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(10)
+
+        for key, title, rng, accent, soft_bg, def_hr in slots_meta:
+            zone = _ClickableSlotZone(
+                title=title,
+                time_range=rng,
+                accent=accent,
+                soft_bg=soft_bg,
+                default_hour=def_hr,
+                empty_hint=_t("click_add_slot", lang, slot=title),
+                horizontal=horiz_tt,
+                parent=container,
+            )
+            zone.blank_clicked.connect(self._open_create_dialog)
+            for t in buckets[key]:
+                card = TaskCardWidget(t, lang=lang, compact=horiz_tt, parent=zone)
+                card.complete_clicked.connect(self.task_complete_clicked.emit)
+                card.early_complete_clicked.connect(self.task_early_complete_clicked.emit)
+                card.push_tomorrow_clicked.connect(self.task_push_tomorrow_clicked.emit)
+                card.push_later_clicked.connect(self.task_push_later_clicked.emit)
+                card.lock_clicked.connect(self.task_lock_clicked.emit)
+                card.edit_clicked.connect(self._open_edit_dialog)
+                card.delete_clicked.connect(self.task_delete_requested.emit)
+                card.focus_clicked.connect(self.task_focus_requested.emit)
+                zone.add_card(card)
+            cl.addWidget(zone, 1 if horiz_tt else 0)
+
+        self._tt_body_lay.addWidget(container, 1 if horiz_tt else 0)
+
+        if not day_tasks:
+            tip = QLabel(_t("empty_day_tip", lang), self._tt_body)
+            tip.setWordWrap(True)
+            tip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            tip.setStyleSheet(
+                f"color: {COLORS['muted']}; background: rgba(255, 248, 217, 0.7);"
+                f" border: 1.5px dashed #E0C579; border-radius: 12px; padding: 10px 14px; font-size: 12px; font-weight: 700;"
+            )
+            self._tt_body_lay.addWidget(tip)
+
+        if not horiz_tt:
+            self._tt_body_lay.addStretch(1)
+
+    def _render_companion_panel(self) -> None:
+        lang = self._lang
+        pet = self._pet or {}
+        mood = str(pet.get("mood") or "calm")
+        self._pet_widget.set_mood(mood)
+
+        aid, _ = active_avatar()
+        self._pet_name_lbl.setText(avatar_display_name(aid, lang))
+        self._switch_avatar_btn.setText(_t("change_avatar", lang))
+
+        whisper = pet.get("whisper_en") if lang == "en" else pet.get("whisper")
+        self._whisper_lbl.setText(str(whisper or _t("default_whisper", lang)))
+
+        lvl = int(pet.get("level") or 1)
+        set_badge(self._lvl_badge, _t("level", lang, n=lvl), "mint")
+        m_zh, m_en = MOOD_LABELS.get(mood, ("平静", "Calm"))
+        set_badge(self._mood_badge, m_en if lang == "en" else m_zh, "peach")
+
+        stats = pet.get("stats") or {}
+        open_n = int(stats.get("total_open") or 0)
+        done_n = int(stats.get("completed_today") or 0)
+        self._stats_lbl.setText(f"{_t('stat_open', lang)} {open_n} · {_t('stat_done', lang)} {done_n}")
+
+        act = pet.get("suggested_action")
+        if isinstance(act, dict):
+            lbl = act.get("label_en") if lang == "en" else act.get("label")
+            self._pet_cta_btn.setText(str(lbl or _t("quick_import", lang)))
+            self._pet_cta_btn.setVisible(True)
+        else:
+            self._pet_cta_btn.setVisible(False)
+
+    def _sync_status_buttons(self) -> None:
+        lang = self._lang
+        self._status_head.setText(_t("status_heading", lang))
+        self._status_sub.setText(_t("status_sub", lang))
+        self._late_btn.setText(_t("btn_late", lang, m=self._late_minutes))
+        self._urgent_btn.setText(_t("btn_urgent", lang))
+
+        low = self._energy_mode == "low_energy"
+        self._tired_btn.setText(_t("btn_tired_on" if low else "btn_tired", lang))
+        bg = "#6C4CE6" if low else COLORS["lavender"]
+        self._tired_btn.setStyleSheet(
+            f"QPushButton {{ background: {bg}; color: #FFFFFF; border: 2px solid {COLORS['line']};"
+            f" border-bottom: 4px solid {COLORS['line']}; border-radius: 13px; font-size: 14px; font-weight: 900; }}"
+            f"QPushButton:hover {{ background: {COLORS['lavender_hover']}; }}"
+        )
+
+    # ------------------------------------------------------------------ Interactions
+    def _set_status_filter(self, key: str) -> None:
+        self._status_filter = key
+        self._render_center_timetable()
+        self.filter_changed.emit("scheduled", key)
+
+    def _toggle_timetable_orientation(self) -> None:
+        self._tt_orient = "horizontal" if self._tt_orient == "vertical" else "vertical"
+        self._render_center_timetable()
+        self.timetable_orientation_toggled.emit(self._tt_orient)
+
+    def _open_create_dialog(self, hour: int | None) -> None:
+        sel = self._selected_date
+        if hour is None:
+            now = now_local()
+            hr = min(22, max(8, now.hour + 1)) if sel == now.date() else 14
+        else:
+            hr = hour
+        default_start = datetime.combine(sel, time(hr, 0), tzinfo=local_tz())
+        dlg = TaskDialog(task=None, lang=self._lang, default_start=default_start, parent=self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.task_create_requested.emit(dlg.get_payload())
 
-    def _on_edit(self, task: dict) -> None:
-        dlg = TaskDialog(task, self._lang, self.window())
+    def _open_edit_dialog(self, task: dict) -> None:
+        dlg = TaskDialog(task=task, lang=self._lang, parent=self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            self.task_edit_requested.emit(str(task.get("id") or ""), dlg.get_payload())
+            self.task_edit_requested.emit(str(task["id"]), dlg.get_payload())
 
-    def _on_delete(self, task_id: str) -> None:
-        title = next((str(t.get("title") or "") for t in self._tasks if str(t.get("id")) == task_id), "")
-        box = QMessageBox(self.window())
-        box.setIcon(QMessageBox.Icon.NoIcon)
-        box.setWindowTitle(_t("confirm_delete_title", self._lang))
-        box.setText(_t("confirm_delete", self._lang, t=title))
-        ok = box.addButton(_t("delete", self._lang), QMessageBox.ButtonRole.DestructiveRole)
-        ok.setObjectName("DangerButton")
-        cancel = box.addButton(_t("cancel", self._lang), QMessageBox.ButtonRole.RejectRole)
-        cancel.setObjectName("GhostButton")
-        box.setDefaultButton(cancel)
-        box.exec()
-        if box.clickedButton() is ok:
-            self.task_delete_requested.emit(task_id)
+    def _open_urgent_dialog(self) -> None:
+        dlg = UrgentDropInDialog(lang=self._lang, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.quick_signal_triggered.emit("urgent_dropin", dlg.get_payload())
 
-    def _retranslate(self) -> None:
-        lang = self._lang
-        self._title.setText(_t("page_title", lang))
-        self._intake_btn.setText(_t("intake", lang))
-        self._new_btn.setText(_t("new_task", lang))
-        self._section.setText(_t("section", lang))
-        self._sort_seg.set_labels({k: _t(f"sort_{k}", lang) for k in ("priority", "deadline", "scheduled")})
-        self._status_seg.set_labels({k: _t(f"st_{k}", lang) for k in ("all", "open", "done")})
-        self._update_header()
+    def _show_late_menu(self) -> None:
+        menu = QMenu(self)
+        for mins in (15, 30, 45, 60, 90):
+            act = menu.addAction(f"+{mins} min" if self._lang == "en" else f"晚了 {mins} 分钟")
+            act.triggered.connect(lambda _=False, m=mins: self._set_late_minutes(m))
+        menu.exec(self._late_menu_btn.mapToGlobal(QPoint(0, self._late_menu_btn.height() + 4)))
 
-    def _update_header(self) -> None:
-        lang = self._lang
-        now = now_local()
-        weekday = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")[now.weekday()]
-        date = f"{now.month}月{now.day}日 {weekday}" if lang == "zh" else now.strftime("%A, %b ") + str(now.day)
-        open_n = sum(1 for t in self._tasks if t.get("status") != "done")
-        self._subtitle.setText(_t("page_sub", lang, date=date, n=open_n))
-        set_badge(self._count, str(len(self._tasks)))
+    def _set_late_minutes(self, mins: int) -> None:
+        self._late_minutes = mins
+        self._sync_status_buttons()
+        self.quick_signal_triggered.emit("running_late", {"minutes_delta": mins})
 
-    def _rebuild(self) -> None:
-        clear_layout(self._list)
-        self._cards = []
-        lang = self._lang
-        open_tasks = [t for t in self._tasks if t.get("status") != "done"]
-        done_tasks = [t for t in self._tasks if t.get("status") == "done"]
-        if not self._tasks:
-            self._list.addWidget(self._empty_state())
-        for t in open_tasks:
-            self._list.addWidget(self._make_card(t))
-        if done_tasks:
-            if open_tasks:
-                header = make_label(_t("completed_header", lang, n=len(done_tasks)), "Caption")
-                header.setContentsMargins(4, 10, 0, 0)
-                self._list.addWidget(header)
-            for t in done_tasks:
-                self._list.addWidget(self._make_card(t))
-        self._list.addStretch(1)
+    def _on_pet_cta(self) -> None:
+        act = (self._pet or {}).get("suggested_action")
+        if isinstance(act, dict):
+            self.pet_action_clicked.emit(act)
 
-    def _make_card(self, task: dict) -> TaskCardWidget:
-        card = TaskCardWidget(task, self._lang)
-        card.complete_clicked.connect(self.task_complete_clicked)
-        card.lock_clicked.connect(self.task_lock_clicked)
-        card.focus_clicked.connect(self.task_focus_requested)
-        card.edit_clicked.connect(self._on_edit)
-        card.delete_clicked.connect(self._on_delete)
-        self._cards.append(card)
-        return card
 
-    def _empty_state(self) -> QWidget:
-        lang = self._lang
-        done_view = self._status == "done"
-        card = QFrame()
-        card.setObjectName("Card")
-        lay = QVBoxLayout(card)
-        lay.setContentsMargins(64, 30, 64, 30)
-        lay.setSpacing(10)
-        orb = MoteOrbAvatar(56, "cheering" if done_view else "calm", card)
-        lay.addWidget(orb, 0, Qt.AlignmentFlag.AlignHCenter)
-        lay.addSpacing(6)
-        title = make_label(_t("empty_done_title" if done_view else "empty_title", lang), "H2")
-        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        body = make_label(_t("empty_done_body" if done_view else "empty_body", lang), "Muted", wrap=True)
-        body.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lay.addWidget(title)
-        lay.addWidget(body)
-        if not done_view:
-            cta = make_button(_t("empty_cta", lang), "PrimaryButton", icon="sparkle")
-            cta.clicked.connect(self.open_onboarding_requested)
-            lay.addSpacing(4)
-            lay.addWidget(cta, 0, Qt.AlignmentFlag.AlignHCenter)
-        return card
+# Backwards-compatible helpers / aliases used by onboarding_dialog & external imports
+def _category_label(cat: str | None, lang: str = "zh") -> str:
+    key = str(cat or "other").strip().lower()
+    for cid, zh, en in _CATEGORIES:
+        if cid == key:
+            return en if normalize_lang(lang) == "en" else zh
+    return str(cat or ("Other" if normalize_lang(lang) == "en" else "其他"))
+
+
+class IconChip(QFrame):
+    """Compact icon + text pill chip used in onboarding drafts and metadata."""
+
+    def __init__(self, icon: str, text: str = "", tone: str = "neutral", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._lay = QHBoxLayout(self)
+        self._lay.setContentsMargins(7, 2, 7, 2)
+        self._lay.setSpacing(4)
+        self._ic = QLabel(self)
+        self._lbl = QLabel(self)
+        self._lay.addWidget(self._ic)
+        self._lay.addWidget(self._lbl)
+        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self.set_chip(icon, text, tone)
+
+    def set_chip(self, icon: str, text: str, tone: str = "neutral") -> None:
+        from .theme import BADGE_TONES
+
+        fg, bg = BADGE_TONES.get(tone, BADGE_TONES["neutral"])
+        self.setStyleSheet(
+            f"QFrame {{ background: {bg}; border-radius: 9px; border: none; }}"
+            f"QLabel {{ color: {fg}; font-size: 11px; font-weight: 700; background: transparent; border: none; }}"
+        )
+        self._ic.setPixmap(icon_pixmap(icon, fg, 12))
+        self._lbl.setText(text)
+
+
+class PetCompanionBanner(QFrame):
+    pass
+
+
+class QuickDisruptionBar(QFrame):
+    pass
 
 
 __all__ = [
+    "IconChip",
+    "_category_label",
     "TaskDialog",
     "UrgentDropInDialog",
     "PetCompanionBanner",
     "QuickDisruptionBar",
     "TaskCardWidget",
     "TaskListPage",
-    "IconChip",
 ]

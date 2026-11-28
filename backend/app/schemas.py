@@ -12,7 +12,7 @@ TaskStatus = Literal["todo", "in_progress", "done", "deferred"]
 EnergyLevel = Literal["low", "medium", "high"]
 RiskFlag = Literal["none", "tight", "overdue", "conflict"]
 PetMood = Literal["calm", "focused", "cheering", "cozy_tired", "alert", "thinking"]
-QuickSignal = Literal["running_late", "low_energy", "urgent_dropin", "finished_early", "push_tomorrow"]
+QuickSignal = Literal["running_late", "low_energy", "urgent_dropin", "finished_early", "push_tomorrow", "push_later"]
 AgentProvider = Literal["builtin_reference", "mock_noisy_agent", "openai_compatible", "anthropic_compatible", "webhook_macp"]
 InputMode = Literal["text", "voice", "image", "quick_signal"]
 OpName = Literal["CREATE_TASK", "UPDATE_TASK", "RESCHEDULE_TASK", "SPLIT_TASK", "COMPLETE_TASK",
@@ -112,6 +112,11 @@ class UserPreferences(Rhythm):
     onboarding_completed: bool = False
     onboarding_seconds: float | None = Field(default=None, ge=0)
     active_agent_id: Nonblank = "agent_builtin"
+    week_start: Literal["sunday", "monday"] = "sunday"
+    calendar_orientation: Literal["vertical", "horizontal"] = "vertical"
+    timetable_orientation: Literal["vertical", "horizontal"] = "vertical"
+    avatar_id: Nonblank = "ai_deepseek"
+    custom_avatar_path: str | None = None
 
 
 class PreferencesPatch(Model):
@@ -123,6 +128,11 @@ class PreferencesPatch(Model):
     onboarding_completed: bool | None = None
     onboarding_seconds: float | None = None
     active_agent_id: Nonblank | None = None
+    week_start: Literal["sunday", "monday"] | None = None
+    calendar_orientation: Literal["vertical", "horizontal"] | None = None
+    timetable_orientation: Literal["vertical", "horizontal"] | None = None
+    avatar_id: Nonblank | None = None
+    custom_avatar_path: str | None = None
 
 
 class SuggestedAction(Model):

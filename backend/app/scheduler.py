@@ -287,7 +287,7 @@ def quick_operations(tasks, prefs, request, now=None):
         operations.append(urgent)
         tasks, prefs = project_operations(tasks, prefs, operations, now)
         order.insert(0, urgent.task_id)
-    elif signal in {"push_tomorrow", "finished_early"}:
+    elif signal in {"push_tomorrow", "push_later", "finished_early"}:
         targets = [t for t in moves if not req.get("task_id") or t.id == req["task_id"]]
         for target in targets:
             # Leave other commitments in place when only one block was requested.
@@ -295,6 +295,10 @@ def quick_operations(tasks, prefs, request, now=None):
             if signal == "push_tomorrow":
                 tomorrow = now.date() + timedelta(days=1)
                 start = _window(tomorrow, prefs.preferred_window, now.tzinfo)[0]
+                return schedule_tasks(occupied, prefs, now, earliest={target.id: start})
+            if signal == "push_later":
+                base = target.scheduled_end or target.scheduled_start or now
+                start = max(now, base) + max(delta, 60) * MINUTE
                 return schedule_tasks(occupied, prefs, now, earliest={target.id: start})
             if target.scheduled_start and target.scheduled_start <= now:
                 continue

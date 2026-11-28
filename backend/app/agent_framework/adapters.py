@@ -35,6 +35,7 @@ SIGNALS = {
     "urgent_dropin": r"urgent drop.in|urgent task|插单|临时任务|突发",
     "finished_early": r"finished early|提前完成|提前结束",
     "push_tomorrow": r"(?:push|move|defer).*tomorrow|推到明天|挪到明天",
+    "push_later": r"(?:push|move|defer).*later|推到后面|往后挪|晚点做",
 }
 
 SUMMARIES = {
@@ -43,6 +44,7 @@ SUMMARIES = {
     "urgent_dropin": ("已为紧急任务预留时段，并重新安排后续工作。", "Make room for the urgent task and adjust the following blocks."),
     "finished_early": ("已检查下一项可以提前开始的工作。", "Bring the next eligible block forward."),
     "push_tomorrow": ("已检查明天可以安排的专注时段。", "Move the selected work to tomorrow's focus window."),
+    "push_later": ("已把这项任务挪到稍后的空余时段。", "Move the selected task to a later open focus slot."),
     "schedule": ("已按优先级和截止时间安排专注时段。", "Arrange focus blocks by priority and deadline."),
     "intake": ("已整理待办和专注时段，请确认草案。", "Review the captured tasks and their proposed focus blocks."),
 }

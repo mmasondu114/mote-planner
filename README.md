@@ -20,13 +20,13 @@ Mote Planner is an interactive scheduling and deadline-management desktop applic
   - **1–3 Min Fast Setup Wizard** (with live elapsed timer)
   - **Multi-Agent Hub & MACP Parity Benchmark Dialog** (side-by-side Raw vs Constrained score comparison)
 
-| Task List (中文) | AI Chat + MACP Compliance Shield |
+| Cute 2D Calendar (Vertical Sun–Sat + Today Timetable) | Settings: 6 Community 2D AI-chans & Layout Prefs |
 |---|---|
-| ![Task List](docs/screenshots/01_tasks_zh.png) | ![AI Chat MACP](docs/screenshots/03_chat_macp_proposal.png) |
+| ![2D Calendar](docs/screenshots/v2_02_calendar_with_tasks_zh.png) | ![Avatar & Layout Settings](docs/screenshots/v2_04_settings_avatars.png) |
 
-| 1–3 Min Onboarding Wizard | Multi-Agent Parity Benchmark (+70 Gain) |
+| Horizontal Timetable + Clean Empty Start | AI Chat + 2D AI-chan + MACP Compliance Shield |
 |---|---|
-| ![Onboarding](docs/screenshots/04_onboarding_step1.png) | ![MACP Benchmark](docs/screenshots/06_agent_hub_benchmark.png) |
+| ![Horizontal Timetable](docs/screenshots/v2_03_horizontal_timetable.png) | ![AI Chat MACP](docs/screenshots/v2_06_chat_2d_macp.png) |
 
 ---
 

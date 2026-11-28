@@ -69,7 +69,7 @@ class Database:
                 conn.executescript(TABLES)
                 conn.execute("BEGIN IMMEDIATE")
                 if not conn.execute("SELECT 1 FROM preferences").fetchone():
-                    seed(conn, "realistic_week")
+                    seed(conn, "fresh_onboarding")
                 conn.commit()
                 self._initialized = True
             finally:
@@ -156,8 +156,12 @@ def put_agent(conn, agent, key):
 
 
 def planning_signature(task_list, prefs):
-    # Agent selection and onboarding timing have no effect on a reviewed schedule.
-    rhythm = prefs.model_dump(exclude={"active_agent_id", "onboarding_seconds", "onboarding_completed"})
+    # Agent selection, onboarding timing, and UI layout/avatar prefs do not alter a reviewed schedule.
+    rhythm = prefs.model_dump(exclude={
+        "active_agent_id", "onboarding_seconds", "onboarding_completed",
+        "week_start", "calendar_orientation", "timetable_orientation",
+        "avatar_id", "custom_avatar_path",
+    })
     payload = [[task.model_dump(mode="json") for task in task_list], rhythm]
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 

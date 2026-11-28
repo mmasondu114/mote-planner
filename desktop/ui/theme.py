@@ -1,10 +1,12 @@
-"""Mote Planner design system — palette, Qt stylesheet, vector icons and small shared widgets.
+"""Mote Planner design system — cute 2D anime stationery palette, Qt stylesheet, vector icons,
+sticker painting helpers and small shared widgets.
 
 Pure PySide6 (QtWidgets / QtCore / QtGui). No WebView / WebEngine anywhere.
 """
 from __future__ import annotations
 
 import math
+import sys
 import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -51,58 +53,105 @@ from PySide6.QtWidgets import (
 # Palette
 # ---------------------------------------------------------------------------
 COLORS: dict[str, str] = {
-    "canvas": "#F4F7F5",
+    # ---- warm notebook paper & sticker surfaces
+    "canvas": "#FFFBF4",
+    "paper": "#FFFBF4",
     "surface": "#FFFFFF",
-    "soft": "#EDF5F2",
-    "border": "#E1EAE6",
-    "border_strong": "#C9D8D2",
-    "ink": "#15201D",
-    "muted": "#556761",
-    "subtle": "#849690",
-    "brand": "#2B997F",
-    "brand_hover": "#227F69",
-    "brand_pressed": "#1B6654",
-    "brand_soft": "#E9F7F3",
-    "brand_tint": "#BFECE0",
-    "brand_disabled": "#A9D6CA",
-    "danger": "#E04F47",
-    "danger_soft": "#FDECEB",
-    "warning": "#D97706",
-    "warning_soft": "#FEF4E4",
-    "slate": "#64748B",
-    "slate_soft": "#F1F5F9",
-    "info": "#2E7AC4",
-    "info_soft": "#EAF3FC",
-    "violet": "#7A66C7",
-    "violet_soft": "#F0EDFC",
-    "gold": "#F2B544",
+    "sticker": "#FFFFFF",
+    "soft": "#FFF4E6",
+    "card_tint": "#FFF4E6",
+    "cream_deep": "#FBEBD6",
+    # ---- crisp 2D ink lines & hard (un-blurred) sticker depth
+    "line": "#2D2638",
+    "border": "#2D2638",
+    "border_strong": "#2D2638",
+    "hairline": "#EFE4D8",
+    "divider": "#EFE4D8",
+    "depth": "#E5D6C8",
+    "dot": "#EBDCC9",
+    # ---- text ink
+    "ink": "#2B2433",
+    "muted": "#6B5F75",
+    "subtle": "#9A8DA5",
+    # ---- candy pastel accents
+    "brand": "#2EB897",
+    "brand_hover": "#239B7E",
+    "brand_pressed": "#1C8167",
+    "brand_soft": "#E8FBF4",
+    "brand_tint": "#BDEFDD",
+    "brand_disabled": "#A9DECD",
+    "brand_text": "#17775F",
+    "mint": "#2EB897",
+    "mint_hover": "#239B7E",
+    "mint_soft": "#E8FBF4",
+    "coral": "#FF5E7E",
+    "coral_hover": "#E84768",
+    "coral_soft": "#FFF0F3",
+    "coral_text": "#D63A5C",
+    "peach": "#FF9838",
+    "peach_hover": "#E88222",
+    "peach_soft": "#FFF4E4",
+    "peach_text": "#B9600F",
+    "sky": "#4B9EFF",
+    "sky_hover": "#3286EB",
+    "sky_soft": "#EDF6FF",
+    "sky_text": "#1F6FD1",
+    "lavender": "#8B6EFF",
+    "lavender_hover": "#7354EB",
+    "lavender_soft": "#F3EEFF",
+    "lavender_text": "#5B3FD6",
+    "late": "#FF7A4D",
+    "late_hover": "#EB6233",
+    "late_soft": "#FFF1EA",
+    "lemon": "#FFD84D",
+    "lemon_soft": "#FFF8D9",
+    "blush": "#FF9DB0",
+    # ---- semantic aliases kept for older widgets
+    "danger": "#FF5E7E",
+    "danger_soft": "#FFF0F3",
+    "p0_soft": "#FFF0F3",
+    "warning": "#FF9838",
+    "warning_soft": "#FFF4E4",
+    "slate": "#6B5F75",
+    "slate_soft": "#F5F0F7",
+    "info": "#4B9EFF",
+    "info_soft": "#EDF6FF",
+    "violet": "#8B6EFF",
+    "violet_soft": "#F3EEFF",
+    "gold": "#FFC23C",
     "white": "#FFFFFF",
-    "eye": "#16302A",
-    "scroll": "#CFDDD8",
-    "scroll_hover": "#A9BFB8",
+    "eye": "#2D2638",
+    "scroll": "#E5D6C8",
+    "scroll_hover": "#CDB9A4",
 }
 
 PRIORITY_STYLES: dict[str, dict[str, str]] = {
-    "P0": {"fg": "#E04F47", "bg": "#FDECEB", "border": "#F6C6C2", "label_zh": "P0 紧急", "label_en": "P0 Critical"},
-    "P1": {"fg": "#D97706", "bg": "#FEF4E4", "border": "#F7DDB0", "label_zh": "P1 重要", "label_en": "P1 High"},
-    "P2": {"fg": "#2B997F", "bg": "#E9F7F3", "border": "#BFE3D8", "label_zh": "P2 常规", "label_en": "P2 Normal"},
-    "P3": {"fg": "#64748B", "bg": "#F1F5F9", "border": "#D9E0E8", "label_zh": "P3 随缘", "label_en": "P3 Low"},
+    "P0": {"fg": "#FF5E7E", "bg": "#FFF0F3", "border": "#FFC2CF", "text": "#D63A5C",
+           "label_zh": "P0 紧急", "label_en": "P0 Urgent"},
+    "P1": {"fg": "#FF9838", "bg": "#FFF4E4", "border": "#FFD3A8", "text": "#B9600F",
+           "label_zh": "P1 重要", "label_en": "P1 High"},
+    "P2": {"fg": "#2EB897", "bg": "#E8FBF4", "border": "#BDEFDD", "text": "#17775F",
+           "label_zh": "P2 常规", "label_en": "P2 Normal"},
+    "P3": {"fg": "#4B9EFF", "bg": "#EDF6FF", "border": "#C4DEFF", "text": "#1F6FD1",
+           "label_zh": "P3 随缘", "label_en": "P3 Low"},
 }
 
 RISK_STYLES: dict[str, dict[str, str]] = {
-    "none": {"fg": "#2B997F", "bg": "#E9F7F3", "label_zh": "稳妥", "label_en": "On track"},
-    "tight": {"fg": "#D97706", "bg": "#FEF4E4", "label_zh": "时间紧", "label_en": "Tight"},
-    "overdue": {"fg": "#E04F47", "bg": "#FDECEB", "label_zh": "已逾期", "label_en": "Overdue"},
-    "conflict": {"fg": "#E04F47", "bg": "#FDECEB", "label_zh": "时间冲突", "label_en": "Conflict"},
+    "none": {"fg": "#17775F", "bg": "#E8FBF4", "label_zh": "稳妥", "label_en": "On track"},
+    "tight": {"fg": "#B9600F", "bg": "#FFF4E4", "label_zh": "时间紧", "label_en": "Tight"},
+    "overdue": {"fg": "#D63A5C", "bg": "#FFF0F3", "label_zh": "已逾期", "label_en": "Overdue"},
+    "conflict": {"fg": "#D63A5C", "bg": "#FFF0F3", "label_zh": "时间冲突", "label_en": "Conflict"},
 }
 
+#: Candy mood palettes. ``start``/``end``/``aura`` are kept for older widgets; ``accent``/``soft``/``icon``
+#: drive the 2D sticker companion (mood sticker colour, backdrop tint and corner icon).
 MOOD_PALETTES: dict[str, dict[str, str]] = {
-    "calm": {"start": "#4EC5A8", "end": "#2B997F", "aura": "#BFECE0"},
-    "focused": {"start": "#56A8E8", "end": "#2E7AC4", "aura": "#C7E3FA"},
-    "cheering": {"start": "#F7B955", "end": "#EE8938", "aura": "#FDE5BD"},
-    "cozy_tired": {"start": "#A794E8", "end": "#7A66C7", "aura": "#DDD5FA"},
-    "alert": {"start": "#F2846B", "end": "#DE5645", "aura": "#FAD3C9"},
-    "thinking": {"start": "#54C4B6", "end": "#4D8AE8", "aura": "#CBEBE8"},
+    "calm": {"start": "#5ED3B4", "end": "#2EB897", "aura": "#E8FBF4", "accent": "#2EB897", "soft": "#E8FBF4", "icon": "leaf"},
+    "focused": {"start": "#7DB8FF", "end": "#4B9EFF", "aura": "#EDF6FF", "accent": "#4B9EFF", "soft": "#EDF6FF", "icon": "focus"},
+    "cheering": {"start": "#FFB866", "end": "#FF9838", "aura": "#FFF4E4", "accent": "#FF9838", "soft": "#FFF4E4", "icon": "sparkle"},
+    "cozy_tired": {"start": "#A993FF", "end": "#8B6EFF", "aura": "#F3EEFF", "accent": "#8B6EFF", "soft": "#F3EEFF", "icon": "moon"},
+    "alert": {"start": "#FF8AA2", "end": "#FF5E7E", "aura": "#FFF0F3", "accent": "#FF5E7E", "soft": "#FFF0F3", "icon": "bolt"},
+    "thinking": {"start": "#9DB4FF", "end": "#6C8CFF", "aura": "#EEF1FF", "accent": "#6C8CFF", "soft": "#EEF1FF", "icon": "nodes"},
 }
 
 MOOD_LABELS: dict[str, tuple[str, str]] = {
@@ -116,20 +165,27 @@ MOOD_LABELS: dict[str, tuple[str, str]] = {
 
 #: Badge tones usable via ``make_badge(text, tone)`` / ``set_badge(label, text, tone)``.
 BADGE_TONES: dict[str, tuple[str, str]] = {
-    "brand": ("#1B6654", "#E9F7F3"),
-    "danger": ("#C23B33", "#FDECEB"),
-    "warning": ("#B45F06", "#FEF4E4"),
-    "slate": ("#4F5D70", "#F1F5F9"),
-    "info": ("#2464A3", "#EAF3FC"),
-    "violet": ("#5F4BB0", "#F0EDFC"),
-    "neutral": ("#556761", "#EDF5F2"),
-    "solid": ("#FFFFFF", "#2B997F"),
-    "dark": ("#FFFFFF", "#15201D"),
+    "brand": ("#17775F", "#E8FBF4"),
+    "mint": ("#17775F", "#E8FBF4"),
+    "danger": ("#D63A5C", "#FFF0F3"),
+    "coral": ("#D63A5C", "#FFF0F3"),
+    "warning": ("#B9600F", "#FFF4E4"),
+    "peach": ("#B9600F", "#FFF4E4"),
+    "slate": ("#5E5368", "#F5F0F7"),
+    "info": ("#1F6FD1", "#EDF6FF"),
+    "sky": ("#1F6FD1", "#EDF6FF"),
+    "violet": ("#5B3FD6", "#F3EEFF"),
+    "lavender": ("#5B3FD6", "#F3EEFF"),
+    "lemon": ("#8A6A00", "#FFF8D9"),
+    "neutral": ("#6B5F75", "#FFF4E6"),
+    "solid": ("#FFFFFF", "#2EB897"),
+    "dark": ("#FFFFFF", "#2D2638"),
 }
 
-FONT_STACK = '"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", sans-serif'
+FONT_FAMILIES = ["Nunito", "Quicksand", "M PLUS Rounded 1c", "Segoe UI Variable Text", "Segoe UI",
+                 "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC"]
+FONT_STACK = ", ".join(f'"{f}"' for f in FONT_FAMILIES) + ", sans-serif"
 MONO_STACK = '"Cascadia Mono", "JetBrains Mono", Consolas, "Microsoft YaHei UI", monospace'
-
 
 # ---------------------------------------------------------------------------
 # Language helpers
@@ -367,12 +423,12 @@ def make_icon(name: str, color: str | QColor = COLORS["muted"], size: int = 18) 
 def _build_qss_assets() -> dict[str, str]:
     specs = {
         "check": ("#FFFFFF", 14, "check"),
-        "chevron_down": (COLORS["muted"], 12, "chevron_down"),
-        "chevron_up": (COLORS["muted"], 12, "chevron_up"),
+        "chevron_down": (COLORS["line"], 12, "chevron_down"),
+        "chevron_up": (COLORS["line"], 12, "chevron_up"),
     }
     out: dict[str, str] = {}
     try:
-        folder = Path(tempfile.gettempdir()) / "mote_planner_ui_assets_v2"
+        folder = Path(tempfile.gettempdir()) / "mote_planner_ui_assets_v3_sticker"
         folder.mkdir(parents=True, exist_ok=True)
         for key, (color, size, icon) in specs.items():
             for scale, suffix in ((1, ""), (2, "@2x"), (3, "@3x")):
@@ -386,7 +442,7 @@ def _build_qss_assets() -> dict[str, str]:
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
                 painter.scale(px / 24.0, px / 24.0)
                 pen_col = QColor(color)
-                _stroke(painter, pen_col, 2.6 if key == "check" else 2.2)
+                _stroke(painter, pen_col, 3.0 if key == "check" else 2.6)
                 if icon == "check":
                     _poly(painter, [(5, 12.5), (10, 17), (19, 7.5)])
                 else:
@@ -394,8 +450,21 @@ def _build_qss_assets() -> dict[str, str]:
                 painter.end()
                 img.save(str(target))
             out[key] = (folder / f"{key}.png").as_posix()
+        # warm cream notebook paper tile with a softly painted dot
+        tile = folder / "paper_dots.png"
+        if not tile.exists():
+            img = QImage(22, 22, QImage.Format.Format_ARGB32_Premultiplied)
+            img.fill(QColor(COLORS["paper"]))
+            painter = QPainter(img)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(COLORS["dot"]))
+            painter.drawEllipse(QPointF(11.0, 11.0), 1.3, 1.3)
+            painter.end()
+            img.save(str(tile))
+        out["paper_dots"] = tile.as_posix()
     except Exception:  # pragma: no cover - asset generation is a nicety
-        return {}
+        return out
     return out
 
 
@@ -407,210 +476,259 @@ def _img(key: str) -> str:
     return f'image: url("{path}");' if path else ""
 
 
+def _paper_bg() -> str:
+    path = _ASSETS.get("paper_dots")
+    if not path:
+        return f"background-color: {COLORS['paper']};"
+    return (f"background-color: {COLORS['paper']}; background-image: url(\"{path}\");"
+            " background-repeat: repeat-xy; background-position: top left;")
+
+
+def _badge_rules() -> str:
+    return "\n".join(
+        f'QLabel#Badge[tone="{tone}"] {{ color: {fg}; background: {bg}; }}' for tone, (fg, bg) in BADGE_TONES.items()
+    )
+
+
 # ---------------------------------------------------------------------------
-# Application stylesheet
+# Application stylesheet — cute 2D anime stationery (ink outlines + hard sticker depth, no glow)
 # ---------------------------------------------------------------------------
 C = COLORS
+INK = C["line"]
 APP_QSS: str = f"""
 QWidget {{
     color: {C['ink']};
     font-family: {FONT_STACK};
     font-size: 13px;
 }}
-QMainWindow, QDialog, QWidget#Canvas {{ background: {C['canvas']}; }}
+QMainWindow, QDialog, QWidget#Canvas, QWidget#CanvasRoot {{ {_paper_bg()} }}
 QLabel {{ background: transparent; }}
 QToolTip {{
-    background: {C['ink']}; color: #FFFFFF; border: none; border-radius: 8px;
-    padding: 6px 10px; font-size: 12px;
+    background: {INK}; color: #FFFFFF; border: 2px solid {INK}; border-radius: 8px;
+    padding: 5px 9px; font-size: 12px; font-weight: 600;
 }}
 
-/* ---------- surfaces ---------- */
-QFrame#Card {{ background: {C['surface']}; border: 1px solid {C['border']}; border-radius: 16px; }}
-QFrame#Card[hoverable="true"]:hover {{ border: 1px solid #C3E2D8; }}
-QFrame#Card[state="done"] {{ background: #FAFCFB; }}
-QFrame#Card[accent="danger"] {{ border: 1px solid #F3CFCB; }}
-QFrame#SoftCard {{ background: {C['soft']}; border: 1px solid {C['border']}; border-radius: 14px; }}
-QFrame#BannerCard {{ background: {C['surface']}; border: 1px solid {C['border']}; border-radius: 22px; }}
-QFrame#ShieldCard {{ background: #F6FBF9; border: 1px solid #D5EAE3; border-radius: 12px; }}
-QFrame#DropZone {{ background: {C['surface']}; border: 1.5px dashed {C['border_strong']}; border-radius: 16px; }}
-QFrame#DropZone[hover="true"] {{ background: {C['brand_soft']}; border: 1.5px dashed {C['brand']}; }}
-QFrame#UserBubble {{ background: {C['brand_soft']}; border: 1px solid #CDEBE2; border-radius: 18px; border-bottom-right-radius: 6px; }}
-QFrame#AssistantBubble {{ background: {C['surface']}; border: 1px solid {C['border']}; border-radius: 18px; border-bottom-left-radius: 6px; }}
-QFrame#SegGroup {{ background: {C['soft']}; border: 1px solid {C['border']}; border-radius: 12px; }}
-QFrame#Divider {{ background: {C['border']}; border: none; max-height: 1px; min-height: 1px; }}
-QFrame#ModeCard {{ background: {C['surface']}; border: 1px solid {C['border']}; border-radius: 14px; }}
-QFrame#ModeCard[checked="true"] {{ background: {C['brand_soft']}; border: 1.5px solid {C['brand']}; }}
-QWidget#ScrollContent, QWidget#Transparent {{ background: transparent; }}
+/* ---------- sticker surfaces ---------- */
+QFrame#Card {{ background: {C['surface']}; border: 2px solid {INK}; border-radius: 16px; }}
+QFrame#Card[hoverable="true"]:hover {{ background: #FFFEFB; }}
+QFrame#Card[state="done"] {{ background: #FFFDF8; border-color: #B9AEC2; }}
+QFrame#Card[accent="danger"] {{ border: 2px solid {C['coral']}; }}
+QFrame#SoftCard {{ background: {C['soft']}; border: 2px solid #F0DCC6; border-radius: 14px; }}
+QFrame#BannerCard {{ background: {C['surface']}; border: 2px solid {INK}; border-radius: 22px; }}
+QFrame#ShieldCard {{ background: {C['brand_soft']}; border: 2px solid {C['brand_tint']}; border-radius: 12px; }}
+QFrame#DropZone {{ background: {C['surface']}; border: 2px dashed #D9C3AC; border-radius: 16px; }}
+QFrame#DropZone[hover="true"] {{ background: {C['brand_soft']}; border: 2px dashed {C['brand']}; }}
+QFrame#UserBubble {{
+    background: {C['brand_soft']}; border: 2px solid {INK}; border-radius: 18px; border-bottom-right-radius: 6px;
+}}
+QFrame#AssistantBubble {{
+    background: {C['surface']}; border: 2px solid {INK}; border-radius: 18px; border-bottom-left-radius: 6px;
+}}
+QFrame#SegGroup {{ background: {C['soft']}; border: 2px solid {INK}; border-radius: 12px; }}
+QFrame#Divider {{ background: {C['hairline']}; border: none; max-height: 2px; min-height: 2px; }}
+QFrame#ModeCard {{ background: {C['surface']}; border: 2px solid {INK}; border-radius: 14px; }}
+QFrame#ModeCard[checked="true"] {{ background: {C['brand_soft']}; border: 2px solid {INK}; border-bottom: 4px solid {INK}; }}
+QFrame#StickerNote {{ background: {C['lemon_soft']}; border: 2px solid {INK}; border-radius: 12px; }}
+QFrame#TaskCard, QWidget#TaskCard {{ background: transparent; border: none; }}
+QWidget#ScrollContent, QWidget#Transparent, QFrame#Transparent {{ background: transparent; border: none; }}
 QScrollArea {{ background: transparent; border: none; }}
 QScrollArea > QWidget > QWidget#ScrollContent {{ background: transparent; }}
 
 /* ---------- typography ---------- */
-QLabel#Display {{ font-size: 24px; font-weight: 700; color: {C['ink']}; }}
-QLabel#H1 {{ font-size: 20px; font-weight: 700; color: {C['ink']}; }}
-QLabel#H2 {{ font-size: 15px; font-weight: 600; color: {C['ink']}; }}
-QLabel#H3 {{ font-size: 13px; font-weight: 600; color: {C['ink']}; }}
+QLabel#Display {{ font-size: 25px; font-weight: 800; color: {C['ink']}; }}
+QLabel#H1 {{ font-size: 20px; font-weight: 800; color: {C['ink']}; }}
+QLabel#H2 {{ font-size: 15px; font-weight: 800; color: {C['ink']}; }}
+QLabel#H3 {{ font-size: 13px; font-weight: 700; color: {C['ink']}; }}
 QLabel#Body {{ font-size: 13px; color: {C['ink']}; }}
 QLabel#Muted {{ font-size: 13px; color: {C['muted']}; }}
 QLabel#Subtle {{ font-size: 12px; color: {C['subtle']}; }}
-QLabel#Caption {{ font-size: 11px; font-weight: 600; color: {C['subtle']}; }}
-QLabel#Whisper {{ font-size: 14px; color: {C['ink']}; }}
+QLabel#Caption {{ font-size: 11px; font-weight: 800; color: {C['muted']}; letter-spacing: 0.5px; }}
+QLabel#Whisper {{ font-size: 13px; font-weight: 600; color: {C['ink']}; }}
 QLabel#Mono {{ font-family: {MONO_STACK}; font-size: 11px; color: {C['muted']}; }}
-QLabel#StatValue {{ font-size: 18px; font-weight: 700; color: {C['ink']}; }}
-QLabel#StatLabel {{ font-size: 11px; color: {C['subtle']}; }}
-QLabel#ErrorText {{ font-size: 12px; color: {C['danger']}; }}
+QLabel#StatValue {{ font-size: 18px; font-weight: 800; color: {C['ink']}; }}
+QLabel#StatLabel {{ font-size: 11px; font-weight: 600; color: {C['subtle']}; }}
+QLabel#ErrorText {{ font-size: 12px; font-weight: 700; color: {C['coral_text']}; }}
 QLabel#TimerPill {{
-    background: {C['ink']}; color: #FFFFFF; border-radius: 10px; padding: 3px 12px;
-    font-family: {MONO_STACK}; font-size: 13px; font-weight: 600;
+    background: {INK}; color: #FFFFFF; border-radius: 10px; padding: 3px 12px;
+    font-family: {MONO_STACK}; font-size: 13px; font-weight: 700;
 }}
-QLabel#TimerPill[tone="warn"] {{ background: {C['warning']}; }}
+QLabel#TimerPill[tone="warn"] {{ background: {C['peach']}; color: {INK}; }}
+QLabel#TodaySticker {{
+    background: {C['coral']}; color: #FFFFFF; border: 2px solid {INK}; border-radius: 9px;
+    padding: 1px 8px; font-size: 11px; font-weight: 800;
+}}
 
-/* ---------- badges ---------- */
-QLabel#Badge {{ border-radius: 9px; padding: 2px 8px; font-size: 11px; font-weight: 600; }}
-QLabel#Badge[tone="brand"] {{ color: #1B6654; background: {C['brand_soft']}; }}
-QLabel#Badge[tone="danger"] {{ color: #C23B33; background: {C['danger_soft']}; }}
-QLabel#Badge[tone="warning"] {{ color: #B45F06; background: {C['warning_soft']}; }}
-QLabel#Badge[tone="slate"] {{ color: #4F5D70; background: {C['slate_soft']}; }}
-QLabel#Badge[tone="info"] {{ color: #2464A3; background: {C['info_soft']}; }}
-QLabel#Badge[tone="violet"] {{ color: #5F4BB0; background: {C['violet_soft']}; }}
-QLabel#Badge[tone="neutral"] {{ color: {C['muted']}; background: {C['soft']}; }}
-QLabel#Badge[tone="solid"] {{ color: #FFFFFF; background: {C['brand']}; }}
-QLabel#Badge[tone="dark"] {{ color: #FFFFFF; background: {C['ink']}; }}
+/* ---------- badges & chips ---------- */
+QLabel#Badge {{ border-radius: 9px; padding: 2px 8px; font-size: 11px; font-weight: 700; }}
+{_badge_rules()}
+QLabel#Badge[tone="solid"], QLabel#Badge[tone="dark"] {{ border: 1.5px solid {INK}; }}
 QLabel#MetaChip {{
-    color: {C['muted']}; background: {C['canvas']}; border: 1px solid {C['border']};
-    border-radius: 10px; padding: 2px 8px; font-size: 11px;
+    color: {C['muted']}; background: {C['canvas']}; border: 1px solid {C['depth']};
+    border-radius: 10px; padding: 2px 8px; font-size: 11px; font-weight: 600;
 }}
 
-/* ---------- buttons ---------- */
+/* ---------- tactile 2D sticker buttons ---------- */
 QPushButton {{ outline: none; }}
 QPushButton#PrimaryButton {{
-    background: {C['brand']}; color: #FFFFFF; border: none; border-radius: 12px;
-    padding: 9px 18px; font-weight: 600;
+    background: {C['brand']}; color: #FFFFFF; border: 2px solid {INK}; border-bottom: 4px solid {INK};
+    border-radius: 12px; padding: 6px 16px; font-weight: 800;
 }}
 QPushButton#PrimaryButton:hover {{ background: {C['brand_hover']}; }}
-QPushButton#PrimaryButton:pressed {{ background: {C['brand_pressed']}; }}
-QPushButton#PrimaryButton:disabled {{ background: {C['brand_disabled']}; color: #F4FBF9; }}
+QPushButton#PrimaryButton:pressed {{ border-bottom: 2px solid {INK}; margin-top: 2px; }}
+QPushButton#PrimaryButton:disabled {{ background: {C['brand_disabled']}; color: #F4FBF8; border-color: #9C93A6; }}
 
 QPushButton#SecondaryButton {{
-    background: {C['surface']}; color: {C['ink']}; border: 1px solid {C['border']};
-    border-radius: 12px; padding: 8px 16px; font-weight: 600;
+    background: {C['surface']}; color: {C['ink']}; border: 2px solid {INK}; border-bottom: 4px solid {INK};
+    border-radius: 12px; padding: 6px 14px; font-weight: 700;
 }}
-QPushButton#SecondaryButton:hover {{ background: #F7FBFA; border-color: #BFDCD3; }}
-QPushButton#SecondaryButton:pressed {{ background: {C['soft']}; }}
-QPushButton#SecondaryButton:checked {{ background: {C['brand_soft']}; border-color: {C['brand']}; color: {C['brand_pressed']}; }}
-QPushButton#SecondaryButton:disabled {{ color: {C['subtle']}; background: {C['canvas']}; }}
+QPushButton#SecondaryButton:hover {{ background: {C['soft']}; }}
+QPushButton#SecondaryButton:pressed {{ border-bottom: 2px solid {INK}; margin-top: 2px; }}
+QPushButton#SecondaryButton:checked {{ background: {C['brand_soft']}; color: {C['brand_text']}; }}
+QPushButton#SecondaryButton:disabled {{ color: {C['subtle']}; background: {C['canvas']}; border-color: #C9BFD0; }}
 
 QPushButton#GhostButton {{
-    background: transparent; color: {C['muted']}; border: none; border-radius: 10px;
-    padding: 7px 12px; font-weight: 600;
+    background: transparent; color: {C['muted']}; border: 2px solid transparent; border-radius: 10px;
+    padding: 5px 10px; font-weight: 700;
 }}
-QPushButton#GhostButton:hover {{ background: {C['soft']}; color: {C['ink']}; }}
-QPushButton#GhostButton:pressed {{ background: #E2EEEA; }}
-QPushButton#GhostButton:disabled {{ color: #B5C3BE; }}
+QPushButton#GhostButton:hover {{ background: {C['soft']}; color: {C['ink']}; border-color: #F0DCC6; }}
+QPushButton#GhostButton:pressed {{ background: {C['cream_deep']}; }}
+QPushButton#GhostButton:disabled {{ color: #C4BACB; }}
 
 QPushButton#ChipButton {{
-    background: {C['surface']}; color: {C['ink']}; border: 1px solid {C['border']};
-    border-radius: 15px; padding: 6px 13px; font-size: 12px; font-weight: 500;
+    background: {C['surface']}; color: {C['ink']}; border: 2px solid {INK};
+    border-radius: 14px; padding: 4px 12px; font-size: 12px; font-weight: 700;
 }}
-QPushButton#ChipButton:hover {{ border-color: #A8D5C8; background: #F8FCFB; }}
-QPushButton#ChipButton:pressed {{ background: {C['soft']}; }}
-QPushButton#ChipButton:checked {{
-    background: {C['brand_soft']}; border: 1px solid {C['brand']}; color: {C['brand_pressed']}; font-weight: 600;
-}}
-QPushButton#ChipButton:disabled {{ color: #B5C3BE; background: {C['canvas']}; }}
-QPushButton#ChipButton[tone="danger"]:checked {{ background: {C['danger_soft']}; border-color: {C['danger']}; color: #C23B33; }}
-QPushButton#ChipButton[tone="warning"]:checked {{ background: {C['warning_soft']}; border-color: {C['warning']}; color: #B45F06; }}
-QPushButton#ChipButton[tone="slate"]:checked {{ background: {C['slate_soft']}; border-color: {C['slate']}; color: #4F5D70; }}
+QPushButton#ChipButton:hover {{ background: {C['soft']}; }}
+QPushButton#ChipButton:pressed {{ background: {C['cream_deep']}; }}
+QPushButton#ChipButton:checked {{ background: {C['brand_soft']}; color: {C['brand_text']}; border-bottom: 3px solid {INK}; }}
+QPushButton#ChipButton:disabled {{ color: #C4BACB; background: {C['canvas']}; border-color: #C9BFD0; }}
+QPushButton#ChipButton[tone="danger"]:checked {{ background: {C['coral_soft']}; color: {C['coral_text']}; }}
+QPushButton#ChipButton[tone="warning"]:checked {{ background: {C['peach_soft']}; color: {C['peach_text']}; }}
+QPushButton#ChipButton[tone="slate"]:checked {{ background: {C['sky_soft']}; color: {C['sky_text']}; }}
+QPushButton#ChipButton[tone="sky"]:checked {{ background: {C['sky_soft']}; color: {C['sky_text']}; }}
+QPushButton#ChipButton[tone="lavender"]:checked {{ background: {C['lavender_soft']}; color: {C['lavender_text']}; }}
 
 QPushButton#DangerButton {{
-    background: {C['danger_soft']}; color: {C['danger']}; border: none; border-radius: 12px;
-    padding: 8px 16px; font-weight: 600;
+    background: {C['coral_soft']}; color: {C['coral_text']}; border: 2px solid {INK}; border-bottom: 4px solid {INK};
+    border-radius: 12px; padding: 6px 16px; font-weight: 800;
 }}
-QPushButton#DangerButton:hover {{ background: {C['danger']}; color: #FFFFFF; }}
-QPushButton#DangerButton:pressed {{ background: #C23B33; color: #FFFFFF; }}
+QPushButton#DangerButton:hover {{ background: {C['coral']}; color: #FFFFFF; }}
+QPushButton#DangerButton:pressed {{ border-bottom: 2px solid {INK}; margin-top: 2px; }}
 
 QPushButton#SegTab {{
-    background: transparent; color: {C['muted']}; border: 1px solid transparent; border-radius: 9px;
-    padding: 6px 14px; font-weight: 600; font-size: 12px;
+    background: transparent; color: {C['muted']}; border: 2px solid transparent; border-radius: 9px;
+    padding: 4px 12px; font-weight: 700; font-size: 12px;
 }}
-QPushButton#SegTab:hover {{ color: {C['ink']}; }}
-QPushButton#SegTab:checked {{ background: {C['surface']}; color: {C['ink']}; border: 1px solid {C['border']}; }}
+QPushButton#SegTab:hover {{ color: {C['ink']}; background: #FFFDF8; }}
+QPushButton#SegTab:checked {{ background: {C['surface']}; color: {C['ink']}; border: 2px solid {INK}; }}
 
-QPushButton#IconButton {{
-    background: transparent; border: none; border-radius: 9px; padding: 5px;
-}}
-QPushButton#IconButton:hover {{ background: {C['soft']}; }}
-QPushButton#IconButton:pressed {{ background: #E2EEEA; }}
-QPushButton#IconButton:checked {{ background: {C['brand_soft']}; }}
-QPushButton#IconButton[tone="danger"]:hover {{ background: {C['danger_soft']}; }}
+QPushButton#IconButton {{ background: transparent; border: 2px solid transparent; border-radius: 9px; padding: 4px; }}
+QPushButton#IconButton:hover {{ background: {C['soft']}; border-color: #F0DCC6; }}
+QPushButton#IconButton:pressed {{ background: {C['cream_deep']}; }}
+QPushButton#IconButton:checked {{ background: {C['brand_soft']}; border-color: {C['brand_tint']}; }}
+QPushButton#IconButton[tone="danger"]:hover {{ background: {C['coral_soft']}; border-color: #FFC2CF; }}
 
 QPushButton#CheckCircle {{
-    background: {C['surface']}; border: 2px solid {C['border_strong']}; border-radius: 12px;
-    min-width: 20px; max-width: 20px; min-height: 20px; max-height: 20px; padding: 0px;
+    background: {C['surface']}; border: 2px solid {INK}; border-radius: 11px;
+    min-width: 18px; max-width: 18px; min-height: 18px; max-height: 18px; padding: 0px;
 }}
-QPushButton#CheckCircle:hover {{ border-color: {C['brand']}; background: {C['brand_soft']}; }}
-QPushButton#CheckCircle:checked {{ background: {C['brand']}; border-color: {C['brand']}; }}
+QPushButton#CheckCircle:hover {{ background: {C['brand_soft']}; }}
+QPushButton#CheckCircle:checked {{ background: {C['brand']}; }}
 
 QPushButton#SendButton {{
-    background: {C['brand']}; border: none; border-radius: 19px;
-    min-width: 38px; max-width: 38px; min-height: 38px; max-height: 38px; padding: 0;
+    background: {C['brand']}; border: 2px solid {INK}; border-bottom: 4px solid {INK}; border-radius: 19px;
+    min-width: 34px; max-width: 34px; min-height: 32px; max-height: 32px; padding: 0;
 }}
 QPushButton#SendButton:hover {{ background: {C['brand_hover']}; }}
-QPushButton#SendButton:pressed {{ background: {C['brand_pressed']}; }}
-QPushButton#SendButton:disabled {{ background: {C['brand_disabled']}; }}
+QPushButton#SendButton:pressed {{ border-bottom: 2px solid {INK}; }}
+QPushButton#SendButton:disabled {{ background: {C['brand_disabled']}; border-color: #9C93A6; }}
 
-QPushButton#LinkButton {{
-    background: transparent; border: none; color: {C['brand']}; font-weight: 600; padding: 2px 4px;
-}}
+QPushButton#LinkButton {{ background: transparent; border: none; color: {C['brand_text']}; font-weight: 800; padding: 2px 4px; }}
 QPushButton#LinkButton:hover {{ color: {C['brand_pressed']}; text-decoration: underline; }}
+
+/* inline sticker pills at the back of task cards */
+QPushButton#PillAction {{
+    border: 2px solid {INK}; border-bottom: 3px solid {INK}; border-radius: 11px;
+    padding: 2px 9px; font-size: 11px; font-weight: 800; color: {C['ink']}; background: #FFFFFF;
+}}
+QPushButton#PillAction:pressed {{ border-bottom: 2px solid {INK}; margin-top: 1px; }}
+QPushButton#PillAction[tone="mint"] {{ background: {C['mint_soft']}; color: {C['brand_text']}; }}
+QPushButton#PillAction[tone="mint"]:hover {{ background: {C['brand_tint']}; }}
+QPushButton#PillAction[tone="peach"] {{ background: {C['peach_soft']}; color: {C['peach_text']}; }}
+QPushButton#PillAction[tone="peach"]:hover {{ background: #FFE2C2; }}
+QPushButton#PillAction[tone="sky"] {{ background: {C['sky_soft']}; color: {C['sky_text']}; }}
+QPushButton#PillAction[tone="sky"]:hover {{ background: #D6E9FF; }}
+
+/* SUPER prominent mid-flight block buttons */
+QPushButton#BigSignalButton {{
+    border: 2px solid {INK}; border-bottom: 5px solid {INK}; border-radius: 14px;
+    padding: 6px 14px; font-size: 16px; font-weight: 900; color: #FFFFFF; text-align: left;
+}}
+QPushButton#BigSignalButton:pressed {{ border-bottom: 2px solid {INK}; margin-top: 3px; }}
+QPushButton#BigSignalButton:disabled {{ background: #D8CFDD; color: #FFFFFF; border-color: #9C93A6; }}
+QPushButton#BigSignalButton[tone="late"] {{ background: {C['late']}; }}
+QPushButton#BigSignalButton[tone="late"]:hover {{ background: {C['late_hover']}; }}
+QPushButton#BigSignalButton[tone="tired"] {{ background: {C['lavender']}; }}
+QPushButton#BigSignalButton[tone="tired"]:hover {{ background: {C['lavender_hover']}; }}
+QPushButton#BigSignalButton[tone="tired"]:checked {{ background: {C['lavender_hover']}; border-color: {INK}; }}
+QPushButton#BigSignalButton[tone="urgent"] {{ background: {C['coral']}; }}
+QPushButton#BigSignalButton[tone="urgent"]:hover {{ background: {C['coral_hover']}; }}
+QPushButton#BigSignalMore {{
+    border: 2px solid {INK}; border-bottom: 5px solid {INK}; border-radius: 14px; padding: 0px;
+    background: {C['late']}; color: #FFFFFF; font-size: 13px; font-weight: 900;
+}}
+QPushButton#BigSignalMore:hover {{ background: {C['late_hover']}; }}
+QPushButton#BigSignalMore:pressed {{ border-bottom: 2px solid {INK}; margin-top: 3px; }}
+
+QPushButton#WeekNavButton {{
+    background: {C['surface']}; color: {C['ink']}; border: 2px solid {INK}; border-bottom: 3px solid {INK};
+    border-radius: 10px; padding: 2px 8px; font-weight: 800; font-size: 12px;
+}}
+QPushButton#WeekNavButton:hover {{ background: {C['lemon_soft']}; }}
+QPushButton#WeekNavButton:pressed {{ border-bottom: 2px solid {INK}; margin-top: 1px; }}
 
 /* ---------- inputs ---------- */
 QLineEdit, QPlainTextEdit, QTextEdit, QComboBox, QSpinBox, QDateTimeEdit {{
-    background: {C['surface']}; border: 1px solid {C['border']}; border-radius: 10px;
-    padding: 7px 10px; color: {C['ink']};
+    background: {C['surface']}; border: 2px solid {INK}; border-radius: 10px;
+    padding: 5px 9px; color: {C['ink']};
     selection-background-color: {C['brand_tint']}; selection-color: {C['ink']};
 }}
-QPlainTextEdit, QTextEdit {{ padding: 8px 10px; }}
+QPlainTextEdit, QTextEdit {{ padding: 7px 9px; }}
 QLineEdit, QComboBox, QSpinBox, QDateTimeEdit {{ min-height: 20px; }}
-QLineEdit:hover, QPlainTextEdit:hover, QComboBox:hover, QSpinBox:hover, QDateTimeEdit:hover {{ border-color: #C6DAD3; }}
+QLineEdit:hover, QPlainTextEdit:hover, QComboBox:hover, QSpinBox:hover, QDateTimeEdit:hover {{ background: #FFFEFB; }}
 QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDateTimeEdit:focus {{
-    border: 1px solid {C['brand']};
+    border: 2px solid {C['brand']}; background: #FFFFFF;
 }}
 QLineEdit:disabled, QPlainTextEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDateTimeEdit:disabled {{
-    background: {C['canvas']}; color: {C['subtle']};
+    background: {C['canvas']}; color: {C['subtle']}; border-color: #C9BFD0;
 }}
-QLineEdit[error="true"] {{ border: 1px solid {C['danger']}; }}
-QPlainTextEdit#Composer {{
-    background: transparent; border: none; padding: 9px 4px; font-size: 14px;
-}}
+QLineEdit[error="true"] {{ border: 2px solid {C['coral']}; background: {C['coral_soft']}; }}
+QPlainTextEdit#Composer {{ background: transparent; border: none; padding: 8px 4px; font-size: 14px; }}
 QComboBox {{ padding-right: 30px; }}
 QComboBox::drop-down, QDateTimeEdit::drop-down {{
     subcontrol-origin: padding; subcontrol-position: center right; width: 28px; border: none;
 }}
 QComboBox::down-arrow, QDateTimeEdit::down-arrow {{ {_img('chevron_down')} width: 12px; height: 12px; }}
 QComboBox QAbstractItemView {{
-    background: {C['surface']}; border: 1px solid {C['border']}; border-radius: 10px; padding: 4px;
+    background: {C['surface']}; border: 2px solid {INK}; border-radius: 10px; padding: 4px;
     selection-background-color: {C['brand_soft']}; selection-color: {C['ink']}; outline: 0;
 }}
 QSpinBox {{ padding-right: 26px; }}
-QSpinBox::up-button, QSpinBox::down-button {{
-    subcontrol-origin: border; width: 22px; border: none; background: transparent;
-}}
-QSpinBox::up-button {{ subcontrol-position: top right; border-top-right-radius: 10px; margin-top: 2px; margin-right: 2px; }}
-QSpinBox::down-button {{ subcontrol-position: bottom right; border-bottom-right-radius: 10px; margin-bottom: 2px; margin-right: 2px; }}
+QSpinBox::up-button, QSpinBox::down-button {{ subcontrol-origin: border; width: 22px; border: none; background: transparent; }}
+QSpinBox::up-button {{ subcontrol-position: top right; border-top-right-radius: 9px; margin-top: 2px; margin-right: 2px; }}
+QSpinBox::down-button {{ subcontrol-position: bottom right; border-bottom-right-radius: 9px; margin-bottom: 2px; margin-right: 2px; }}
 QSpinBox::up-button:hover, QSpinBox::down-button:hover {{ background: {C['soft']}; }}
 QSpinBox::up-arrow {{ {_img('chevron_up')} width: 10px; height: 10px; }}
 QSpinBox::down-arrow {{ {_img('chevron_down')} width: 10px; height: 10px; }}
 
-QCheckBox {{ spacing: 8px; background: transparent; }}
-QCheckBox::indicator {{
-    width: 18px; height: 18px; border-radius: 6px; border: 1.5px solid {C['border_strong']}; background: {C['surface']};
-}}
-QCheckBox::indicator:hover {{ border-color: {C['brand']}; }}
-QCheckBox::indicator:checked {{ background: {C['brand']}; border-color: {C['brand']}; {_img('check')} }}
-QCheckBox::indicator:disabled {{ background: {C['canvas']}; border-color: {C['border']}; }}
+QCheckBox, QRadioButton {{ spacing: 8px; background: transparent; font-weight: 600; }}
+QCheckBox::indicator {{ width: 16px; height: 16px; border-radius: 6px; border: 2px solid {INK}; background: {C['surface']}; }}
+QCheckBox::indicator:hover {{ background: {C['brand_soft']}; }}
+QCheckBox::indicator:checked {{ background: {C['brand']}; {_img('check')} }}
+QCheckBox::indicator:disabled {{ background: {C['canvas']}; border-color: #C9BFD0; }}
 
 QCalendarWidget QWidget {{ alternate-background-color: {C['soft']}; }}
-QCalendarWidget QToolButton {{ color: {C['ink']}; background: transparent; border-radius: 8px; padding: 4px 8px; font-weight: 600; }}
+QCalendarWidget QToolButton {{ color: {C['ink']}; background: transparent; border-radius: 8px; padding: 4px 8px; font-weight: 800; }}
 QCalendarWidget QToolButton:hover {{ background: {C['soft']}; }}
 QCalendarWidget QAbstractItemView {{ selection-background-color: {C['brand']}; selection-color: #FFFFFF; }}
 
@@ -619,17 +737,18 @@ QTabWidget::pane {{ border: none; top: 0px; background: transparent; }}
 QTabWidget::tab-bar {{ left: 0px; }}
 QTabBar {{ background: transparent; }}
 QTabBar::tab {{
-    background: transparent; color: {C['muted']}; padding: 8px 16px; margin: 0 4px 10px 0;
-    border: 1px solid transparent; border-radius: 10px; font-weight: 600;
+    background: transparent; color: {C['muted']}; padding: 6px 14px; margin: 0 6px 10px 0;
+    border: 2px solid transparent; border-radius: 11px; font-weight: 800;
 }}
 QTabBar::tab:hover:!selected {{ background: {C['soft']}; color: {C['ink']}; }}
-QTabBar::tab:selected {{ background: {C['surface']}; color: {C['ink']}; border: 1px solid {C['border']}; }}
+QTabBar::tab:selected {{ background: {C['surface']}; color: {C['ink']}; border: 2px solid {INK}; border-bottom: 4px solid {INK}; }}
 
 /* ---------- menus ---------- */
-QMenu {{ background: {C['surface']}; border: 1px solid {C['border']}; border-radius: 12px; padding: 6px; }}
-QMenu::item {{ padding: 7px 18px 7px 12px; border-radius: 8px; color: {C['ink']}; }}
-QMenu::item:selected {{ background: {C['brand_soft']}; color: {C['brand_pressed']}; }}
-QMenu::separator {{ height: 1px; background: {C['border']}; margin: 4px 6px; }}
+QMenu {{ background: {C['surface']}; border: 2px solid {INK}; border-radius: 12px; padding: 6px; }}
+QMenu::item {{ padding: 7px 18px 7px 12px; border-radius: 8px; color: {C['ink']}; font-weight: 600; }}
+QMenu::item:selected {{ background: {C['lemon_soft']}; color: {C['ink']}; }}
+QMenu::item:disabled {{ color: {C['subtle']}; }}
+QMenu::separator {{ height: 2px; background: {C['hairline']}; margin: 4px 6px; }}
 
 /* ---------- scrollbars ---------- */
 QScrollBar:vertical {{ background: transparent; width: 10px; margin: 4px 2px 4px 2px; }}
@@ -642,16 +761,16 @@ QScrollBar::add-line, QScrollBar::sub-line {{ width: 0px; height: 0px; backgroun
 QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 
 QMessageBox {{ background: {C['surface']}; }}
-QMessageBox QLabel {{ color: {C['ink']}; }}
+QMessageBox QLabel {{ color: {C['ink']}; font-weight: 600; }}
 """
-del C
+del C, INK
 
 
 def apply_theme(app: QApplication) -> None:
-    """Convenience: install the stylesheet + a matching base font/palette on the app."""
+    """Convenience: install the stylesheet + a matching rounded base font on the app."""
     app.setStyle("Fusion")
-    font = QFont("Segoe UI")
-    font.setFamilies(["Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC"])
+    font = QFont(FONT_FAMILIES[0])
+    font.setFamilies(FONT_FAMILIES)
     font.setPixelSize(13)
     font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
     app.setFont(font)
@@ -666,10 +785,15 @@ def ensure_styled(widget: QWidget) -> None:
 
 
 def apply_shadow(widget: QWidget, blur: int = 24, y_offset: int = 6, alpha: int = 18) -> None:
+    """2D sticker depth: a crisp, *un-blurred* warm offset under the ink outline (never a soft glow).
+
+    ``blur`` / ``alpha`` are accepted for backwards compatibility and intentionally ignored.
+    """
+    del blur, alpha
     effect = QGraphicsDropShadowEffect(widget)
-    effect.setBlurRadius(blur)
-    effect.setOffset(0, y_offset)
-    effect.setColor(QColor(21, 32, 29, max(0, min(255, alpha))))
+    effect.setBlurRadius(0)
+    effect.setOffset(0, max(2, min(4, int(round(y_offset / 2.0)) or 3)))
+    effect.setColor(QColor(COLORS["depth"]))
     widget.setGraphicsEffect(effect)
 
 
@@ -1018,7 +1142,7 @@ class FlowLayout(QLayout):
 
 
 class ToggleSwitch(QAbstractButton):
-    """Animated iOS-style pill switch (checkable)."""
+    """Chunky 2D sticker pill switch (checkable) with an ink outline."""
 
     def __init__(self, checked: bool = False, parent: QWidget | None = None):
         super().__init__(parent)
@@ -1029,12 +1153,12 @@ class ToggleSwitch(QAbstractButton):
         self._pos = 1.0 if checked else 0.0
         self._anim = QVariantAnimation(self)
         self._anim.setDuration(180)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutBack)
         self._anim.valueChanged.connect(self._on_anim)
         self.toggled.connect(self._animate)
 
     def sizeHint(self) -> QSize:  # noqa: N802
-        return QSize(40, 24)
+        return QSize(46, 28)
 
     def _on_anim(self, value) -> None:
         self._pos = float(value)
@@ -1056,24 +1180,28 @@ class ToggleSwitch(QAbstractButton):
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        w, h = 40.0, 24.0
+        w, h = 42.0, 22.0
         ox = (self.width() - w) / 2
-        oy = (self.height() - h) / 2
-        track = blend(COLORS["border_strong"], COLORS["brand"], self._pos)
+        oy = (self.height() - h) / 2 - 1
+        pos = max(0.0, min(1.0, self._pos))
+        ink = QColor(COLORS["line"])
         if not self.isEnabled():
-            track.setAlphaF(0.45)
+            ink.setAlphaF(0.4)
         p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(ink)
+        p.drawRoundedRect(QRectF(ox, oy + 2.5, w, h), h / 2, h / 2)  # hard sticker depth
+        track = blend(COLORS["hairline"], COLORS["brand"], pos)
         p.setBrush(track)
+        p.setPen(QPen(ink, 2))
         p.drawRoundedRect(QRectF(ox, oy, w, h), h / 2, h / 2)
-        knob_x = ox + 3 + self._pos * (w - h)
-        p.setBrush(QColor(0, 0, 0, 28))
-        p.drawEllipse(QRectF(knob_x, oy + 4, h - 6, h - 6))
+        knob = h - 8
+        knob_x = ox + 4 + self._pos * (w - knob - 8)
         p.setBrush(QColor("#FFFFFF"))
-        p.drawEllipse(QRectF(knob_x, oy + 3, h - 6, h - 6))
+        p.drawEllipse(QRectF(knob_x, oy + 4, knob, knob))
 
 
 class BusyIndicator(QWidget):
-    """Slim indeterminate jade progress line (pure QPainter, animates only while running)."""
+    """Slim indeterminate candy progress line (pure QPainter, animates only while running)."""
 
     def __init__(self, parent: QWidget | None = None, height: int = 3):
         super().__init__(parent)
@@ -1184,13 +1312,107 @@ def device_pixel_ratio() -> float:
     return float(screen.devicePixelRatio()) if screen else 1.0
 
 
+# ---------------------------------------------------------------------------
+# 2D stationery painting helpers (shared by custom-painted widgets)
+# ---------------------------------------------------------------------------
+def asset_root() -> Path:
+    """Bundled ``assets`` folder — PyInstaller-safe (``sys._MEIPASS``)."""
+    return Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2])) / "assets"
+
+
+def avatars_dir() -> Path:
+    return asset_root() / "avatars"
+
+
+def paint_dot_grid(p: QPainter, rect: QRectF, spacing: float = 22.0, color: str | QColor | None = None,
+                   radius: float = 1.25) -> None:
+    """Softly painted notebook dot grid inside ``rect``."""
+    p.save()
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(color or COLORS["dot"]))
+    x0 = rect.left() + spacing / 2
+    y = rect.top() + spacing / 2
+    while y < rect.bottom():
+        x = x0
+        while x < rect.right():
+            p.drawEllipse(QPointF(x, y), radius, radius)
+            x += spacing
+        y += spacing
+    p.restore()
+
+
+def paint_sticker(p: QPainter, rect: QRectF, radius: float = 16.0, fill: str | QColor = "#FFFFFF",
+                  border: str | QColor | None = None, border_width: float = 2.0, depth: float = 3.0,
+                  depth_color: str | QColor | None = None) -> QPainterPath:
+    """Hard-edged 2D sticker: flat offset depth + filled body with crisp ink outline.
+
+    ``rect`` is the full area including depth; the body occupies ``rect`` minus ``depth`` at the bottom.
+    Returns the body path (useful for clipping inner decorations).
+    """
+    half = border_width / 2.0
+    body = QRectF(rect.left() + half, rect.top() + half, rect.width() - border_width,
+                  rect.height() - border_width - depth)
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    if depth > 0:
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(depth_color or COLORS["depth"]))
+        p.drawRoundedRect(body.translated(0, depth), radius, radius)
+    path = QPainterPath()
+    path.addRoundedRect(body, radius, radius)
+    p.setBrush(QColor(fill) if not isinstance(fill, QBrush) else fill)
+    p.setPen(QPen(QColor(border or COLORS["line"]), border_width) if border_width > 0 else Qt.PenStyle.NoPen)
+    p.drawPath(path)
+    p.restore()
+    return path
+
+
+def heart_path(cx: float, cy: float, size: float) -> QPainterPath:
+    """Chubby 2D heart centred on (cx, cy); ``size`` ≈ half-width."""
+    s = size
+    path = QPainterPath(QPointF(cx, cy + s * 0.95))
+    path.cubicTo(QPointF(cx - s * 1.25, cy + s * 0.15), QPointF(cx - s * 1.05, cy - s * 0.95), QPointF(cx, cy - s * 0.38))
+    path.cubicTo(QPointF(cx + s * 1.05, cy - s * 0.95), QPointF(cx + s * 1.25, cy + s * 0.15), QPointF(cx, cy + s * 0.95))
+    path.closeSubpath()
+    return path
+
+
+def sparkle_path(cx: float, cy: float, size: float, pinch: float = 0.2) -> QPainterPath:
+    """Four-point anime sparkle (✦)."""
+    k = size * pinch
+    path = QPainterPath(QPointF(cx, cy - size))
+    path.quadTo(QPointF(cx + k, cy - k), QPointF(cx + size, cy))
+    path.quadTo(QPointF(cx + k, cy + k), QPointF(cx, cy + size))
+    path.quadTo(QPointF(cx - k, cy + k), QPointF(cx - size, cy))
+    path.quadTo(QPointF(cx - k, cy - k), QPointF(cx, cy - size))
+    path.closeSubpath()
+    return path
+
+
+class PaperCanvas(QWidget):
+    """Plain container that paints warm cream notebook paper with a subtle dot grid."""
+
+    def __init__(self, parent: QWidget | None = None, spacing: float = 22.0, fill: str | None = None):
+        super().__init__(parent)
+        self._spacing = spacing
+        self._fill = fill or COLORS["paper"]
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(self._fill))
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        paint_dot_grid(p, QRectF(self.rect()), self._spacing)
+
+
 __all__ = [
     "COLORS", "PRIORITY_STYLES", "RISK_STYLES", "MOOD_PALETTES", "MOOD_LABELS", "BADGE_TONES", "APP_QSS",
-    "FONT_STACK", "MONO_STACK", "ICON_NAMES",
+    "FONT_STACK", "FONT_FAMILIES", "MONO_STACK", "ICON_NAMES",
     "apply_shadow", "apply_theme", "ensure_styled", "repolish", "set_prop", "normalize_lang", "pick",
     "make_icon", "icon_pixmap", "make_badge", "set_badge", "make_pill", "style_pill", "make_label",
     "make_button", "make_icon_button", "make_divider", "clear_layout", "blend",
     "parse_iso", "to_iso", "now_local", "local_tz", "format_clock", "format_datetime", "format_minutes",
     "format_countdown", "format_window", "day_label", "preset_deadline",
     "ElidedLabel", "FlowLayout", "ToggleSwitch", "BusyIndicator", "TypingDots", "scroll_to_bottom_later",
+    "asset_root", "avatars_dir", "paint_dot_grid", "paint_sticker", "heart_path", "sparkle_path", "PaperCanvas",
 ]

@@ -6,8 +6,10 @@ if (-not (Test-Path $py)) {
     throw "Virtual environment not found at $py"
 }
 
-Write-Host "[1/3] Generating MotePlanner icon..."
-& $py "scripts\generate_icon.py"
+Write-Host "[1/3] Checking MotePlanner icon..."
+if (-not (Test-Path (Join-Path $PSScriptRoot "assets\mote.ico"))) {
+    & $py "scripts\generate_icon.py"
+}
 
 Write-Host "[2/3] Ensuring PyInstaller is installed..."
 & $py -m pip show pyinstaller *> $null

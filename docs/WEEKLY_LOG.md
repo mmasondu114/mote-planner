@@ -61,6 +61,16 @@ To maximize engineering quality across distinct domains, development followed a 
   - Packaged via PyInstaller (`MotePlanner.spec` + `build_exe.ps1`) into a single **37.41 MB** `--onefile --windowed` executable (`dist\MotePlanner.exe`) with custom multi-resolution Mote orb icon (`assets/mote.ico`) and zero QtWebEngine/Quick/3D bloat.
   - Verified live launch of `dist\MotePlanner.exe`: native Windows GUI window created, embedded FastAPI `/api/health` & `/api/bootstrap` online, 5-case MACP benchmark `30 -> 100 (+70)`, and SQLite persistence confirmed across full close & restart (`%LOCALAPPDATA%\MotePlanner\mote_planner.db`).
 
+### v2 Aesthetic & Interaction Overhaul (2026-11-28 Evening)
+- **Eliminated Generic AI-App Aesthetics**: Replaced the corporate mint-gray look and glowing orb with a warm-cream 2D Japanese stationery visual language (`#FFFBF4` dot-grid paper, crisp `#2D2638` ink borders, hard 2D sticker depth, candy pastel accents).
+- **Community 2D AI-chan Companions (`assets/avatars/`)**: Integrated 6 real community-drawn 2D AI-chan portraits (`DeepSeek 娘`, `Claude 娘`, `ChatGPT 娘`, `Gemini 娘` unified chibi lineup + full illustrations by `yingchuishiting` & `ioniccrystal`, plus custom PNG import) switchable live inside **Settings** with attribution recorded in `assets/avatars/CREDITS.md`.
+- **Interactive Week Calendar & Giant Center Day Timetable**:
+  - Desktop default vertical small day cells (`Sun → Sat`, configurable to `Mon → Sun` or horizontal strip in Settings); clicking any mini day cell immediately switches the giant center timetable to that day.
+  - Giant center focal day card splits the day into clear time segments (`Morning`, `Afternoon`, `Evening`), switchable between **Vertical** and **Horizontal** timetable views; clicking **any blank time slot** opens `TaskDialog` pre-filled with that exact date & hour.
+  - Defaults to a **clean empty calendar (0 fake example tasks)** on first launch.
+  - Moved **`提前完成` / `推到明天` / `推到后面`** directly to the back of every task card (backed by atomic Undo), while upgrading **`晚了 45 分钟` / `有点累了` / `紧急插入`** into high-contrast, chunky 2D quick-signal buttons under AI-chan.
+- **Verification**: `44 / 44` backend pytest passed, `9 / 9` v2 native Windows GUI E2E checks passed (0 WebView references), and standalone `dist\MotePlanner.exe` rebuilt and live-tested.
+
 ---
 
 ## Week 4 Plan (Upcoming)
