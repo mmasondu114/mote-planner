@@ -17,7 +17,7 @@ Mote Planner is an interactive scheduling and deadline-management desktop applic
 - **Page 1 — 2D Calendar & Dual-Rail Workspace (`日历任务`)**:
   - **Left Rail (10% / 80% / 10%)**: Middle 80% displays the 7 week mini-cells (`Sun → Sat` or `Mon → Sun`); clicking the clean 10% top blank zone smoothly slides to **Previous Week**, and clicking the 10% bottom blank zone slides to **Next Week**.
   - **Giant Center Timetable**: Dot-grid 2D notebook showing `上午` / `下午` / `晚上` time segments (animated vertical ↔ horizontal toggle), blank-slot click to create a task pre-filled with that date & hour, and inline `提前完成` / `推到明天` / `推到后面` at the back of every task card.
-  - **Right Rail 1**: Large crisp HiDPI (`224px` on 1K / `248px` on 2K) **ZipZipPipe 2D AI-chan** companion stage supporting BOTH **Full-HD Standard Art (`目前立绘`)** and **Full-HD Q-Chibi (`Q版萌系`)**, with **60fps 2D differential expressions & body actions** (`///` cheek blush, manga sweatdrop, shock vibration lines, bouncing `♪ ♫` notes, curious `💡` lightbulb, head tilt, double-hop, sleepy nod, plus `摸头 / 打气 / 歪头 / 犯困` triggers), **community-lore persona voice lines**, and prominent **`一键告诉 {品牌}`** buttons (`晚了 45 分钟`, `有点累了`, `紧急插入`) that auto-switch when you connect an Agent.
+  - **Right Rail 1**: Large crisp HiDPI (`224px` on 1K / `248px` on 2K) **ZipZipPipe 2D AI-chan** companion stage supporting BOTH **Full-HD Standard Art (`目前立绘`)** and **Full-HD Q-Chibi (`Q版萌系`)**, with **120 hand-drawn pixel-locked anime facial expression variants** (`neutral`, `blink`, `happy`, `shy`, `sleepy`, `surprised`, `wink` across all 10 characters × both Standard & Chibi), smooth cross-fade transitions, natural periodic blinking, poised vertical breathing (zero cardboard sideways wobbling), a 1-line `开心 / 害羞 / 俏皮 / 犯困 / 惊慌` expression switcher strip, **community-lore persona voice lines**, and prominent **`一键告诉 {品牌}`** buttons (`晚了 45 分钟`, `有点累了`, `紧急插入`) that auto-switch when you connect an Agent.
   - **Right Rail 2**: User-customizable front-layer **ZipZipPipe AI-chan** quick-switch wall (pick which characters appear in Settings), **Upcoming DDL Radar**, and active Agent quick-switcher.
   - **4 Workspace Layout Presets**: Switch freely in Settings between **`经典四栏` (`balanced`)**, **`三栏精简` (`compact`)**, **`AI 娘在左侧` (`companion_left`)**, and **`顶栏周历宽屏` (`focus_wide`)**.
   - **Full Tactile Motion & Selectable Click Particles**: 60fps hover-lift + click squish-rebound (`HoverPressMotion`), **6 click particle styles × 3 intensity levels (`少 / 中 / 多`)** in Settings with instant live preview, and directional slide/fade transitions across every view switch.
@@ -28,9 +28,13 @@ Mote Planner is an interactive scheduling and deadline-management desktop applic
   - **3-Second First-Launch Taste Picker (`QuickWelcomeDialog`)**: Minimal 3-tap starter card (AI-chan + Standard/Chibi + primary focus) — straight into the core calendar.
   - **Settings Dialog** (Standard vs Q-Chibi toggle, all 10 ZipZipPipe AI-chans with front-layer `首页显示` switches, 6 click particle styles + `少 / 中 / 多` intensity, 4 workspace layout presets, custom PNG upload & focus rhythm)
 
-| Local AI Auto-Discovery (`Claude Code / Codex / ChatGPT / Gemini / DeepSeek`) | Unified New Task + Quick-Add Tab |
+| Hand-Drawn 7-Expression Lineup (10 AI-chans × Std & Chibi) | Main Window — DeepSeek-tan Shy Expression (`害羞`) |
 |---|---|
-| ![Local Agent Auto-Discovery](docs/screenshots/15_agent_auto_discover_v5.png) | ![Unified New Task](docs/screenshots/14_new_task_quick_tab_v5.png) |
+| ![Hand-Drawn Expressions](docs/screenshots/19_expr_showcase_live_v6.png) | ![Main Shy Expression](docs/screenshots/20_main_window_shy_expr_v6.png) |
+
+| Local AI Auto-Discovery (`Claude Code / Codex / ChatGPT / Gemini / DeepSeek`) | Main Window — Gemini-tan Q-Chibi Happy Expression (`开心`) |
+|---|---|
+| ![Local Agent Auto-Discovery](docs/screenshots/15_agent_auto_discover_v5.png) | ![Main Chibi Happy](docs/screenshots/21_main_window_chibi_happy_v6.png) |
 
 | Settings: Particle Intensity (`少/中/多`) & Layout Presets | AI-chan on Left + Blush Expression + High FX Burst |
 |---|---|

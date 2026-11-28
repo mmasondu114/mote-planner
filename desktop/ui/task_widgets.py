@@ -146,10 +146,11 @@ _T: dict[str, tuple[str, str]] = {
     "dlg_quick_sample": ("填入示例语音", "Insert Voice Sample"),
     "dlg_quick_photo": ("拍照 / 传截图", "Upload Photo"),
     "dlg_quick_empty": ("先输入任务文字或上传一张图片吧～", "Enter some task text or attach a photo first"),
-    "act_pat": ("摸头", "Pat"),
-    "act_cheer": ("打气", "Cheer"),
-    "act_tilt": ("歪头", "Tilt"),
+    "act_happy": ("开心", "Happy"),
+    "act_shy": ("害羞", "Shy"),
+    "act_wink": ("俏皮", "Wink"),
     "act_sleepy": ("犯困", "Sleepy"),
+    "act_surprised": ("惊慌", "Shock"),
     # Per-task inline buttons
     "btn_early": ("提前完成", "Done Early"),
     "btn_tomorrow": ("推到明天", "Tomorrow"),
@@ -1734,27 +1735,32 @@ class TaskListPage(PaperCanvas):
         self._pet_widget.clicked.connect(self.pet_patted.emit)
         pc_lay.addWidget(self._pet_widget, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        # Cute 1-line differential expression & body-action play strip!
+        # Real hand-drawn 表情差分 switcher strip (click to lock expression, click again for default + auto-blink)
         act_row = QHBoxLayout()
-        act_row.setSpacing(4)
+        act_row.setSpacing(3)
         self._pet_action_btns: dict[str, QPushButton] = {}
-        for act_key, lbl_key, tint in (
-            ("shy_blush", "act_pat", COLORS["coral_soft"]),
-            ("cheer_wiggle", "act_cheer", COLORS["mint_soft"]),
-            ("head_tilt", "act_tilt", COLORS["lemon_soft"]),
-            ("sleepy_nod", "act_sleepy", COLORS["lavender_soft"]),
-        ):
+        self._pet_expr_meta = (
+            ("happy", "act_happy", COLORS["mint_soft"]),
+            ("shy", "act_shy", COLORS["coral_soft"]),
+            ("wink", "act_wink", COLORS["lemon_soft"]),
+            ("sleepy", "act_sleepy", COLORS["lavender_soft"]),
+            ("surprised", "act_surprised", COLORS["peach_soft"]),
+        )
+        for expr_key, lbl_key, tint in self._pet_expr_meta:
             ab = QPushButton("", self._pet_card)
+            ab.setCheckable(True)
             ab.setCursor(Qt.CursorShape.PointingHandCursor)
             ab.setStyleSheet(
                 f"QPushButton {{ background: {tint}; color: {COLORS['ink']}; border: 1.3px solid {COLORS['line']};"
-                f" border-bottom: 2px solid {COLORS['line']}; border-radius: 8px; padding: 2px 5px; font-size: 10px; font-weight: 800; }}"
+                f" border-bottom: 2px solid {COLORS['line']}; border-radius: 8px; padding: 2px 3px; font-size: 10px; font-weight: 800; }}"
                 f"QPushButton:hover {{ background: {COLORS['surface']}; }}"
+                f"QPushButton:checked {{ background: {COLORS['brand']}; color: #FFFFFF; border-color: {COLORS['line']}; }}"
             )
-            ab.clicked.connect(lambda _=False, a=act_key: self._trigger_pet_expr(a))
-            install_motion(ab, rest_y=0.8, hover_y=3.2, press_y=0.0)
-            self._pet_action_btns[act_key] = ab
+            ab.clicked.connect(lambda _=False, e=expr_key: self._trigger_pet_expr(e))
+            install_motion(ab, rest_y=0.8, hover_y=3.0, press_y=0.0)
+            self._pet_action_btns[expr_key] = ab
             act_row.addWidget(ab, 1)
+        self._pet_widget.expression_changed.connect(self._sync_pet_expr_buttons)
         pc_lay.addLayout(act_row)
 
         # Comic speech bubble
@@ -2171,15 +2177,11 @@ class TaskListPage(PaperCanvas):
         aid, _ = active_avatar()
         self._pet_name_lbl.setText(avatar_display_name(aid, lang))
         self._switch_avatar_btn.setText(_t("change_avatar", lang))
-        for act_key, lbl_key in (
-            ("shy_blush", "act_pat"),
-            ("cheer_wiggle", "act_cheer"),
-            ("head_tilt", "act_tilt"),
-            ("sleepy_nod", "act_sleepy"),
-        ):
-            btn = self._pet_action_btns.get(act_key)
+        for expr_key, lbl_key, _tint in self._pet_expr_meta:
+            btn = self._pet_action_btns.get(expr_key)
             if btn is not None:
                 btn.setText(_t(lbl_key, lang))
+        self._sync_pet_expr_buttons(self._pet_widget.expression())
 
         # Prefer server persona whisper (includes pat/completed reactions); fallback to local persona table
         whisper = pet.get("whisper_en") if lang == "en" else pet.get("whisper")
@@ -2309,10 +2311,27 @@ class TaskListPage(PaperCanvas):
             play_slide_transition(self._tt_scroll, before_pm, direction="fade", duration_ms=220)
         self.timetable_orientation_toggled.emit(self._tt_orient)
 
-    def _trigger_pet_expr(self, action: str) -> None:
-        self._pet_widget.play_action(action)
-        if action == "shy_blush":
-            self.pet_patted.emit()
+    def set_pet_expression(self, expr: str | None, *, hold_seconds: float | None = 3.8) -> None:
+        """Drive the AI-chan's real hand-drawn facial expression from app events or user clicks."""
+        self._pet_widget.set_expression(expr, hold_seconds=hold_seconds, animate=True)
+        self._sync_pet_expr_buttons(self._pet_widget.expression())
+
+    def _sync_pet_expr_buttons(self, active_expr: str) -> None:
+        locked = self._pet_widget.locked_expression()
+        shown = locked or (active_expr if active_expr not in ("neutral", "blink") else "")
+        for expr_key, btn in self._pet_action_btns.items():
+            btn.blockSignals(True)
+            btn.setChecked(expr_key == shown)
+            btn.blockSignals(False)
+
+    def _trigger_pet_expr(self, expr: str) -> None:
+        if self._pet_widget.locked_expression() == expr:
+            self._pet_widget.set_expression(None, animate=False)
+        else:
+            self._pet_widget.set_expression(expr, hold_seconds=None, animate=True)
+            if expr == "shy":
+                self.pet_patted.emit()
+        self._sync_pet_expr_buttons(self._pet_widget.expression())
 
     def _open_create_dialog(self, hour: int | None, start_quick_tab: bool = False) -> None:
         sel = self._selected_date

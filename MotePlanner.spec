@@ -1,7 +1,16 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller specification for standalone MotePlanner.exe (Pure PySide6, Zero WebView)."""
 
+from pathlib import Path
 from PyInstaller.utils.hooks import collect_submodules
+
+expr_datas = []
+_expr_root = Path("assets/avatars/expressions")
+if _expr_root.is_dir():
+    for _p in sorted(_expr_root.rglob("*")):
+        if _p.is_file():
+            _rel_dir = str(_p.parent).replace("\\", "/")
+            expr_datas.append((str(_p).replace("\\", "/"), _rel_dir))
 
 hidden_imports = [
     "uvicorn.logging",
@@ -95,7 +104,7 @@ a = Analysis(
         ("assets/avatars/chibi/ai_qwen.png", "assets/avatars/chibi"),
         ("assets/avatars/chibi/ai_doubao.png", "assets/avatars/chibi"),
         ("assets/avatars/chibi/ai_minimax.png", "assets/avatars/chibi"),
-    ],
+    ] + expr_datas,
     hiddenimports=hidden_imports,
     hookspath=[],
     hooksconfig={},

@@ -1,0 +1,122 @@
+{
+  "chibi/ai_chatgpt": [
+    83,
+    115,
+    323,
+    260
+  ],
+  "chibi/ai_claude": [
+    83,
+    100,
+    322,
+    253
+  ],
+  "chibi/ai_deepseek": [
+    73,
+    145,
+    332,
+    267
+  ],
+  "chibi/ai_doubao": [
+    52,
+    114,
+    324,
+    260
+  ],
+  "chibi/ai_gemini": [
+    94,
+    85,
+    308,
+    260
+  ],
+  "chibi/ai_glm": [
+    90,
+    135,
+    308,
+    260
+  ],
+  "chibi/ai_grok": [
+    92,
+    103,
+    308,
+    260
+  ],
+  "chibi/ai_kimi": [
+    85,
+    106,
+    308,
+    260
+  ],
+  "chibi/ai_minimax": [
+    87,
+    181,
+    332,
+    269
+  ],
+  "chibi/ai_qwen": [
+    92,
+    110,
+    308,
+    260
+  ],
+  "standard/ai_chatgpt": [
+    210,
+    113,
+    256,
+    244
+  ],
+  "standard/ai_claude": [
+    208,
+    58,
+    237,
+    219
+  ],
+  "standard/ai_deepseek": [
+    148,
+    105,
+    289,
+    256
+  ],
+  "standard/ai_doubao": [
+    52,
+    114,
+    324,
+    260
+  ],
+  "standard/ai_gemini": [
+    179,
+    92,
+    296,
+    263
+  ],
+  "standard/ai_glm": [
+    155,
+    96,
+    234,
+    207
+  ],
+  "standard/ai_grok": [
+    270,
+    232,
+    256,
+    226
+  ],
+  "standard/ai_kimi": [
+    205,
+    177,
+    282,
+    251
+  ],
+  "standard/ai_minimax": [
+    87,
+    181,
+    332,
+    269
+  ],
+  "standard/ai_qwen": [
+    192,
+    95,
+    247,
+    219
+  ]
+}

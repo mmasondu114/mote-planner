@@ -8,6 +8,7 @@ No WebView / WebEngine anywhere.
 """
 from __future__ import annotations
 
+import json
 import math
 import os
 import random
@@ -169,8 +170,68 @@ def _valid_avatar_style(style: str | None) -> str:
     return "chibi" if str(style or "").strip().lower() == "chibi" else "standard"
 
 
+EXPRESSION_NAMES: tuple[str, ...] = ("neutral", "blink", "happy", "shy", "sleepy", "surprised", "wink")
+
+_MOOD_TO_EXPRESSION: dict[str, str] = {
+    "calm": "neutral",
+    "focused": "neutral",
+    "cheering": "happy",
+    "cozy_tired": "sleepy",
+    "alert": "surprised",
+    "thinking": "neutral",
+}
+
+_ACTION_TO_EXPRESSION: dict[str, str] = {
+    "neutral": "neutral",
+    "blink": "blink",
+    "happy": "happy",
+    "happy_hop": "happy",
+    "cheer_wiggle": "happy",
+    "shy": "shy",
+    "shy_blush": "shy",
+    "sleepy": "sleepy",
+    "sleepy_nod": "sleepy",
+    "surprised": "surprised",
+    "shock_shake": "surprised",
+    "wink": "wink",
+    "head_tilt": "wink",
+}
+
 _PIX_CACHE: dict[tuple, QPixmap] = {}
 _CUTOUT_CACHE: dict[int, bool] = {}
+_EXPR_MANIFEST: dict[str, list[int]] | None = None
+
+
+def _valid_expression(expr: str | None) -> str:
+    e = str(expr or "neutral").strip().lower()
+    return e if e in EXPRESSION_NAMES else "neutral"
+
+
+def _load_expr_manifest() -> dict[str, list[int]]:
+    global _EXPR_MANIFEST
+    if _EXPR_MANIFEST is None:
+        mpath = avatars_dir() / "expressions" / "manifest.json"
+        if mpath.is_file():
+            try:
+                data = json.loads(mpath.read_text(encoding="utf-8"))
+                _EXPR_MANIFEST = data if isinstance(data, dict) else {}
+            except Exception:
+                _EXPR_MANIFEST = {}
+        else:
+            _EXPR_MANIFEST = {}
+    return _EXPR_MANIFEST
+
+
+def has_expression_pack(avatar_id: str, style: str | None = None) -> bool:
+    """True when real hand-drawn facial expression patches exist for ``avatar_id`` in ``style``."""
+    aid = _valid_avatar_id(avatar_id)
+    if aid == "custom":
+        return False
+    st = _valid_avatar_style(style if style is not None else active_avatar_style())
+    key = f"{st}/{aid}"
+    if key in _load_expr_manifest():
+        return (avatars_dir() / "expressions" / st / aid / "happy.png").is_file()
+    return False
 
 
 def _placeholder_pixmap() -> QPixmap:
@@ -195,8 +256,11 @@ def resolve_avatar_pixmap(
     avatar_id: str,
     custom_path: str | None = None,
     style: str | None = None,
+    expression: str = "neutral",
 ) -> QPixmap:
-    """Full-resolution transparent 2D character PNG for ``avatar_id`` in ``standard`` or ``chibi`` style."""
+    """Full-resolution transparent 2D character PNG for ``avatar_id`` in ``standard`` or ``chibi`` style,
+    with optional pixel-locked hand-drawn facial expression (``neutral``, ``blink``, ``happy``, ``shy``,
+    ``sleepy``, ``surprised``, ``wink``)."""
     if avatar_id == "custom" and custom_path and os.path.isfile(custom_path):
         try:
             mtime = os.path.getmtime(custom_path)
@@ -215,19 +279,44 @@ def resolve_avatar_pixmap(
             return pm
     st = _valid_avatar_style(style if style is not None else active_avatar_style())
     meta = _CATALOG_BY_ID.get(_valid_avatar_id(avatar_id), _CATALOG_BY_ID[DEFAULT_AVATAR_ID])
-    key = ("bundled", meta["id"], st)
-    cached = _PIX_CACHE.get(key)
-    if cached is not None:
-        return cached
-    base_dir = avatars_dir()
-    path = (base_dir / "chibi" / meta["filename"]) if st == "chibi" else (base_dir / meta["filename"])
-    if not path.is_file():
-        path = base_dir / meta["filename"]
-    pm = QPixmap(str(path))
-    if pm.isNull():
-        pm = _placeholder_pixmap()
-    _PIX_CACHE[key] = pm
-    return pm
+    expr = _valid_expression(expression)
+
+    base_key = ("bundled", meta["id"], st)
+    base_pm = _PIX_CACHE.get(base_key)
+    if base_pm is None:
+        base_dir = avatars_dir()
+        path = (base_dir / "chibi" / meta["filename"]) if st == "chibi" else (base_dir / meta["filename"])
+        if not path.is_file():
+            path = base_dir / meta["filename"]
+        base_pm = QPixmap(str(path))
+        if base_pm.isNull():
+            base_pm = _placeholder_pixmap()
+        _PIX_CACHE[base_key] = base_pm
+
+    if expr == "neutral":
+        return base_pm
+
+    expr_key = ("bundled_expr", meta["id"], st, expr)
+    cached_expr = _PIX_CACHE.get(expr_key)
+    if cached_expr is not None:
+        return cached_expr
+
+    manifest = _load_expr_manifest()
+    mkey = f"{st}/{meta['id']}"
+    rect = manifest.get(mkey)
+    patch_path = avatars_dir() / "expressions" / st / meta["id"] / f"{expr}.png"
+    if rect and len(rect) == 4 and patch_path.is_file():
+        patch_pm = QPixmap(str(patch_path))
+        if not patch_pm.isNull():
+            composed = base_pm.copy()
+            painter = QPainter(composed)
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            painter.drawPixmap(int(rect[0]), int(rect[1]), patch_pm)
+            painter.end()
+            _PIX_CACHE[expr_key] = composed
+            return composed
+
+    return base_pm
 
 
 def is_cutout(pm: QPixmap) -> bool:
@@ -297,11 +386,12 @@ def _face_geometry(avatar_id: str, pm: QPixmap) -> tuple[float, float, float]:
 
 def paint_face_badge(p: QPainter, center: QPointF, radius: float, avatar_id: str, custom_path: str | None,
                      mood: str = "calm", ring: float = 2.0, depth: float = 0.0, bob: float = 0.0,
-                     style: str | None = None) -> None:
+                     style: str | None = None, expression: str | None = None) -> None:
     """Circular cropped cute anime face portrait with pastel backdrop + crisp ink ring."""
     meta = avatar_meta(avatar_id)
     pal = MOOD_PALETTES.get(mood, MOOD_PALETTES["calm"])
-    pm = resolve_avatar_pixmap(avatar_id, custom_path, style=style)
+    expr = _valid_expression(expression) if expression is not None else "neutral"
+    pm = resolve_avatar_pixmap(avatar_id, custom_path, style=style, expression=expr)
     ink = QColor(COLORS["line"])
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -417,28 +507,29 @@ def persona_whisper_text(avatar_id: str | None, mood: str = "calm", lang: str = 
 # Animated companion
 # ---------------------------------------------------------------------------
 _SIZE_MAP = {"stage": 236, "hero": 124, "compact": 86, "mini": 40}
-# badge centre-y (×h), badge radius (×w), visible fraction of the character height, bob amplitude (px)
+# badge centre-y (×h), badge radius (×w), visible fraction of the character height, gentle breath bob (px)
 _LAYOUT = {
-    "stage": (0.585, 0.385, 1.00, 4.0),
-    "hero": (0.56, 0.40, 0.60, 2.6),
-    "compact": (0.56, 0.40, 0.60, 2.0),
+    "stage": (0.585, 0.385, 1.00, 1.5),
+    "hero": (0.56, 0.40, 0.60, 1.1),
+    "compact": (0.56, 0.40, 0.60, 0.9),
 }
-# breath period (s), bob period (s), bob multiplier
+# breath period (s), bob period (s), bob multiplier — calm, poised vertical breathing (NO sideways wobbling)
 _MOOD_MOTION: dict[str, tuple[float, float, float]] = {
-    "calm": (4.2, 3.4, 1.0),
-    "focused": (3.6, 4.4, 0.6),
-    "cheering": (1.6, 1.25, 1.5),
-    "cozy_tired": (5.6, 5.2, 0.7),
-    "alert": (1.4, 1.0, 0.9),
-    "thinking": (3.0, 3.0, 0.9),
+    "calm": (4.4, 3.8, 0.85),
+    "focused": (4.0, 4.4, 0.60),
+    "cheering": (2.8, 2.6, 1.05),
+    "cozy_tired": (5.8, 5.4, 0.55),
+    "alert": (2.6, 2.8, 0.70),
+    "thinking": (3.8, 4.0, 0.70),
 }
-_JUMP = 0.46
+_JUMP = 0.38
 
 
 class MotePetWidget(QWidget):
-    """2D anime AI-chan companion. Click to pat (emits ``clicked``, springs + hearts & sparkles)."""
+    """2D anime AI-chan companion with real hand-drawn facial expressions, natural blinking & poised breathing."""
 
     clicked = Signal()
+    expression_changed = Signal(str)
 
     def __init__(self, size_mode: str = "stage", parent: QWidget | None = None):
         super().__init__(parent)
@@ -452,15 +543,24 @@ class MotePetWidget(QWidget):
 
         self._avatar_id, self._custom_path = active_avatar()
         self._avatar_style = active_avatar_style()
-        self._pix = resolve_avatar_pixmap(self._avatar_id, self._custom_path, style=self._avatar_style)
+        self._pix = resolve_avatar_pixmap(self._avatar_id, self._custom_path, style=self._avatar_style, expression="neutral")
         self._cutout = is_cutout(self._pix)
-        self._scaled: tuple | None = None
+        self._scaled_cache: dict[tuple, QPixmap] = {}
         avatar_hub().changed.connect(self._on_hub_changed)
         avatar_hub().style_changed.connect(self._on_style_changed)
 
         self._mood = "calm"
         self._mood_t = 1.0
         self._mood_from = QColor(MOOD_PALETTES["calm"]["soft"])
+
+        # Real hand-drawn expression state machine (natural blink + smooth cross-fade)
+        self._expr_locked: str | None = None
+        self._expr_override: str | None = None
+        self._expr_override_until: float = -1.0
+        self._expr_cur: str = "neutral"
+        self._expr_prev: str = "neutral"
+        self._expr_fade: float = 1.0
+        self._expr_fade_dur: float = 0.11
 
         self._clock = QElapsedTimer()
         self._clock.start()
@@ -476,11 +576,13 @@ class MotePetWidget(QWidget):
         self._jump_t = -1.0
         self._action_kind = ""
         self._action_t = -1.0
-        self._action_dur = 0.9
-        self._next_idle_action = self._rng.uniform(6.5, 10.5)
+        self._action_dur = 0.55
+        self._blink_rem = 0.0
+        self._blink_double = False
+        self._next_blink = self._rng.uniform(2.5, 4.8)
         self._pat_cycle = 0
         self._particles: list[dict] = []
-        self._next_ambient = 0.6
+        self._next_ambient = 0.8
 
         self._animated = True
         self._timer = QTimer(self)
@@ -505,6 +607,35 @@ class MotePetWidget(QWidget):
     def custom_path(self) -> str | None:
         return self._custom_path
 
+    def expression(self) -> str:
+        return self._expr_cur
+
+    def locked_expression(self) -> str | None:
+        return self._expr_locked
+
+    def _base_expression(self) -> str:
+        if self._expr_locked:
+            return self._expr_locked
+        if self._expr_override and self._now < self._expr_override_until:
+            return self._expr_override
+        return _MOOD_TO_EXPRESSION.get(self._mood, "neutral")
+
+    def _effective_expression(self) -> str:
+        base = self._base_expression()
+        if self._blink_rem > 0.0 and base == "neutral":
+            return "blink"
+        return base
+
+    def _apply_displayed_expression(self, target: str, *, fast: bool = False) -> None:
+        target = _valid_expression(target)
+        if target == self._expr_cur:
+            return
+        self._expr_prev = self._expr_cur
+        self._expr_cur = target
+        self._expr_fade_dur = 0.045 if (fast or target == "blink" or self._expr_prev == "blink") else 0.11
+        self._expr_fade = 0.0
+        self.expression_changed.emit(target)
+
     def set_avatar(self, avatar_id: str, custom_path: str | None = None, style: str | None = None) -> None:
         aid = _valid_avatar_id(avatar_id)
         path = custom_path or None
@@ -512,11 +643,11 @@ class MotePetWidget(QWidget):
         if aid == self._avatar_id and path == self._custom_path and st == self._avatar_style:
             return
         self._avatar_id, self._custom_path, self._avatar_style = aid, path, st
-        self._pix = resolve_avatar_pixmap(aid, path, style=st)
+        self._pix = resolve_avatar_pixmap(aid, path, style=st, expression="neutral")
         self._cutout = is_cutout(self._pix)
-        self._scaled = None
-        self._sq_v -= 1.6  # little "pop" to sell the swap
-        self._burst(5, hearts=False)
+        self._scaled_cache.clear()
+        self._sq_v -= 1.2  # crisp subtle pop on avatar swap
+        self._burst(4, hearts=False)
         self.update()
 
     def _on_hub_changed(self, avatar_id: str, custom_path: str) -> None:
@@ -532,48 +663,83 @@ class MotePetWidget(QWidget):
         self._mood_from = self._backdrop_mood_color()
         self._mood_t = 0.0
         self._mood = mood
-        self._sq_v -= 1.2
+        self._sq_v -= 0.7
         if mood == "cheering":
-            self._burst(6, hearts=False)
+            self._burst(5, hearts=False)
+        self._apply_displayed_expression(self._effective_expression())
         self.update()
 
-    def trigger_bounce(self) -> None:
-        """Click-to-pat: alternates cute differential expression & body actions with hearts/sparkles."""
-        seq = ("shy_blush", "happy_hop", "cheer_wiggle", "head_tilt")
-        act = seq[self._pat_cycle % len(seq)]
-        self._pat_cycle += 1
-        self.play_action(act)
+    def set_expression(self, expr: str | None, *, hold_seconds: float | None = None, animate: bool = True) -> None:
+        """Switch to a real hand-drawn facial expression.
 
-    def play_action(self, action: str) -> None:
-        """Trigger a named 2D differential expression & body motion action on the AI-chan."""
-        kind = str(action or "shy_blush")
-        self._action_kind = kind
+        - ``expr=None`` or ``"neutral"`` clears any locked/timed expression back to mood default.
+        - ``hold_seconds=None`` locks the expression until cleared/toggled again.
+        - ``hold_seconds>0`` displays the expression temporarily, then smoothly cross-fades back.
+        """
+        if expr is None or str(expr).strip().lower() in ("", "neutral", "auto"):
+            self._expr_locked = None
+            self._expr_override = None
+            self._expr_override_until = -1.0
+            self._apply_displayed_expression(self._effective_expression())
+            self.update()
+            return
+
+        mapped = _ACTION_TO_EXPRESSION.get(str(expr).strip().lower(), _valid_expression(expr))
+        self._blink_rem = 0.0
+        if hold_seconds is None:
+            self._expr_locked = mapped
+            self._expr_override = None
+            self._expr_override_until = -1.0
+        else:
+            self._expr_locked = None
+            self._expr_override = mapped
+            self._expr_override_until = self._now + max(0.3, float(hold_seconds))
+        self._apply_displayed_expression(mapped)
+        if animate:
+            self._trigger_expression_motion(mapped)
+        self.update()
+
+    def _trigger_expression_motion(self, expr: str) -> None:
+        """Subtle, refined vertical-only response paired with each facial expression (NO sideways wobbling)."""
+        self._action_kind = expr
         self._action_t = 0.0
         self._action_dur = {
-            "shy_blush": 1.45,
-            "happy_hop": 1.15,
-            "cheer_wiggle": 1.35,
-            "head_tilt": 1.40,
-            "sleepy_nod": 1.55,
-            "shock_shake": 1.05,
-        }.get(kind, 1.2)
-        if kind in ("happy_hop", "cheer_wiggle", "shy_blush"):
-            self._sq = 0.14
-            self._sq_v = -2.3
-            self._jump_t = 0.0
-            self._burst(4 if self._size_mode == "mini" else 9, hearts=(kind != "happy_hop"))
-        elif kind == "head_tilt":
+            "shy": 0.52,
+            "happy": 0.42,
+            "wink": 0.34,
+            "sleepy": 0.75,
+            "surprised": 0.26,
+        }.get(expr, 0.38)
+        if expr == "happy":
+            self._sq = 0.07
+            self._sq_v = -1.6
+            self._burst(3 if self._size_mode == "mini" else 6, hearts=False)
+        elif expr == "shy":
             self._sq = 0.06
-            self._sq_v = -1.1
-            self._burst(3 if self._size_mode == "mini" else 5, hearts=False)
-        elif kind == "shock_shake":
-            self._sq = -0.10
-            self._sq_v = 1.8
-            self._jump_t = 0.0
-        elif kind == "sleepy_nod":
-            self._sq = 0.08
-            self._sq_v = 0.4
-        self.update()
+            self._sq_v = -0.6
+            self._burst(2 if self._size_mode == "mini" else 5, hearts=True)
+        elif expr == "wink":
+            self._sq = 0.04
+            self._sq_v = -1.0
+            self._burst(2 if self._size_mode == "mini" else 4, hearts=False)
+        elif expr == "surprised":
+            self._sq = -0.05
+            self._sq_v = 1.1
+        elif expr == "sleepy":
+            self._sq = 0.04
+            self._sq_v = 0.2
+
+    def trigger_bounce(self) -> None:
+        """Click-to-pat: alternates cute real drawn facial expressions (shy -> happy -> wink) with gentle vertical cushion."""
+        seq = ("shy", "happy", "wink")
+        expr = seq[self._pat_cycle % len(seq)]
+        self._pat_cycle += 1
+        self.set_expression(expr, hold_seconds=3.8, animate=True)
+
+    def play_action(self, action: str) -> None:
+        """Backwards-compatible trigger mapping action names or expression names to real drawn facial expressions."""
+        expr = _ACTION_TO_EXPRESSION.get(str(action or "shy").strip().lower(), "shy")
+        self.set_expression(expr, hold_seconds=4.2, animate=True)
 
     def set_animated(self, animated: bool) -> None:
         """Pause/resume the 60fps loop (e.g. battery saver)."""
@@ -618,7 +784,7 @@ class MotePetWidget(QWidget):
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.RightButton and self.rect().contains(event.position().toPoint()):
-            self.play_action(self._rng.choice(("head_tilt", "happy_hop", "cheer_wiggle", "sleepy_nod")))
+            self.set_expression(self._rng.choice(("happy", "shy", "wink", "sleepy", "surprised")), hold_seconds=4.0)
             event.accept()
             return
         if event.button() == Qt.MouseButton.LeftButton and self._pressed:
@@ -645,16 +811,18 @@ class MotePetWidget(QWidget):
         palette = [QColor(COLORS["lemon"]), QColor(COLORS["sky"]), QColor(COLORS["mint"]), QColor("#FFFFFF")]
         for i in range(count):
             heart = hearts and (i % 2 == 0)
-            ang = self._rng.uniform(-math.pi * 0.85, -math.pi * 0.15)
-            speed = side * self._rng.uniform(0.35, 0.65)
+            # Spawn gracefully around the outer left/right halo so particles NEVER obscure her drawn face!
+            side_sign = -1.0 if (i % 2 == 0) else 1.0
+            ang = self._rng.uniform(-math.pi * 0.78, -math.pi * 0.22)
+            speed = side * self._rng.uniform(0.28, 0.52)
             self._particles.append({
-                "x": side / 2 + self._rng.uniform(-side * 0.18, side * 0.18),
-                "y": side * self._rng.uniform(0.30, 0.50),
-                "vx": math.cos(ang) * speed * 0.55,
+                "x": side / 2 + side_sign * self._rng.uniform(side * 0.28, side * 0.42),
+                "y": side * self._rng.uniform(0.16, 0.44),
+                "vx": side_sign * abs(math.cos(ang)) * speed * 0.45,
                 "vy": math.sin(ang) * speed,
-                "life": self._rng.uniform(0.9, 1.4),
+                "life": self._rng.uniform(0.85, 1.3),
                 "age": 0.0,
-                "size": side * (self._rng.uniform(0.045, 0.065) if heart else self._rng.uniform(0.035, 0.055)),
+                "size": side * (self._rng.uniform(0.032, 0.048) if heart else self._rng.uniform(0.026, 0.040)),
                 "kind": "heart" if heart else "spark",
                 "color": QColor(COLORS["coral"]) if heart else self._rng.choice(palette),
                 "spin": self._rng.uniform(-3, 3),
@@ -706,15 +874,29 @@ class MotePetWidget(QWidget):
             if self._action_t >= self._action_dur:
                 self._action_t = -1.0
                 self._action_kind = ""
-        elif self._size_mode == "stage" and now >= self._next_idle_action:
-            idle_pool = {
-                "cozy_tired": ("sleepy_nod",),
-                "alert": ("shock_shake", "head_tilt"),
-                "cheering": ("happy_hop", "cheer_wiggle"),
-                "thinking": ("head_tilt",),
-            }.get(self._mood, ("head_tilt", "happy_hop", "cheer_wiggle"))
-            self.play_action(self._rng.choice(idle_pool))
-            self._next_idle_action = now + self._rng.uniform(7.5, 12.0)
+
+        # Expire temporary expression overrides cleanly
+        if self._expr_override and now >= self._expr_override_until:
+            self._expr_override = None
+            self._expr_override_until = -1.0
+
+        # Natural periodic eye-blinking when neutral (zero body jitter, pure anime expression life!)
+        if self._blink_rem > 0.0:
+            self._blink_rem = max(0.0, self._blink_rem - dt)
+            if self._blink_rem == 0.0 and self._blink_double:
+                self._blink_double = False
+                self._next_blink = now + 0.14
+        elif now >= self._next_blink:
+            if self._base_expression() == "neutral" and has_expression_pack(self._avatar_id, self._avatar_style):
+                self._blink_rem = 0.135
+                self._blink_double = self._rng.random() < 0.22
+                self._next_blink = now + self._rng.uniform(3.0, 5.6)
+            else:
+                self._next_blink = now + self._rng.uniform(1.8, 3.2)
+
+        self._apply_displayed_expression(self._effective_expression())
+        if self._expr_fade < 1.0:
+            self._expr_fade = min(1.0, self._expr_fade + dt / max(0.03, self._expr_fade_dur))
 
         if self._size_mode != "mini" and now >= self._next_ambient:
             self._ambient()
@@ -739,14 +921,20 @@ class MotePetWidget(QWidget):
         self.update()
 
     # ------------------------------------------------------------- painting
-    def _scaled_pixmap(self, height: float) -> QPixmap:
+    def _scaled_pixmap(self, height: float, expression: str = "neutral") -> QPixmap:
         dpr = max(1.0, self.devicePixelRatioF())
-        key = (int(round(height)), dpr, self._pix.cacheKey())
-        if self._scaled is None or self._scaled[0] != key:
-            pm = self._pix.scaledToHeight(max(1, int(round(height * dpr))), Qt.TransformationMode.SmoothTransformation)
+        expr = _valid_expression(expression)
+        src = resolve_avatar_pixmap(self._avatar_id, self._custom_path, style=self._avatar_style, expression=expr)
+        key = (int(round(height)), dpr, src.cacheKey())
+        cached = self._scaled_cache.get(key)
+        if cached is None:
+            if len(self._scaled_cache) > 16:
+                self._scaled_cache.clear()
+            pm = src.scaledToHeight(max(1, int(round(height * dpr))), Qt.TransformationMode.SmoothTransformation)
             pm.setDevicePixelRatio(dpr)
-            self._scaled = (key, pm)
-        return self._scaled[1]
+            self._scaled_cache[key] = pm
+            cached = pm
+        return cached
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
@@ -827,61 +1015,37 @@ class MotePetWidget(QWidget):
 
         # ---- the 2D character (pop-out above the badge centre, cut by the lower arc)
         pix_h_logical = ((cy + R) - h * 0.035) / visible
-        pm = self._scaled_pixmap(pix_h_logical)
-        dpr = pm.devicePixelRatio()
-        pw, ph = pm.width() / dpr, pm.height() / dpr
+        pm_cur = self._scaled_pixmap(pix_h_logical, self._expr_cur)
+        dpr = pm_cur.devicePixelRatio()
+        pw, ph = pm_cur.width() / dpr, pm_cur.height() / dpr
         fx, fy, fr = _face_geometry(self._avatar_id, self._pix)
         face_x_frac = fx / max(1, self._pix.width())
         face_y_frac = fy / max(1, self._pix.height())
         face_r_frac = fr / max(1, self._pix.height())
 
-        # Differential body motion choreography (tilt, wiggle, double-hop, sleepy nod, alert tremble)
-        tilt_deg = 0.0
-        extra_dx = 0.0
+        # Refined, poised vertical-only micro-motion (ZERO goofy left-right cardboard wobbling!)
         extra_dy = 0.0
-        if self._mood == "calm":
-            tilt_deg += math.sin(self._now * 1.45) * 2.2
-        elif self._mood == "focused":
-            tilt_deg -= 2.4
-        elif self._mood == "cheering":
-            tilt_deg += math.sin(self._now * 5.2) * 4.8
-            extra_dy -= abs(math.sin(self._now * 5.2)) * h * 0.018
-        elif self._mood == "cozy_tired":
-            tilt_deg += math.sin(self._now * 0.9) * 3.6 - 2.0
-            extra_dy += h * 0.018
-        elif self._mood == "alert":
-            extra_dx += math.sin(self._now * 34.0) * 1.5
-            tilt_deg += math.sin(self._now * 17.0) * 1.8
-        elif self._mood == "thinking":
-            tilt_deg += 4.5 * (0.5 + 0.5 * math.sin(self._now * 1.6))
-
         if self._action_t >= 0 and self._action_dur > 0:
             au = min(1.0, self._action_t / self._action_dur)
             env = math.sin(math.pi * au)
-            if self._action_kind == "shy_blush":
-                tilt_deg -= 6.5 * env
-            elif self._action_kind == "happy_hop":
-                extra_dy -= abs(math.sin(au * math.pi * 2.0)) * h * 0.045
-                tilt_deg += math.sin(au * math.pi * 4.0) * 6.0 * env
-            elif self._action_kind == "cheer_wiggle":
-                tilt_deg += math.sin(au * math.pi * 5.0) * 7.2 * env
-                extra_dy -= abs(math.sin(au * math.pi * 2.5)) * h * 0.025
-            elif self._action_kind == "head_tilt":
-                tilt_deg += 8.8 * env
-            elif self._action_kind == "sleepy_nod":
-                extra_dy += h * 0.028 * env
-                tilt_deg -= 5.2 * env
-            elif self._action_kind == "shock_shake":
-                extra_dx += math.sin(au * math.pi * 14.0) * 3.8 * (1.0 - au)
-                tilt_deg += math.sin(au * math.pi * 10.0) * 3.2 * (1.0 - au)
+            if self._action_kind == "shy":
+                extra_dy += h * 0.016 * env  # soft head-pat cushion dip
+            elif self._action_kind == "happy":
+                extra_dy -= h * 0.032 * env  # single crisp happy hop
+            elif self._action_kind == "wink":
+                extra_dy -= h * 0.015 * env  # gentle playful lift
+            elif self._action_kind == "sleepy":
+                extra_dy += h * 0.015 * env  # soft drowsy settle
+            elif self._action_kind == "surprised":
+                extra_dy -= h * 0.026 * env  # single crisp startle pop
 
-        bob = -amp * bob_mul * (0.5 + 0.5 * math.sin(self._bob)) - self._hover * 2.0 + jump * h * 0.06 + extra_dy
+        bob = -amp * bob_mul * (0.5 + 0.5 * math.sin(self._bob)) - self._hover * 1.4 + jump * h * 0.04 + extra_dy
         top = h * 0.035 + amp * 0.5 + bob
         if visible >= 1.0:
             top = (cy + R) - ph + R * 0.06 + bob
-        x = cx - face_x_frac * pw + extra_dx
-        bsx = 1 + 0.010 * breath + sq * 0.7
-        bsy = 1 + 0.016 * breath - sq
+        x = cx - face_x_frac * pw
+        bsx = 1 + 0.005 * breath + sq * 0.45
+        bsy = 1 + 0.009 * breath - sq * 0.65
         anchor = QPointF(cx, cy + R)
 
         if self._cutout:
@@ -893,13 +1057,20 @@ class MotePetWidget(QWidget):
         p.save()
         p.setClipPath(clip)
         p.translate(anchor)
-        p.rotate(tilt_deg)
         p.scale(bsx, bsy)
         p.translate(-anchor.x(), -anchor.y())
-        p.drawPixmap(QPointF(x, top), pm)
+        if self._expr_fade < 0.99 and self._expr_prev != self._expr_cur:
+            pm_prev = self._scaled_pixmap(pix_h_logical, self._expr_prev)
+            p.drawPixmap(QPointF(x, top), pm_prev)
+            p.save()
+            p.setOpacity(self._expr_fade)
+            p.drawPixmap(QPointF(x, top), pm_cur)
+            p.restore()
+        else:
+            p.drawPixmap(QPointF(x, top), pm_cur)
 
-        # ---- Differential 2D manga expression overlays right on her face!
-        if self._size_mode != "mini":
+        # Only draw fallback vector face doodles for custom user-imported PNGs lacking hand-drawn expressions
+        if self._size_mode != "mini" and not has_expression_pack(self._avatar_id, self._avatar_style):
             self._paint_expression_overlay(
                 p,
                 x + face_x_frac * pw,
@@ -929,8 +1100,11 @@ class MotePetWidget(QWidget):
         p.translate(c)
         p.scale(1 + sq * 0.6 + 0.01 * breath, 1 - sq * 0.6 + 0.01 * breath)
         p.translate(-c.x(), -c.y())
-        bob = math.sin(self._bob) * 0.8
-        paint_face_badge(p, c, r, self._avatar_id, self._custom_path, self._mood, ring=2.0, depth=2.0, bob=bob)
+        bob = math.sin(self._bob) * 0.45
+        paint_face_badge(
+            p, c, r, self._avatar_id, self._custom_path, self._mood,
+            ring=2.0, depth=2.0, bob=bob, expression=self._expr_cur,
+        )
         p.restore()
         pal = MOOD_PALETTES[self._mood]  # tiny mood dot
         p.setPen(QPen(QColor(COLORS["line"]), 1.5))
@@ -1194,9 +1368,9 @@ class MoteOrbAvatar(QWidget):
 
 
 __all__ = [
-    "AVATAR_CATALOG", "CUSTOM_AVATAR_META", "DEFAULT_AVATAR_ID", "avatar_meta", "avatar_display_name",
-    "avatar_call_name", "detect_agent_persona", "persona_whisper_text",
-    "resolve_avatar_pixmap", "avatar_face_pixmap", "paint_face_badge", "is_cutout",
+    "AVATAR_CATALOG", "CUSTOM_AVATAR_META", "DEFAULT_AVATAR_ID", "EXPRESSION_NAMES",
+    "avatar_meta", "avatar_display_name", "avatar_call_name", "detect_agent_persona", "persona_whisper_text",
+    "has_expression_pack", "resolve_avatar_pixmap", "avatar_face_pixmap", "paint_face_badge", "is_cutout",
     "avatar_hub", "active_avatar", "active_avatar_style", "set_active_avatar", "set_active_avatar_style",
     "MotePetWidget", "MoteOrbAvatar",
 ]

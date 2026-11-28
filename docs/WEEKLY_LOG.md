@@ -114,6 +114,14 @@ To maximize engineering quality across distinct domains, development followed a 
 - **Scheduler Hardening**: Fixed post-18:00 edge cases in `push_tomorrow` and `push_later` so both signals always produce valid forward moves at any hour of the day.
 - **Verification**: `46 / 46` backend pytest passed (`0` WebView imports), all v5 GUI E2E suites passed & visually audited across 6 screenshots, and standalone `dist\MotePlanner.exe` rebuilt and live-verified.
 
+### v6 Hand-Drawn 2D Facial Expression Variants (表情差分) & Poised Animation Overhaul (2026-11-28)
+- **120 Hand-Drawn Pixel-Locked Facial Expression Patches (`assets/avatars/expressions/`)**:
+  - Replaced vector face stickers with real hand-drawn cel-shaded anime facial expression sheets across **all 10 ZipZipPipe AI-chans × both Standard & Q-Chibi styles** (`6` drawn variants + original `neutral` = **7 expressions per character**: `neutral`, `blink`, `happy`, `shy`, `sleepy`, `surprised`, `wink`), preserving exact eye colors (including Gemini-tan's heterochromia, Grok-tan's fang, and Kimi-tan's glass prism) and exact original transparent PNG silhouettes (`manifest.json` tight feathered RGBA patches, `20.0 MB` total).
+- **Poised Natural Motion (Zero Sideways Cardboard Wobbling)**:
+  - Removed continuous left-right tilt rocking and random idle wiggle triggers in `MotePetWidget`, keeping the character upright with gentle vertical breathing (`1.5px` bob), realistic periodic eye-blinking (`blink` sprite every `3.0–5.6s` with occasional double-blink), silky `110ms` expression cross-fading, and outer-halo heart/sparkle particles that never block the face.
+  - Upgraded the companion strip to 5 toggleable expression chips (`开心` · `害羞` · `俏皮` · `犯困` · `惊慌`) and linked real app events (task completion → `happy`, `有点累了` → `sleepy`, `晚了 45 分钟` / `紧急插入` → `surprised`).
+- **Verification**: `46 / 46` backend pytest passed (`0` WebView imports), `20 / 20` expression packs (`120 / 120` patches) verified distinct & pixel-locked in live PySide6 GUI E2E, visually audited across all 126 face QA contact sheets and 3 live GUI screenshots, and standalone `dist\MotePlanner.exe` rebuilt with full expression assets and live-verified.
+
 ---
 
 ## Week 4 Plan (Upcoming)

@@ -708,7 +708,8 @@ class MoteMainWindow(QMainWindow):
 
         def _done(res: dict[str, Any]) -> None:
             self._apply_bootstrap_payload(res["boot"])
-            self._mini_pet.trigger_bounce()
+            self._mini_pet.set_expression("happy", hold_seconds=3.2)
+            self.task_page.set_pet_expression("happy", hold_seconds=3.6)
             cnt = int(res.get("count") or 0)
             msg = (
                 f"已速建并添加 {cnt} 项普通任务到日历！"
@@ -743,7 +744,8 @@ class MoteMainWindow(QMainWindow):
             return
 
         def _done(res: dict[str, Any]) -> None:
-            self._mini_pet.trigger_bounce()
+            self._mini_pet.set_expression("happy", hold_seconds=3.4)
+            self.task_page.set_pet_expression("happy", hold_seconds=3.8)
             if res.get("pet"):
                 self._sync_pet(res["pet"])
             self._refresh_all_state()
@@ -758,7 +760,8 @@ class MoteMainWindow(QMainWindow):
 
         def _done(boot: dict[str, Any]) -> None:
             self._apply_bootstrap_payload(boot)
-            self._mini_pet.trigger_bounce()
+            self._mini_pet.set_expression("happy", hold_seconds=3.4)
+            self.task_page.set_pet_expression("happy", hold_seconds=3.8)
             self.show_toast(_tr("toast_early_done", self._lang))
 
         self._run_api(_run, _done)
@@ -850,6 +853,13 @@ class MoteMainWindow(QMainWindow):
         if "estimated_minutes" in extra and "minutes_delta" not in extra:
             extra["minutes_delta"] = int(extra.pop("estimated_minutes"))
         cleaned = {k: v for k, v in extra.items() if v is not None and v != ""}
+
+        if signal == "low_energy":
+            self._mini_pet.set_expression("sleepy", hold_seconds=4.0)
+            self.task_page.set_pet_expression("sleepy", hold_seconds=4.5)
+        elif signal in ("running_late", "urgent_dropin"):
+            self._mini_pet.set_expression("surprised", hold_seconds=3.6)
+            self.task_page.set_pet_expression("surprised", hold_seconds=4.0)
 
         self.switch_page(1)
 
