@@ -64,6 +64,7 @@ Single source of truth shared between the FastAPI backend (`backend/`) and the n
   "category": "study",
   "priority": "P1",
   "deadline": "2026-12-01T20:00:00+08:00",
+  "fixed_start": null,
   "estimated_minutes": 45,
   "energy_required": "medium",
   "confidence": 0.92,
@@ -119,6 +120,7 @@ Single source of truth shared between the FastAPI backend (`backend/`) and the n
   "title": "Optional string",
   "priority": "P1",
   "deadline": "ISO8601 or null",
+  "fixed_start": "ISO8601 or null",
   "scheduled_start": "ISO8601 or null",
   "scheduled_end": "ISO8601 or null",
   "estimated_minutes": 60,
@@ -130,6 +132,8 @@ Single source of truth shared between the FastAPI backend (`backend/`) and the n
 }
 ```
 
+An optional `fixed_start` on a draft or `CREATE_TASK` requests the entire duration as one appointment. Available appointments are saved with `locked=true`. Past, overlapping or late appointments remain unscheduled with a conflict. Strict intake checks the requested ranges against the original drafts. Actual placements are returned in `scheduled_start` and `scheduled_end`.
+
 ### ProposalDiffItem
 ```json
 {
@@ -138,9 +142,12 @@ Single source of truth shared between the FastAPI backend (`backend/`) and the n
   "change_type": "added | rescheduled | updated | completed | split | conflict_flagged",
   "before_summary": "Today 16:00 - 17:30",
   "after_summary": "Today 17:00 - 18:30 (+1h)",
+  "suggested_start": null,
   "risk_flag": "none | tight | overdue | conflict"
 }
 ```
+
+When a fixed appointment conflicts in a batch preview, `suggested_start` is the earliest later start on the same date that preserves its entire duration, breaks and hard deadline while avoiding the current calendar and the other previewed blocks. It is null if no opening fits. Pass the suggested timestamp as `fixed_start` in a trial edit to see the effect.
 
 ### ComplianceViolation & ComplianceReport
 ```json
@@ -173,9 +180,15 @@ Single source of truth shared between the FastAPI backend (`backend/`) and the n
   "operations": [],
   "diffs": [],
   "compliance": {},
+  "onboarding": null,
+  "batch_start": null,
+  "replaced_by": null,
+  "stale": false,
   "created_at": "2026-11-28T14:10:00+08:00"
 }
 ```
+
+For local batch previews, `compliance` is null. `batch_start` records the selected start time, which may precede the first free slot. `onboarding` holds any reviewed focus settings. Bootstrap and chat history compute `stale` for pending local previews from the current tasks and scheduling preferences. The apply endpoint checks the saved baseline again and returns HTTP 409 if it has changed.
 
 ### ChatMessage
 ```json
@@ -244,6 +257,8 @@ Single source of truth shared between the FastAPI backend (`backend/`) and the n
 - `GET /api/tasks?sort=priority|deadline|scheduled&status=all|open|done` -> `{ "tasks": Task[] }`
 - `POST /api/tasks` body: `{ "title", "notes?", "category?", "priority?", "deadline?", "estimated_minutes?", "energy_required?", "locked?", "scheduled_start?", "source?" }` -> `Task`
 - `PATCH /api/tasks/{task_id}` -> `Task`
+- `PATCH /api/tasks/{task_id}?include_state=true` returns the updated `task`, `pet` and `can_undo` from the same transaction.
+- `POST /api/tasks/batch/preview` accepts `drafts: TaskDraft[]`, optional `start`, `source` (text, voice or image), `language` and optional `onboarding` rhythm settings. It returns an assistant message with a pending proposal. This local preview has null `compliance`. Applying, dismissing and undoing use the existing proposal endpoints. Task rows and onboarding preferences change together on apply.
 - `DELETE /api/tasks/{task_id}` -> `{ "deleted": true, "id": string }`
 - `POST /api/tasks/{task_id}/complete` -> `{ "task": Task, "pet": PetState }`
 - `POST /api/tasks/{task_id}/lock` -> `{ "task": Task }`
@@ -256,6 +271,9 @@ Single source of truth shared between the FastAPI backend (`backend/`) and the n
 
 ### Scenario 2: Rapid Mid-Flight Replan & Undo
 - `POST /api/replan/quick` body: `{ "signal": QuickSignal, "minutes_delta?": number, "urgent_title?": string, "urgent_deadline?": string, "task_id?": string, "note?": string, "agent_id?": string, "language?": "zh" | "en" }` -> `{ "user_message": ChatMessage, "assistant_message": ChatMessage, "proposal": ScheduleProposal, "pet": PetState }`
+- `POST /api/proposals/{proposal_id}/replan?language=zh` -> `{ "proposal": ScheduleProposal }`. Accepts `zh` or `en`. Recalculates a pending local batch or onboarding preview using its original create operations, start and source. This appends a pending preview to chat and dismisses the old one with `replaced_by` set to the new ID in the same transaction. A retry on the old ID returns that replacement. Agent proposals, other closed previews and cleared chats return HTTP 409. No tasks, settings or undo snapshots change until apply.
+- Pass `preview_only=true` for a read-only trial. Its proposal ID cannot be applied. Send the same edits without that flag to save a new preview against the latest calendar. The optional JSON body maps original task IDs to timing edits, for example `{"tsk_01":{"priority":"P0","estimated_minutes":45,"deadline":null,"fixed_start":"2029-04-03T10:15:00+08:00"}}`. The first three fields are required. Omit `fixed_start` to preserve the requested start or send null to return the task to flexible scheduling. Unrecognized IDs and split remainder IDs return HTTP 422. Conflicting edits on an already replaced preview return HTTP 409.
+- The recalculated `diffs` group split blocks by original task ID. Only changed slots have a nonempty `before_summary`. For older batch entries without a saved start, the scheduler uses the earliest previous slot if available, otherwise the current focus window.
 - `POST /api/proposals/{proposal_id}/apply` -> `{ "proposal": ScheduleProposal, "tasks": Task[], "pet": PetState, "can_undo": boolean }`
 - `POST /api/proposals/{proposal_id}/dismiss` -> `{ "proposal": ScheduleProposal }`
 - `POST /api/schedule/undo` -> `{ "undone": boolean, "tasks": Task[], "pet": PetState, "can_undo": boolean }`
@@ -270,6 +288,8 @@ Single source of truth shared between the FastAPI backend (`backend/`) and the n
 - `POST /api/pet/interact` body: `{ "action": "pat" | "nudge" | "focus_start" | "focus_end" }` -> `PetState`
 
 ### Multi-AI Agent Framework (MACP v1.0)
+- `GET /api/agents/discover` returns `tools` and `models`. Each tool has a `detected` flag for local presence and a `can_connect` flag for an available CLI or configured API key. Provider login and model access are checked on use.
+- `POST /api/agents/quick-connect` accepts `{ "tool_id": string }` and returns `active_agent_id`, `agent`, and `agents`. A launch-only tool returns HTTP 409 and leaves the active agent in place.
 - `GET /api/agents` -> `{ "agents": AgentConfig[], "protocol_version": "MACP/1.0" }`
 - `GET /api/agents/protocol` -> `{ "protocol_version": "MACP/1.0", "layers": [...], "action_schema": {...}, "invariants": [...] }`
 - `POST /api/agents` body: `{ "name", "provider", "description?", "endpoint_url?", "model_name?", "api_key?", "strict_constraints?" }` -> `AgentConfig`
@@ -277,6 +297,7 @@ Single source of truth shared between the FastAPI backend (`backend/`) and the n
 - `POST /api/agents/{agent_id}/activate` -> `{ "active_agent_id": string, "agents": AgentConfig[] }`
 - `DELETE /api/agents/{agent_id}` -> `{ "deleted": true, "id": string }`
 - `POST /api/agents/{agent_id}/benchmark` -> `BenchmarkResult`
+- `POST /api/agents/{agent_id}/check` tests the configured external provider using a synthetic message and returns its updated `AgentConfig`. The optional `last_check` contains `checked_at` and a status of `ok`, `auth`, `model`, `unavailable` or `failed`. Changing the model, provider, endpoint or credentials clears this result.
 
 ### Preferences
 - `PATCH /api/preferences` -> `{ "preferences": UserPreferences, "pet": PetState }`

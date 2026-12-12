@@ -51,9 +51,11 @@ class MoteApiClient:
         params: dict[str, Any] | None = None,
         files: dict[str, Any] | None = None,
         data: dict[str, Any] | None = None,
+        read_timeout: float | None = None,
     ) -> Any:
         url = f"{self.base_url}{path}"
-        with httpx.Client(timeout=self.timeout) as client:
+        timeout = httpx.Timeout(self.timeout, read=read_timeout or self.timeout)
+        with httpx.Client(timeout=timeout, trust_env=False) as client:
             resp = client.request(
                 method,
                 url,
@@ -82,8 +84,8 @@ class MoteApiClient:
     def create_task(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._request("POST", "/api/tasks", json=payload)
 
-    def update_task(self, task_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return self._request("PATCH", f"/api/tasks/{task_id}", json=payload)
+    def update_task(self, task_id: str, payload: dict[str, Any], *, include_state=False) -> dict[str, Any]:
+        return self._request("PATCH", f"/api/tasks/{task_id}", json=payload, params={"include_state": include_state})
 
     def delete_task(self, task_id: str) -> dict[str, Any]:
         return self._request("DELETE", f"/api/tasks/{task_id}")
@@ -110,7 +112,7 @@ class MoteApiClient:
         }
         if agent_id:
             payload["agent_id"] = agent_id
-        return self._request("POST", "/api/intake/text", json=payload)
+        return self._request("POST", "/api/intake/text", json=payload, read_timeout=90)
 
     def intake_voice(
         self,
@@ -129,7 +131,7 @@ class MoteApiClient:
         }
         if agent_id:
             payload["agent_id"] = agent_id
-        return self._request("POST", "/api/intake/voice", json=payload)
+        return self._request("POST", "/api/intake/voice", json=payload, read_timeout=90)
 
     def intake_image(
         self,
@@ -150,10 +152,15 @@ class MoteApiClient:
         }
         if agent_id:
             payload["agent_id"] = agent_id
-        return self._request("POST", "/api/intake/image", json=payload)
+        return self._request("POST", "/api/intake/image", json=payload, read_timeout=120)
 
     def complete_onboarding(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._request("POST", "/api/onboarding/complete", json=payload)
+
+    def preview_batch(self, drafts, *, source="text", language="zh", start=None, onboarding=None):
+        return self._request("POST", "/api/tasks/batch/preview", json={
+            "drafts": drafts, "start": start, "onboarding": onboarding, "source": source, "language": language,
+        })
 
     # Scenario 2: Rapid Disruption Replan & Undo
     def quick_replan(
@@ -169,10 +176,14 @@ class MoteApiClient:
             payload.update(extra)
         if agent_id:
             payload["agent_id"] = agent_id
-        return self._request("POST", "/api/replan/quick", json=payload)
+        return self._request("POST", "/api/replan/quick", json=payload, read_timeout=90)
 
     def apply_proposal(self, proposal_id: str) -> dict[str, Any]:
         return self._request("POST", f"/api/proposals/{proposal_id}/apply")
+
+    def replan_batch(self, proposal_id: str, language: str, edits=None, *, preview_only=False) -> dict[str, Any]:
+        return self._request("POST", f"/api/proposals/{proposal_id}/replan", json=edits,
+                             params={"language": language, "preview_only": preview_only})
 
     def dismiss_proposal(self, proposal_id: str) -> dict[str, Any]:
         return self._request("POST", f"/api/proposals/{proposal_id}/dismiss")
@@ -199,7 +210,7 @@ class MoteApiClient:
         }
         if agent_id:
             payload["agent_id"] = agent_id
-        return self._request("POST", "/api/chat/send", json=payload)
+        return self._request("POST", "/api/chat/send", json=payload, read_timeout=150)
 
     def clear_chat(self) -> dict[str, Any]:
         return self._request("DELETE", "/api/chat/messages")
@@ -243,7 +254,11 @@ class MoteApiClient:
         return self._request("DELETE", f"/api/agents/{agent_id}")
 
     def benchmark_agent(self, agent_id: str) -> dict[str, Any]:
-        return self._request("POST", f"/api/agents/{agent_id}/benchmark")
+        # Five cases, each with a raw pass and a constrained pass that may retry.
+        return self._request("POST", f"/api/agents/{agent_id}/benchmark", read_timeout=600)
+
+    def check_agent(self, agent_id: str) -> dict[str, Any]:
+        return self._request("POST", f"/api/agents/{agent_id}/check", read_timeout=90)
 
     # Preferences
     def update_preferences(self, payload: dict[str, Any]) -> dict[str, Any]:

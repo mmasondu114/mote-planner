@@ -139,8 +139,8 @@ _T: dict[str, tuple[str, str]] = {
                       "Clean day! Click any blank time slot above to add a task, or use Quick-Add inside New Task."),
     "dlg_tab_single": ("单个新建", "Single Task"),
     "dlg_tab_quick": ("文字 / 语音 / 拍照速建", "Quick-Add (Text/Voice/Photo)"),
-    "dlg_quick_hint": ("直接打字或粘贴清单（一行一件事或一句自然语言），也可以传课表/作业单照片，提取后直接作为普通任务加入日历。",
-                       "Type or paste tasks (one per line or natural language), or upload a syllabus photo — added straight as normal tasks."),
+    "dlg_quick_hint": ("粘贴任务清单或上传图片。先预览每项任务的时段，再一起加入日历。",
+                       "Paste a task list or upload a photo. Review the time slots before adding the batch."),
     "dlg_quick_ph": ("例如：\n今晚十点前交统计实验报告 45分钟\n明天下午复习英语高频词 30分钟",
                      "e.g.\nFinish statistics report by tonight 10pm 45m\nReview vocab tomorrow afternoon 30m"),
     "dlg_quick_sample": ("填入示例语音", "Insert Voice Sample"),
@@ -371,17 +371,19 @@ class TaskDialog(QDialog):
         grid.setVerticalSpacing(6)
         self._cap_dur = make_label("", "Caption")
         self._minutes = QSpinBox(self)
-        self._minutes.setRange(5, 480)
+        existing_minutes = int(self._task.get("estimated_minutes") or 45)
+        self._minutes.setRange(min(5, existing_minutes), max(480, existing_minutes))
         self._minutes.setSingleStep(15)
-        self._minutes.setValue(int(self._task.get("estimated_minutes") or 45))
+        self._minutes.setValue(existing_minutes)
 
         self._cap_cat = make_label("", "Caption")
         self._category = QComboBox(self)
         cur_cat = str(self._task.get("category") or "study")
         for cid, zh, en in _CATEGORIES:
             self._category.addItem(en if self._lang == "en" else zh, cid)
-        idx = max(0, self._category.findData(cur_cat))
-        self._category.setCurrentIndex(idx)
+        if self._category.findData(cur_cat) < 0:
+            self._category.addItem(cur_cat, cur_cat)
+        self._category.setCurrentIndex(self._category.findData(cur_cat))
 
         self._cap_energy = make_label("", "Caption")
         e_row = QHBoxLayout()
@@ -480,6 +482,8 @@ class TaskDialog(QDialog):
         self._select_prio(cur_p)
         self._select_energy(cur_e)
         self.set_language(self._lang)
+        if self._tabs is not None:
+            self._tabs.currentChanged.connect(lambda _: self._update_submit_label())
         if start_quick_tab and self._quick_edit is not None:
             self._quick_edit.setFocus()
         else:
@@ -631,7 +635,7 @@ class TaskDialog(QDialog):
         self._lock_title.setText(_t("f_locked", self._lang))
         self._lock_hint.setText(_t("f_locked_hint", self._lang))
         self._cancel_btn.setText(_t("cancel", self._lang))
-        self._ok_btn.setText(_t("save" if self._editing else "create", self._lang))
+        self._update_submit_label()
         if self._tabs is not None:
             self._tabs.setTabText(0, _t("dlg_tab_single", self._lang))
             self._tabs.setTabText(1, _t("dlg_tab_quick", self._lang))
@@ -643,6 +647,13 @@ class TaskDialog(QDialog):
                 self._quick_sample_btn.setText(_t("dlg_quick_sample", self._lang))
             if self._quick_photo_btn is not None:
                 self._quick_photo_btn.setText(_t("dlg_quick_photo", self._lang))
+
+
+    def _update_submit_label(self) -> None:
+        if self._tabs is not None and self._tabs.currentIndex() == 1:
+            self._ok_btn.setText("Preview schedule" if self._lang == "en" else "预览排期")
+        else:
+            self._ok_btn.setText(_t("save" if self._editing else "create", self._lang))
 
 
 class UrgentDropInDialog(QDialog):
@@ -1477,6 +1488,40 @@ class TaskListPage(PaperCanvas):
         self._render_center_timetable()
         self._render_right_rail2()
 
+    def _task_card(self, task: dict, zone: QWidget) -> TaskCardWidget:
+        card = TaskCardWidget(task, lang=self._lang, compact=self._tt_orient == "horizontal", parent=zone)
+        card.complete_clicked.connect(self.task_complete_clicked.emit)
+        card.early_complete_clicked.connect(self.task_early_complete_clicked.emit)
+        card.push_tomorrow_clicked.connect(self.task_push_tomorrow_clicked.emit)
+        card.push_later_clicked.connect(self.task_push_later_clicked.emit)
+        card.lock_clicked.connect(self.task_lock_clicked.emit)
+        card.edit_clicked.connect(self._open_edit_dialog)
+        card.delete_clicked.connect(self.task_delete_requested.emit)
+        card.focus_clicked.connect(self.task_focus_requested.emit)
+        return card
+
+    def update_task(self, task: dict) -> None:
+        index = next(i for i, old in enumerate(self._tasks) if old["id"] == task["id"])
+        old = self._tasks[index]
+        self._tasks[index] = task
+        today = now_local().date()
+        days = (_task_day(old, today), _task_day(task, today))
+        if days[0] != days[1] or any(old.get(k) != task.get(k) for k in ("priority", "status")):
+            self._render_week_strip()
+        if self._selected_date in days:
+            if days[0] != days[1] or any(old.get(k) != task.get(k) for k in ("scheduled_start", "priority", "status")):
+                self._render_center_timetable()
+            else:
+                for card in self._tt_body.findChildren(TaskCardWidget):
+                    if card.task_id() == task["id"]:
+                        zone = card.parentWidget()
+                        zone.cards_lay.replaceWidget(card, self._task_card(task, zone))
+                        card.hide()
+                        card.setParent(None)
+                        card.deleteLater()
+                        break
+        self._render_radar()
+
     def set_pet(self, pet: dict) -> None:
         self._pet = dict(pet or {})
         self._render_companion_panel()
@@ -2141,16 +2186,7 @@ class TaskListPage(PaperCanvas):
             )
             zone.blank_clicked.connect(self._open_create_dialog)
             for t in buckets[key]:
-                card = TaskCardWidget(t, lang=lang, compact=horiz_tt, parent=zone)
-                card.complete_clicked.connect(self.task_complete_clicked.emit)
-                card.early_complete_clicked.connect(self.task_early_complete_clicked.emit)
-                card.push_tomorrow_clicked.connect(self.task_push_tomorrow_clicked.emit)
-                card.push_later_clicked.connect(self.task_push_later_clicked.emit)
-                card.lock_clicked.connect(self.task_lock_clicked.emit)
-                card.edit_clicked.connect(self._open_edit_dialog)
-                card.delete_clicked.connect(self.task_delete_requested.emit)
-                card.focus_clicked.connect(self.task_focus_requested.emit)
-                zone.add_card(card)
+                zone.add_card(self._task_card(t, zone))
             cl.addWidget(zone, 1 if horiz_tt else 0)
 
         self._tt_body_lay.addWidget(container, 1 if horiz_tt else 0)
@@ -2230,6 +2266,20 @@ class TaskListPage(PaperCanvas):
             tile.clicked.connect(self.avatar_quick_selected.emit)
             self._avatar_grid.addWidget(tile, idx // 2, idx % 2)
 
+        self._render_radar()
+
+        # 3. Connected Agent badge + quick switch button
+        ag = self._active_agent
+        ag_name = str(ag.get("name") or "") if isinstance(ag, dict) else ""
+        if ag_name:
+            self._rail2_agent_lbl.set_full_text(f"● {ag_name}")
+        else:
+            persona = self._persona_en if lang == "en" else self._persona_zh
+            self._rail2_agent_lbl.set_full_text(f"● {persona} · MACP")
+        self._rail2_agent_btn.setText(_t("rail2_agent_btn", lang))
+
+    def _render_radar(self) -> None:
+        lang = self._lang
         # 2. Upcoming DDL Radar (up to 4 earliest open tasks across all dates)
         self._rail2_radar_title.setText(_t("rail2_radar", lang))
         today = now_local().date()
@@ -2262,16 +2312,6 @@ class TaskListPage(PaperCanvas):
             )
             self._radar_list_lay.addWidget(empty)
             self._radar_list_lay.addStretch(1)
-
-        # 3. Connected Agent badge + quick switch button
-        ag = self._active_agent
-        ag_name = str(ag.get("name") or "") if isinstance(ag, dict) else ""
-        if ag_name:
-            self._rail2_agent_lbl.set_full_text(f"● {ag_name}")
-        else:
-            persona = self._persona_en if lang == "en" else self._persona_zh
-            self._rail2_agent_lbl.set_full_text(f"● {persona} · MACP")
-        self._rail2_agent_btn.setText(_t("rail2_agent_btn", lang))
 
     def _sync_status_buttons(self) -> None:
         lang = self._lang
@@ -2357,8 +2397,11 @@ class TaskListPage(PaperCanvas):
 
     def _open_edit_dialog(self, task: dict) -> None:
         dlg = TaskDialog(task=task, lang=self._lang, parent=self)
+        initial = dlg.get_payload()
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            self.task_edit_requested.emit(str(task["id"]), dlg.get_payload())
+            changes = {key: value for key, value in dlg.get_payload().items() if value != initial[key]}
+            if changes:
+                self.task_edit_requested.emit(str(task["id"]), changes)
 
     def _open_urgent_dialog(self) -> None:
         dlg = UrgentDropInDialog(lang=self._lang, parent=self)

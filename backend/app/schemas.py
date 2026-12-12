@@ -52,6 +52,7 @@ class TaskFields(Model):
 
 
 class TaskDraft(TaskFields):
+    fixed_start: Timestamp | None = None
     confidence: float = Field(default=0.8, ge=0, le=1)
 
 
@@ -101,6 +102,25 @@ class Rhythm(Model):
 
 class OnboardingRequest(Rhythm):
     elapsed_seconds: float | None = Field(default=None, ge=0)
+
+    def preference_changes(self):
+        return {**self.model_dump(exclude={"elapsed_seconds"}), "onboarding_completed": True,
+                "onboarding_seconds": self.elapsed_seconds}
+
+
+class BatchPreviewRequest(Model):
+    drafts: list[TaskDraft]
+    start: Timestamp | None = None
+    onboarding: OnboardingRequest | None = None
+    source: Literal["text", "voice", "image"] = "text"
+    language: Language = "zh"
+
+
+class DraftTiming(Model):
+    priority: Priority
+    estimated_minutes: Minutes
+    deadline: Timestamp | None
+    fixed_start: Timestamp | None = None
 
 
 ClickEffect = Literal["sparkle", "hearts", "petals", "bubbles", "confetti", "none"]
@@ -189,6 +209,7 @@ class PetState(Model):
 class AgentOperation(Model):
     op: OpName
     task_id: Nonblank | None = None
+    fixed_start: Timestamp | None = None
     title: Nonblank | None = None
     priority: Priority | None = None
     deadline: Timestamp | None = None
@@ -209,6 +230,7 @@ class ProposalDiffItem(Model):
     before_summary: str
     after_summary: str
     risk_flag: RiskFlag = "none"
+    suggested_start: Timestamp | None = None
 
 
 class ComplianceViolation(Model):
@@ -236,7 +258,11 @@ class ScheduleProposal(Model):
     status: Literal["pending", "applied", "dismissed", "undone"] = "pending"
     operations: list[AgentOperation]
     diffs: list[ProposalDiffItem]
-    compliance: ComplianceReport
+    compliance: ComplianceReport | None = None
+    onboarding: OnboardingRequest | None = None
+    batch_start: Timestamp | None = None
+    replaced_by: str | None = None
+    stale: bool = False
     created_at: Timestamp = Field(default_factory=local_now)
 
 
@@ -274,11 +300,17 @@ class AgentPatch(Model):
     api_key: str | None = Field(default=None, repr=False)
 
 
+class ConnectionCheck(Model):
+    status: Literal["ok", "auth", "model", "unavailable", "failed"]
+    checked_at: Timestamp = Field(default_factory=local_now)
+
+
 class AgentConfig(AgentFields):
     id: str
     has_api_key: bool = False
     is_active: bool = False
     last_benchmark_score: float | None = None
+    last_check: ConnectionCheck | None = None
 
 
 class BenchmarkCaseResult(Model):
@@ -405,6 +437,10 @@ class TaskResponse(Model):
 
 class CompleteResponse(TaskResponse):
     pet: PetState
+
+
+class TaskEditResponse(CompleteResponse):
+    can_undo: bool
 
 
 class DeletedResponse(Model):

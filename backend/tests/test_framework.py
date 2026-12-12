@@ -22,6 +22,24 @@ def capture_http(monkeypatch, handler):
                         lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs))
 
 
+@pytest.mark.parametrize("code,body,status", [
+    (200, {"choices": [{"message": {"content": "OK"}}]}, "ok"),
+    (401, {"error": "expired"}, "auth"),
+    (404, {"error": {"code": "model_not_found"}}, "model"),
+    (404, {"error": "route missing"}, "failed"),
+    (200, {}, "failed"),
+])
+def test_direct_connection_check_without_planner_fallback(monkeypatch, code, body, status):
+    calls = []
+    def handle(req):
+        calls.append(json.loads(req.content))
+        return httpx.Response(code, json=body)
+    capture_http(monkeypatch, handle)
+    result = asyncio.run(adapters.check_connection(agent("openai_compatible"), "test-key"))
+    assert result.status == status and len(calls) == 1
+    assert calls[0]["messages"][-1]["content"] == "Please reply OK."
+
+
 @pytest.mark.parametrize("provider,path", [
     ("openai_compatible", "/chat/completions"),
     ("anthropic_compatible", "/v1/messages"),
@@ -125,6 +143,25 @@ def test_protocol_exposes_strict_schema():
     with pytest.raises(ValueError, match="needs a task_id"):
         AgentActionPlan(assistant_message="Delete", pet_mood="alert", pet_whisper="Check the task",
                        operations=[{"op": "DELETE_TASK", "reason": "explicit"}])
+
+
+def test_agent_cannot_turn_a_requested_event_into_a_different_fixed_slot(monkeypatch):
+    from datetime import timedelta
+
+    from backend.app.scheduler import project_operations
+
+    requested = (BASE_TIME + timedelta(days=1)).replace(hour=9, minute=0, second=0, microsecond=0)
+    payload = {"assistant_message": "Scheduled.", "pet_mood": "calm", "pet_whisper": "Done.",
+               "operations": [{"op": "CREATE_TASK", "task_id": "event", "title": "开会",
+                               "priority": "P2", "estimated_minutes": 60, "energy_required": "medium",
+                               "fixed_start": (requested + timedelta(hours=3)).isoformat(), "reason": "Meeting"}]}
+    capture_http(monkeypatch, lambda _: httpx.Response(200, json=payload))
+    request = {"kind": "intake", "text": "明天上午9点到10点开会"}
+    prefs = UserPreferences()
+    _, ops, report = asyncio.run(plan(agent("webhook_macp"), None, [], prefs, request, now=BASE_TIME))
+    tasks, _ = project_operations([], prefs, ops, BASE_TIME)
+    assert report.fallback_used and len(tasks) == 1
+    assert tasks[0].locked and tasks[0].scheduled_start == requested
 
 
 def test_urgent_request_keeps_its_deadline_and_open_tasks(monkeypatch):

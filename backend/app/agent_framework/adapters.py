@@ -19,8 +19,8 @@ from fastapi.encoders import jsonable_encoder
 
 from .. import scheduler
 from ..intake import parse_tasks
-from ..schemas import AgentOperation, TaskDraft
-from .protocol import AgentActionPlan, build_system_prompt
+from ..schemas import AgentOperation, ConnectionCheck, TaskDraft, UserPreferences
+from .protocol import AgentActionPlan, build_context_snapshot, build_system_prompt
 
 
 class AgentError(RuntimeError):
@@ -214,8 +214,7 @@ def reference_plan(context, request) -> AgentActionPlan:
                            reason="Captured from intake." if en else "从输入中提取。")
             for d in drafts
         ])
-        projected, _ = scheduler.project_operations(tasks, prefs, ops, now)
-        ops += scheduler.schedule_tasks(projected, prefs, now)
+        ops = scheduler.schedule_drafts(ops, tasks, prefs, now)
         key = "intake"
     else:
         ops = scheduler.schedule_tasks(tasks, prefs, now)
@@ -567,6 +566,50 @@ ADAPTERS = {
     "openai_compatible": OpenAICompatibleAdapter, "anthropic_compatible": AnthropicCompatibleAdapter,
     "webhook_macp": WebhookMACPAdapter,
 }
+
+
+async def check_connection(agent, api_key):
+    """Probe the configured provider directly so a planner fallback cannot mask a failure."""
+    prompt = "Please reply OK."
+    adapter = ADAPTERS[agent.provider](agent, api_key)
+    try:
+        if agent.provider == "local_cli":
+            from .discovery import discover_local_agents
+
+            tools = await asyncio.to_thread(discover_local_agents)
+            installed = next((tool for tool in tools if tool["provider"] == "local_cli" and tool["can_connect"]
+                              and tool["endpoint_url"] == agent.endpoint_url), None)
+            if not installed or os.environ.get("MOTE_DISABLE_LOCAL_CLI") == "1":
+                return ConnectionCheck(status="unavailable")
+            kind, path = _parse_local_cli_endpoint(installed["endpoint_url"])
+            if not path:
+                return ConnectionCheck(status="unavailable")
+            await asyncio.to_thread(_run_local_cli_sync, kind, path, agent.model_name, prompt)
+        elif agent.provider == "webhook_macp":
+            request = {"kind": "chat", "content": prompt, "language": "en"}
+            context = build_context_snapshot([], UserPreferences(), request=request)
+            raw = await adapter.generate(context, request)
+            AgentActionPlan.model_validate_json(raw)
+        elif agent.provider in {"openai_compatible", "anthropic_compatible"}:
+            await adapter.complete("Reply briefly.", prompt)
+        else:
+            raise ValueError("Only external connections can be tested.")
+    except (AgentError, OSError, subprocess.SubprocessError, ValueError) as exc:
+        cause = exc.__cause__
+        status = "failed"
+        if isinstance(cause, httpx.HTTPStatusError):
+            if cause.response.status_code in (401, 403):
+                status = "auth"
+            elif cause.response.status_code in (400, 404, 422) and "model" in cause.response.text.lower():
+                status = "model"
+        elif agent.provider == "local_cli":
+            detail = str(exc).lower()
+            if any(word in detail for word in ("login", "log in", "sign in", "unauthorized", "authentication", "401")):
+                status = "auth"
+            elif "model" in detail:
+                status = "model"
+        return ConnectionCheck(status=status)
+    return ConnectionCheck(status="ok")
 
 
 async def extract_vision_text(agent, api_key, image_bytes, mime_type, hint="", language="zh"):

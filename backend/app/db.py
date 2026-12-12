@@ -175,7 +175,7 @@ def get_proposal(conn, proposal_id):
 
 
 def put_proposal(conn, proposal, baseline="", source="text"):
-    document = proposal.model_dump(mode="json")
+    document = proposal.model_dump(mode="json", exclude={"stale"})
     # Omission means "leave unchanged"; explicit null can clear a proposed slot.
     document["operations"] = [op.model_dump(mode="json", exclude_unset=True) for op in proposal.operations]
     conn.execute("""INSERT INTO proposals VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data""",
@@ -187,11 +187,24 @@ def put_message(conn, message):
                  message.proposal.id if message.proposal else None))
 
 
-def messages(conn):
-    rows = conn.execute("""SELECT m.data, p.data FROM messages m
-                          LEFT JOIN proposals p ON p.id=m.proposal_id ORDER BY m.rowid""")
-    return [ChatMessage.model_validate_json(row[0]).model_copy(update={
-        "proposal": ScheduleProposal.model_validate_json(row[1]) if row[1] else None}) for row in rows]
+def messages(conn, limit=None):
+    query = """SELECT m.data, p.data, p.baseline FROM messages m
+               LEFT JOIN proposals p ON p.id=m.proposal_id ORDER BY m.rowid"""
+    rows = (conn.execute(query) if limit is None
+            else reversed(conn.execute(query + " DESC LIMIT ?", (limit,)).fetchall()))
+    history = []
+    signature = None
+    for message_json, proposal_json, baseline in rows:
+        message = ChatMessage.model_validate_json(message_json)
+        if proposal_json:
+            proposal = ScheduleProposal.model_validate_json(proposal_json)
+            if proposal.status == "pending" and proposal.compliance is None:
+                if signature is None:
+                    signature = planning_signature(tasks(conn), preferences(conn))
+                proposal.stale = baseline != signature
+            message.proposal = proposal
+        history.append(message)
+    return history
 
 
 def can_undo(conn):

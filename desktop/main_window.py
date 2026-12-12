@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime
 from typing import Any, Callable
 
 from PySide6.QtCore import Qt, QTimer
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QMainWindow,
     QMenu,
+    QMessageBox,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -49,11 +51,16 @@ _NAV_T: dict[str, tuple[str, str]] = {
     "settings": ("设置", "Settings"),
     "undo": ("撤销", "Undo"),
     "demo": ("重置", "Reset"),
-    "demo_fresh": ("清空全部任务（干净日历）", "Clear All Tasks (Clean Calendar)"),
-    "demo_week": ("填入一周演示数据（仅答辩演示用）", "Load Sample Week (Demo Only)"),
+    "demo_fresh": ("恢复初始状态…", "Reset App to Initial State…"),
+    "demo_week": ("用演示周替换现有数据…", "Replace App Data with Sample Week…"),
+    "reset_detail": ("将清除当前任务、对话、撤销记录、自定义 Agent 和密钥，并重置偏好与伙伴进度。此操作无法撤销。", "This clears tasks, chat, undo history, custom agents and their saved keys, and resets preferences and companion progress. This cannot be undone."),
+    "clear_chat": ("清空对话", "Clear Chat"),
+    "clear_chat_detail": ("将删除全部对话记录。日历任务会保留。", "Delete all conversation history? Your calendar tasks will be kept."),
+    "cancel": ("取消", "Cancel"),
     "lang_btn": ("EN", "中文"),
     "toast_applied": ("已应用排期提案，随时可点击顶部「撤销」回退。", "Proposal applied. Use Undo anytime to revert."),
     "toast_dismissed": ("已忽略该提案。", "Proposal dismissed."),
+    "toast_no_undo": ("没有可撤销的排期调整。", "No schedule changes left to undo."),
     "toast_undone": ("已撤销上一次排期调整，任务已恢复。", "Reverted last schedule change."),
     "toast_task_created": ("已添加到日历！", "Task added to calendar!"),
     "toast_task_updated": ("任务已更新。", "Task updated."),
@@ -111,9 +118,9 @@ class MoteMainWindow(QMainWindow):
         self._persona_en = "DeepSeek"
         self._manual_persona_override: str | None = None
         self._welcome_shown = False
-        self._initial_startup_synced = False
 
         self._workers: list[ApiWorker] = []
+        self._busy_requests = 0
         self._voice_worker: VoiceDictationWorker | None = None
         self._onboarding_dlg: OnboardingDialog | None = None
         self._agent_dlg: AgentHubDialog | None = None
@@ -130,7 +137,7 @@ class MoteMainWindow(QMainWindow):
 
         QShortcut(QKeySequence("Ctrl+1"), self, activated=lambda: self.switch_page(0))
         QShortcut(QKeySequence("Ctrl+2"), self, activated=lambda: self.switch_page(1))
-        QShortcut(QKeySequence("Ctrl+Z"), self, activated=self._on_undo_shortcut)
+        QShortcut(QKeySequence("Ctrl+Z"), self, activated=self._on_undo)
 
         QTimer.singleShot(30, self.load_bootstrap)
 
@@ -329,6 +336,7 @@ class MoteMainWindow(QMainWindow):
         self.chat_page.quick_signal_clicked.connect(self._on_quick_signal)
         self.chat_page.proposal_apply_clicked.connect(self._on_proposal_apply)
         self.chat_page.proposal_dismiss_clicked.connect(self._on_proposal_dismiss)
+        self.chat_page.proposal_replan_clicked.connect(self._on_proposal_replan)
         self.chat_page.open_agents_requested.connect(self.open_agent_hub)
         self.chat_page.model_changed.connect(self._on_agent_model_change)
         self.chat_page.clear_chat_requested.connect(self._on_clear_chat)
@@ -344,6 +352,7 @@ class MoteMainWindow(QMainWindow):
         thinking_pet: bool = False,
     ) -> None:
         if set_busy:
+            self._busy_requests += 1
             self._set_busy(True)
         if thinking_pet:
             self._mini_pet.set_mood("thinking")
@@ -352,19 +361,23 @@ class MoteMainWindow(QMainWindow):
         worker = ApiWorker(fn, self)
         self._workers.append(worker)
 
-        def _cleanup() -> None:
+        def _finished() -> None:
             if worker in self._workers:
                 self._workers.remove(worker)
             worker.deleteLater()
-            if set_busy and not self._workers:
-                self._set_busy(False)
+
+        def _release_busy() -> None:
+            if set_busy:
+                self._busy_requests -= 1
+                if not self._busy_requests:
+                    self._set_busy(False)
 
         def _ok(result: Any) -> None:
-            _cleanup()
+            _release_busy()
             on_success(result)
 
         def _err(msg: str) -> None:
-            _cleanup()
+            _release_busy()
             if thinking_pet and self._pet:
                 self._sync_pet(self._pet)
             if on_error:
@@ -374,9 +387,11 @@ class MoteMainWindow(QMainWindow):
 
         worker.succeeded.connect(_ok)
         worker.failed.connect(_err)
+        worker.finished.connect(_finished)
         worker.start()
 
     def _set_busy(self, busy: bool) -> None:
+        self._undo_btn.setEnabled(self._can_undo and not busy)
         self.task_page.set_busy(busy)
         self.chat_page.set_busy(busy)
         if self._onboarding_dlg and self._onboarding_dlg.isVisible():
@@ -642,32 +657,7 @@ class MoteMainWindow(QMainWindow):
         self._agents = list(data.get("agents") or [])
         self._can_undo = bool(data.get("can_undo", False))
 
-        # Initial startup routing rule:
-        # - Exactly 1 connected external/local agent (e.g. Gemini) -> enter directly as that brand, never DeepSeek!
-        # - 2+ connected agents -> preserve the user's last saved choice and strictly match its API if connected.
         saved_aid = str(self._preferences.get("avatar_id") or "ai_deepseek")
-        if not self._initial_startup_synced:
-            self._initial_startup_synced = True
-            connected = self._connected_real_agents()
-            if len(connected) == 1:
-                only_ag = connected[0]
-                brand_aid, _, _ = detect_agent_persona(only_ag, fallback_avatar_id=None)
-                if brand_aid:
-                    if saved_aid != brand_aid:
-                        saved_aid = brand_aid
-                        self._preferences["avatar_id"] = brand_aid
-                        self._preferences["custom_avatar_path"] = None
-                        self._run_api(
-                            lambda aid=brand_aid: self.api.update_preferences(
-                                {"avatar_id": aid, "custom_avatar_path": None}
-                            ),
-                            lambda res: self._preferences.update(res.get("preferences") or {}),
-                            set_busy=False,
-                        )
-                    self._route_agent_for_avatar(brand_aid, show_notice=False)
-            elif len(connected) >= 2:
-                # Preserve last saved avatar choice; if that brand is connected, ensure its API is active!
-                self._route_agent_for_avatar(saved_aid, show_notice=False)
 
         # Sync global 2D AI-chan avatar, style (standard/chibi) & click particle effect everywhere
         set_active_avatar(
@@ -707,6 +697,12 @@ class MoteMainWindow(QMainWindow):
         dlg.exec()
 
     def _on_quick_welcome_done(self, patch: dict[str, Any]) -> None:
+        open_planner = patch.pop("_open_planner", False)
+        rhythm = {}
+        if open_planner:
+            rhythm = {k: patch.pop(k) for k in ("daily_focus_minutes", "preferred_window", "max_block_minutes")}
+            patch.pop("onboarding_completed", None)
+
         def _done(res: dict[str, Any]) -> None:
             prefs = res.get("preferences") or {}
             self._preferences = prefs
@@ -720,6 +716,8 @@ class MoteMainWindow(QMainWindow):
             if res.get("pet"):
                 self._sync_pet(res["pet"])
             self.task_page.trigger_avatar_switch_anim()
+            if open_planner:
+                self.open_onboarding(rhythm)
 
         self._run_api(lambda: self.api.update_preferences(patch), _done)
 
@@ -740,6 +738,10 @@ class MoteMainWindow(QMainWindow):
         self._run_api(self.api.bootstrap, self._apply_bootstrap_payload, set_busy=False)
 
     def _reset_demo(self, mode: str) -> None:
+        action = "demo_week" if mode == "realistic_week" else "demo_fresh"
+        if not self._confirm_removal(action, "reset_detail"):
+            return
+
         def _done(data: dict[str, Any]) -> None:
             self._apply_bootstrap_payload(data)
             self.switch_page(0)
@@ -756,6 +758,8 @@ class MoteMainWindow(QMainWindow):
     def _on_settings_saved(self, patch: dict[str, Any]) -> None:
         def _done(res: dict[str, Any]) -> None:
             prefs = res.get("preferences") or {}
+            rhythm = ("daily_focus_minutes", "preferred_window", "max_block_minutes", "break_minutes", "energy_mode")
+            rhythm_changed = any(self._preferences.get(k) != prefs.get(k) for k in rhythm)
             self._preferences = prefs
             aid = str(prefs.get("avatar_id") or "ai_deepseek")
             if "avatar_id" in patch:
@@ -774,6 +778,8 @@ class MoteMainWindow(QMainWindow):
                 self._sync_pet(res["pet"])
             self.task_page.trigger_avatar_switch_anim()
             self.show_toast(_tr("toast_prefs_saved", self._lang))
+            if rhythm_changed:
+                self._refresh_all_state()
 
         self._run_api(lambda: self.api.update_preferences(patch), _done)
 
@@ -811,62 +817,46 @@ class MoteMainWindow(QMainWindow):
         self._run_api(lambda: self.api.create_task(clean), _done)
 
     def _on_task_quick_batch(self, payload: dict[str, Any]) -> None:
-        """Quick-Add merged inside normal New Task dialog: extracts text/voice/photo and creates normal tasks."""
-        text = str(payload.get("text") or "").strip()
-        img_bytes = payload.get("image_bytes")
-        img_name = str(payload.get("image_filename") or "capture.png")
-        default_start = payload.get("default_start")
+        language = self._lang
+        text = payload.get("text") or ""
+        image = payload.get("image_bytes")
 
-        def _run() -> dict[str, Any]:
-            drafts: list[dict[str, Any]] = []
-            if img_bytes:
-                res = self.api.intake_image(img_name, bytes(img_bytes), hint=text, language=self._lang, auto_propose=False)
-                drafts = list(res.get("extracted_tasks") or [])
-            elif text:
-                res = self.api.intake_text(text, language=self._lang, auto_propose=False)
-                drafts = list(res.get("extracted_tasks") or [])
-            created_n = 0
-            for d in drafts:
-                title = str(d.get("title") or "").strip()
-                if not title:
-                    continue
-                self.api.create_task(
-                    {
-                        "title": title,
-                        "category": str(d.get("category") or "study"),
-                        "priority": str(d.get("priority") or "P2"),
-                        "scheduled_start": d.get("scheduled_start") or default_start,
-                        "deadline": d.get("deadline"),
-                        "estimated_minutes": max(5, int(d.get("estimated_minutes") or 45)),
-                        "energy_required": str(d.get("energy_required") or "medium"),
-                        "notes": str(d.get("notes") or ""),
-                        "locked": False,
-                        "source": "image" if img_bytes else "text",
-                    }
-                )
-                created_n += 1
-            return {"count": created_n, "boot": self.api.bootstrap()}
+        def preview():
+            if image:
+                result = self.api.intake_image(payload["image_filename"], image, hint=text,
+                                               language=language, auto_propose=False)
+            else:
+                result = self.api.intake_text(text, language=language, auto_propose=False)
+            return self.api.preview_batch(result["extracted_tasks"], source="image" if image else "text",
+                                          start=payload.get("default_start"), language=language)
 
-        def _done(res: dict[str, Any]) -> None:
-            self._apply_bootstrap_payload(res["boot"])
-            self._mini_pet.set_expression("happy", hold_seconds=3.2)
-            self.task_page.set_pet_expression("happy", hold_seconds=3.6)
-            cnt = int(res.get("count") or 0)
-            msg = (
-                f"已速建并添加 {cnt} 项普通任务到日历！"
-                if self._lang == "zh"
-                else f"Quick-added {cnt} task(s) to your calendar!"
-            )
-            self.show_toast(msg)
+        self._run_api(preview, self._show_batch_preview, thinking_pet=True)
 
-        self._run_api(_run, _done, thinking_pet=True)
+    def _show_batch_preview(self, message: dict) -> None:
+        self.switch_page(1)
+        self._messages.append(message)
+        self.chat_page.set_messages(self._messages)
+        self._apply_nav_texts()
+        self._refresh_all_state()
 
     def _on_task_edit(self, task_id: str, payload: dict[str, Any]) -> None:
-        def _done(_task: dict[str, Any]) -> None:
+        def _done(result: dict[str, Any]) -> None:
+            task = result["task"]
+            for index, old in enumerate(self._tasks):
+                if old["id"] == task_id:
+                    if datetime.fromisoformat(old["updated_at"]) > datetime.fromisoformat(task["updated_at"]):
+                        return
+                    self._tasks[index] = task
+                    self.task_page.update_task(task)
+                    if old["updated_at"] != task["updated_at"]:
+                        self._mark_batch_previews_stale()
+                    break
+            self._can_undo = result["can_undo"]
+            self._undo_btn.setEnabled(self._can_undo)
+            self._sync_pet(result["pet"])
             self.show_toast(_tr("toast_task_updated", self._lang))
-            self._refresh_all_state()
 
-        self._run_api(lambda: self.api.update_task(task_id, payload), _done)
+        self._run_api(lambda: self.api.update_task(task_id, payload, include_state=True), _done, set_busy=False)
 
     def _on_task_delete(self, task_id: str) -> None:
         def _done(_res: dict[str, Any]) -> None:
@@ -1020,6 +1010,47 @@ class MoteMainWindow(QMainWindow):
             thinking_pet=True,
         )
 
+    def _mark_batch_previews_stale(self) -> None:
+        for message in self._messages:
+            proposal = message.get("proposal")
+            if (proposal and proposal["status"] == "pending" and not proposal.get("stale")
+                    and proposal.get("compliance") is None):
+                proposal["stale"] = True
+                self.chat_page.update_proposal(proposal)
+
+    def _on_proposal_error(self, message: str) -> None:
+        if message.startswith("HTTP 409:"):
+            self._refresh_all_state()
+            message = ("日历或提案已变化，请查看最新预览。" if self._lang == "zh" else
+                       "The calendar or proposal changed. Review the latest preview.")
+        self.show_toast(message, tone="danger")
+
+    def _on_proposal_replan(self, proposal_id: str, edits: dict, preview_only: bool) -> None:
+        language = self._lang
+        if preview_only:
+            self._run_api(
+                lambda: self.api.replan_batch(proposal_id, language, edits, preview_only=True),
+                lambda res: self.chat_page.show_trial(proposal_id, edits, res["proposal"]),
+                on_error=lambda _: self.chat_page.show_trial(proposal_id, edits, None),
+                set_busy=False,
+            )
+            return
+
+        def refresh():
+            self.api.replan_batch(proposal_id, language, edits)
+            return self.api.bootstrap()
+
+        def failed(message):
+            if edits and message.startswith("HTTP 409:"):
+                self._refresh_all_state()
+                self.show_toast("预览已在其他窗口更新，本次修改未保存。请核对最新版。" if language == "zh" else
+                                "Preview changed elsewhere. Your edits were not saved. Check the latest version.",
+                                tone="danger")
+            else:
+                self._on_proposal_error(message)
+
+        self._run_api(refresh, self._apply_bootstrap_payload, on_error=failed)
+
     def _on_proposal_apply(self, proposal_id: str) -> None:
         def _done(res: dict[str, Any]) -> None:
             self._tasks = list(res.get("tasks") or [])
@@ -1038,7 +1069,7 @@ class MoteMainWindow(QMainWindow):
             self.show_toast(_tr("toast_applied", self._lang))
             self._refresh_all_state()
 
-        self._run_api(lambda: self.api.apply_proposal(proposal_id), _done)
+        self._run_api(lambda: self.api.apply_proposal(proposal_id), _done, on_error=self._on_proposal_error)
 
     def _on_proposal_dismiss(self, proposal_id: str) -> None:
         def _done(res: dict[str, Any]) -> None:
@@ -1051,13 +1082,12 @@ class MoteMainWindow(QMainWindow):
             self._apply_nav_texts()
             self.show_toast(_tr("toast_dismissed", self._lang))
 
-        self._run_api(lambda: self.api.dismiss_proposal(proposal_id), _done)
-
-    def _on_undo_shortcut(self) -> None:
-        if self._can_undo:
-            self._on_undo()
+        self._run_api(lambda: self.api.dismiss_proposal(proposal_id), _done, on_error=self._on_proposal_error)
 
     def _on_undo(self) -> None:
+        if not self._can_undo or self._busy_requests:
+            return
+
         def _done(res: dict[str, Any]) -> None:
             self._tasks = list(res.get("tasks") or [])
             self._can_undo = bool(res.get("can_undo", False))
@@ -1065,7 +1095,7 @@ class MoteMainWindow(QMainWindow):
             self.task_page.set_tasks(self._tasks)
             if res.get("pet"):
                 self._sync_pet(res["pet"])
-            self.show_toast(_tr("toast_undone", self._lang))
+            self.show_toast(_tr("toast_undone" if res["undone"] else "toast_no_undo", self._lang))
             self._refresh_all_state()
 
         self._run_api(self.api.undo_schedule, _done)
@@ -1136,7 +1166,21 @@ class MoteMainWindow(QMainWindow):
             thinking_pet=True,
         )
 
+    def _confirm_removal(self, action: str, detail: str) -> bool:
+        box = QMessageBox(self)
+        label = _tr(action, self._lang).rstrip("…")
+        box.setWindowTitle(label)
+        box.setText(_tr(detail, self._lang))
+        confirm = box.addButton(label, QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton(_tr("cancel", self._lang), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.exec()
+        return box.clickedButton() is confirm
+
     def _on_clear_chat(self) -> None:
+        if not self._messages or not self._confirm_removal("clear_chat", "clear_chat_detail"):
+            return
+
         def _done(_res: dict[str, Any]) -> None:
             self._messages = []
             self.chat_page.set_messages([])
@@ -1146,8 +1190,8 @@ class MoteMainWindow(QMainWindow):
         self._run_api(self.api.clear_chat, _done)
 
     # ------------------------------------------------------------------ 1-3 Min Onboarding Dialog
-    def open_onboarding(self) -> None:
-        dlg = OnboardingDialog(lang=self._lang, parent=self)
+    def open_onboarding(self, rhythm=None) -> None:
+        dlg = OnboardingDialog(lang=self._lang, parent=self, rhythm=rhythm)
         self._onboarding_dlg = dlg
         dlg.intake_text_requested.connect(self._on_onboard_text)
         dlg.intake_voice_requested.connect(self._on_onboard_voice)
@@ -1184,54 +1228,17 @@ class MoteMainWindow(QMainWindow):
         )
 
     def _on_onboarding_finished(self, payload: dict[str, Any]) -> None:
-        elapsed = int(round(float(payload.get("elapsed_seconds") or 0)))
-        rhythm = {
-            "daily_focus_minutes": int(payload.get("daily_focus_minutes") or 240),
-            "preferred_window": str(payload.get("preferred_window") or "evening"),
-            "max_block_minutes": int(payload.get("max_block_minutes") or 60),
-            "break_minutes": int(payload.get("break_minutes") or 15),
-            "elapsed_seconds": float(payload.get("elapsed_seconds") or 0),
-        }
-        drafts = list(payload.get("confirmed_drafts") or [])
+        dialog = self._onboarding_dlg
+        drafts = payload["confirmed_drafts"]
+        rhythm = {key: payload[key] for key in ("daily_focus_minutes", "preferred_window",
+                                                "max_block_minutes", "break_minutes", "elapsed_seconds")}
+        def ready(message):
+            if dialog:
+                dialog.accept()
+            self._show_batch_preview(message)
 
-        def _commit_all() -> dict[str, Any]:
-            self.api.complete_onboarding(rhythm)
-            for draft in drafts:
-                title = str(draft.get("title") or "").strip()
-                if not title:
-                    continue
-                self.api.create_task(
-                    {
-                        "title": title,
-                        "category": str(draft.get("category") or "study"),
-                        "priority": str(draft.get("priority") or "P2"),
-                        "deadline": draft.get("deadline"),
-                        "estimated_minutes": max(5, int(draft.get("estimated_minutes") or 45)),
-                        "energy_required": str(draft.get("energy_required") or "medium"),
-                        "notes": str(draft.get("notes") or ""),
-                        "locked": False,
-                        "source": "text",
-                    }
-                )
-            if drafts:
-                plan_prompt = (
-                    "Plan my open tasks according to my focus rhythm"
-                    if self._lang == "en"
-                    else "请根据我的专注节奏自动排期所有待办任务"
-                )
-                chat_res = self.api.send_chat(plan_prompt, input_mode="text", language=self._lang)
-                prop = chat_res.get("proposal")
-                if isinstance(prop, dict) and prop.get("id") and prop.get("status") == "pending":
-                    self.api.apply_proposal(prop["id"])
-            return self.api.bootstrap()
-
-        def _done(boot: dict[str, Any]) -> None:
-            self._apply_bootstrap_payload(boot)
-            self.switch_page(0)
-            self._mini_pet.trigger_bounce()
-            self.show_toast(_tr("toast_onboard_done", self._lang, sec=max(1, elapsed)), duration_ms=6000)
-
-        self._run_api(_commit_all, _done, thinking_pet=True)
+        self._run_api(lambda: self.api.preview_batch(drafts, onboarding=rhythm, source=payload["source"],
+                                                     language=self._lang), ready, thinking_pet=True)
 
     # ------------------------------------------------------------------ Multi-Agent Hub
     def open_agent_hub(self) -> None:
@@ -1250,6 +1257,10 @@ class MoteMainWindow(QMainWindow):
         dlg.agent_toggle_strict_requested.connect(self._on_agent_strict_toggle)
         dlg.agent_model_changed.connect(self._on_agent_model_change)
         dlg.agent_benchmark_requested.connect(self._on_agent_benchmark)
+        dlg.agent_check_requested.connect(lambda aid: self._run_api(lambda: self.api.check_agent(aid),
+                                                                     self._on_agent_config_saved))
+        dlg.agent_key_changed.connect(lambda aid, key: self._run_api(
+            lambda: self.api.update_agent(aid, {"api_key": key}), self._on_agent_config_saved))
         dlg.agent_create_requested.connect(self._on_agent_create)
         dlg.agent_delete_requested.connect(self._on_agent_delete)
         dlg.agent_quick_connect_requested.connect(self._on_agent_quick_connect)
@@ -1276,20 +1287,17 @@ class MoteMainWindow(QMainWindow):
         clean = str(model_name or "").strip()
         if not clean:
             return
-        for ag in self._agents:
-            if ag.get("id") == agent_id:
-                ag["model_name"] = clean
-        self._update_agent_badge()
-        self._sync_persona_from_agent(auto_switch_avatar=False)
-
-        def _done(_updated: dict[str, Any]) -> None:
-            self._run_api(self.api.list_agents, lambda r: self._sync_agents(r.get("agents") or []), set_busy=False)
+        def _done(updated: dict[str, Any]) -> None:
+            self._on_agent_config_saved(updated)
             self.show_toast(
                 f"Model switched to {clean}" if self._lang == "en" else f"已切换模型：{clean}",
                 duration_ms=2800,
             )
 
         self._run_api(lambda: self.api.update_agent(agent_id, {"model_name": clean}), _done, set_busy=False)
+
+    def _on_agent_config_saved(self, updated: dict) -> None:
+        self._sync_agents([updated if agent["id"] == updated["id"] else agent for agent in self._agents])
 
     def _on_agent_quick_connect(self, tool_id: str) -> None:
         def _done(res: dict[str, Any]) -> None:

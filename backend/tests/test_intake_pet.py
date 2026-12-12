@@ -26,6 +26,26 @@ def test_bilingual_intake_preserves_qualifiers_and_weekday():
     assert drafts[1].energy_required == "high" and drafts[-1].energy_required == "low"
 
 
+def test_compound_durations_stay_with_the_task():
+    drafts = intake.parse_tasks(
+        "周三下午三点前交汇报，预计用时一个半小时，P1；读书半个小时；准备课件两个半小时；"
+        "复习一小时半；明晚八点半前看论文一个小时三十分钟；Study 1h30m", now=NOW)
+    assert [(d.title, d.estimated_minutes) for d in drafts] == [
+        ("交汇报", 90), ("读书", 30), ("准备课件", 150), ("复习", 90), ("看论文", 90), ("Study", 90)]
+    assert drafts[0].priority == "P1" and drafts[0].deadline.hour == 15
+    assert drafts[4].deadline.strftime("%H:%M") == "20:30"
+
+
+def test_explicit_ranges_keep_dates_and_do_not_turn_into_deadlines():
+    drafts = intake.parse_tasks("明天下午三点到四点半开会；周五 23:00-01:00 维护；Call tomorrow from 9 am to 10 am", now=NOW)
+    assert [d.title for d in drafts] == ["开会", "维护", "Call"]
+    assert [d.fixed_start.strftime("%m-%d %H:%M") for d in drafts] == ["11-29 15:00", "12-04 23:00", "11-29 09:00"]
+    assert [d.estimated_minutes for d in drafts] == [90, 120, 60]
+    assert all(d.deadline is None for d in drafts)
+    dated = intake.parse_tasks("2029-04-03下午三点到四点项目例会", now=NOW)[0]
+    assert dated.title == "项目例会" and dated.fixed_start.strftime("%Y-%m-%d %H:%M") == "2029-04-03 15:00"
+
+
 def test_time_priority_and_missing_deadline():
     drafts = intake.parse_tasks("P3 read tonight 10pm 45m, 周日打扫房间30分钟和后天买菜，复习考试", now=NOW)
     assert [(d.priority, d.deadline and d.deadline.day) for d in drafts] == [

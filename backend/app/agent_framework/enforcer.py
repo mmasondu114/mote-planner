@@ -3,6 +3,7 @@
 import ast
 import json
 import re
+from collections import Counter
 from datetime import datetime, timedelta
 from time import perf_counter
 
@@ -91,11 +92,23 @@ class ConstraintEnforcer:
         tasks, prefs, now = self.context.tasks, self.context.preferences, self.context.now_iso
         ops = []
         reroute_locked = False
-        for op in scheduler.ensure_operation_ids(candidate.operations):
+        proposed = scheduler.ensure_operation_ids(candidate.operations)
+        fixed = {op.task_id for op in proposed if op.fixed_start}
+        if fixed:
+            if self.strict:
+                drafts = [TaskDraft.model_validate(d) for d in self.request.get("drafts", [])]
+                if self.request["kind"] == "chat":
+                    drafts = parse_tasks(self.request["content"], now=now)
+                requested = Counter((d.fixed_start, d.estimated_minutes) for d in drafts if d.fixed_start)
+                supplied = Counter((op.fixed_start, op.estimated_minutes) for op in proposed if op.fixed_start)
+                if supplied - requested:
+                    raise ValueError("Only user-specified time ranges may be fixed.")
+            proposed = scheduler.reserve_fixed(proposed, tasks, now)
+        for op in proposed:
             task = next((t for t in tasks if t.id == op.task_id), None)
             if self.strict:
                 destructive = op.op == "DELETE_TASK" and not explicit_delete(self.request, task, self.context.tasks)
-                locked = (task and task.locked and op.op in
+                locked = (task and (task.locked or task.id in fixed) and op.op in
                           {"RESCHEDULE_TASK", "UPDATE_TASK", "DELETE_TASK", "SPLIT_TASK"})
                 if destructive:
                     self.record("NON_DESTRUCTIVE_GUARD", "blocked", f"Unrequested deletion of {op.task_id}.",
@@ -160,7 +173,8 @@ class ConstraintEnforcer:
                 orig = next((t for t in self.context.tasks if t.id == tid), None)
                 base = (orig.scheduled_end or orig.scheduled_start or now) if orig else now
                 earliest[tid] = max(now, base) + timedelta(minutes=max(self.request.get("minutes_delta") or 60, 60))
-            placement = scheduler.schedule_tasks(tasks, prefs, now, earliest=earliest)
+            unavailable = {op.task_id for op in ops if op.fixed_start and not op.scheduled_start}
+            placement = scheduler.schedule_tasks([t for t in tasks if t.id not in unavailable], prefs, now, earliest=earliest)
             tasks, prefs = scheduler.project_operations(tasks, prefs, placement, now)
             # Remove superseded, infeasible slots from the actual proposal, including
             # times attached to a newly created task. Keep metadata and split actions.
@@ -192,10 +206,10 @@ class ConstraintEnforcer:
         if kind == "intake":
             drafts = [TaskDraft.model_validate(d) for d in self.request.get("drafts", [])]
             if drafts:
-                fields = ("title", "deadline", "estimated_minutes", "priority", "energy_required")
+                fields = ("title", "deadline", "estimated_minutes", "priority", "energy_required", "fixed_start")
                 expected = [tuple(getattr(d, key) for key in fields) for d in drafts]
                 actual = [tuple(getattr(op, key) for key in fields) for op in creates]
-                if any(item not in actual for item in expected) or len(expected) != len(actual):
+                if Counter(expected) != Counter(actual):
                     return "Intake operations do not preserve the supplied task drafts."
         if kind == "quick":
             signal = self.request["signal"]

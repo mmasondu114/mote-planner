@@ -193,6 +193,15 @@ def test_quick_preview_apply_exact_undo(client, signal):
     assert client.post("/api/" + url + "/apply").status_code == 409
 
 
+def test_undo_preserves_later_energy_setting(client):
+    seeded_week(client)
+    proposal = post(client, "replan/quick", {"signal": "low_energy"})["proposal"]
+    post(client, f"proposals/{proposal['id']}/apply")
+    assert client.patch("/api/preferences", json={"energy_mode": "custom"}).is_success
+    assert post(client, "schedule/undo")["undone"]
+    assert state(client)["preferences"]["energy_mode"] == "custom"
+
+
 def test_stale_preview_cannot_overwrite_manual_edits(client):
     seeded_week(client)
     prop = post(client, "replan/quick", {"signal": "running_late"})["proposal"]
@@ -254,6 +263,294 @@ def test_chat_and_custom_agent_lifecycle(client):
     assert client.delete(url).json() == {"deleted": True, "id": agent["id"]}
     assert state(client)["preferences"]["active_agent_id"] == "agent_builtin"
     assert client.post(url + "/activate").status_code == 404
+
+
+def test_discovery_separates_opening_an_app_from_connecting(client, monkeypatch):
+    from backend.app.agent_framework import discovery
+
+    monkeypatch.setattr(discovery, "_find_cli", lambda *args, **kwargs: None)
+    monkeypatch.setattr(discovery, "_find_exe", lambda *args: None)
+    monkeypatch.setattr(discovery, "_find_msix_aumid", lambda prefix: "desktop-app")
+    for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "DEEPSEEK_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    tools = client.get("/api/agents/discover").json()["tools"]
+    assert any(t["detected"] for t in tools) and not any(t["can_connect"] for t in tools)
+    for tool in tools:
+        response = client.post("/api/agents/quick-connect", json={"tool_id": tool["tool_id"]})
+        assert response.status_code == 409
+    assert state(client)["preferences"]["active_agent_id"] == "agent_builtin"
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-only")
+    connected = post(client, "agents/quick-connect", {"tool_id": "deepseek"})
+    assert connected["agent"]["is_active"] and connected["agent"]["has_api_key"]
+
+
+def test_recent_chat_context_keeps_chronological_order(client):
+    from backend.app import db
+    from backend.app.schemas import ChatMessage
+
+    with client.app.state.database.transaction(write=True) as conn:
+        for n in range(11):
+            db.put_message(conn, ChatMessage(role="user", content=str(n)))
+        assert db.messages(conn, limit=8) == db.messages(conn)[-8:]
+
+
+def test_batch_preview_apply_rollback_retry_and_undo(client, monkeypatch):
+    from backend.app import db
+
+    start = (datetime.now().astimezone() + timedelta(days=2)).replace(hour=10, minute=0, second=0, microsecond=0)
+    original = post(client, "tasks", {"title": "Meeting", "scheduled_start": start.isoformat(), "estimated_minutes": 30})
+    before = state(client)
+    rhythm = dict(daily_focus_minutes=90, max_block_minutes=45, preferred_window="evening", break_minutes=10)
+    body = {"drafts": [{"title": n, "estimated_minutes": 30} for n in ("A", "B", "C")],
+            "onboarding": rhythm, "source": "voice", "start": start.isoformat()}
+    preview = post(client, "tasks/batch/preview", body)["proposal"]
+    assert len(preview["diffs"]) == 3
+    assert state(client)["preferences"] == before["preferences"] and state(client)["tasks"] == [original]
+    apply_url = "proposals/" + preview["id"] + "/apply"
+    write = db.put_task
+    def fail_on_second(conn, task):
+        if task.title == "B":
+            raise ValueError("interrupted")
+        write(conn, task)
+    with monkeypatch.context() as mp:
+        mp.setattr(db, "put_task", fail_on_second)
+        assert client.post("/api/" + apply_url).status_code == 422
+    rolled_back = state(client)
+    assert rolled_back["tasks"] == [original] and rolled_back["preferences"] == before["preferences"]
+    assert not rolled_back["can_undo"]
+    applied = post(client, apply_url)
+    assert applied == post(client, apply_url)
+    meeting, a, b, c = applied["tasks"]
+    assert meeting == original and all(t["source"] == "voice" for t in (a, b, c))
+    assert stamp(a["scheduled_start"]) == start + timedelta(minutes=40)
+    assert stamp(b["scheduled_start"]) == stamp(a["scheduled_end"]) + timedelta(minutes=10)
+    assert stamp(c["scheduled_start"]).date() == start.date() + timedelta(days=1)
+    assert state(client)["preferences"]["daily_focus_minutes"] == 90
+    assert post(client, "schedule/undo")["tasks"] == [original]
+    assert state(client)["preferences"] == before["preferences"]
+
+
+def test_batch_conflict_dismiss_and_stale(client):
+    before = state(client)
+    start = datetime.now().astimezone() + timedelta(days=2)
+    body = {"start": start.isoformat(), "drafts": [{"title": "Due earlier",
+            "deadline": (start - timedelta(hours=1)).isoformat()}]}
+    def preview():
+        return post(client, "tasks/batch/preview", body)["proposal"]
+    p = preview()
+    assert p["diffs"][0]["risk_flag"] == "conflict"
+    assert post(client, f"proposals/{p['id']}/dismiss")["proposal"]["status"] == "dismissed"
+    assert client.post(f"/api/proposals/{p['id']}/replan").status_code == 409
+    assert state(client)["tasks"] == before["tasks"] and not state(client)["can_undo"]
+    p = preview()
+    post(client, "tasks", {"title": "Intervening edit"})
+    assert client.post(f"/api/proposals/{p['id']}/apply").status_code == 409
+
+
+def test_batch_replan_across_two_windows(client):
+    start = (datetime.now().astimezone() + timedelta(days=3)).replace(hour=9, minute=0, second=0, microsecond=0)
+    meeting = post(client, "tasks", {"title": "Call", "scheduled_start": start.isoformat()})
+    drafts = [{"title": "Study", "estimated_minutes": 45, "priority": "P0", "notes": "Chapter 3",
+               "deadline": (start + timedelta(minutes=55)).isoformat()}, {"title": "Study", "estimated_minutes": 20}]
+    old = post(client, "tasks/batch/preview", {"start": start.isoformat(), "drafts": drafts, "source": "image"})["proposal"]
+    assert old["diffs"][0]["risk_flag"] == "conflict" and "35 分钟" in old["diffs"][0]["after_summary"]
+    path = f"proposals/{old['id']}"
+    with TestClient(create_app(client.app.state.database.path)) as other:
+        other.patch("/api/preferences", json={"week_start": "monday"}).raise_for_status()
+        assert not state(client)["messages"][-1]["proposal"]["stale"]
+        other.patch("/api/tasks/" + meeting["id"], json={"scheduled_start": None}).raise_for_status()
+        intervening = state(other)["tasks"]
+        assert state(client)["messages"][-1]["proposal"]["stale"]
+        assert client.post("/api/" + path + "/apply").status_code == 409
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.map(lambda c: post(c, path + "/replan")["proposal"], (client, other))
+        assert first == second
+    data = state(client)
+    assert data["tasks"] == intervening and not data["can_undo"]
+    previews = [m["proposal"] for m in data["messages"] if m["proposal"]]
+    assert len(previews) == 2 and previews[0]["replaced_by"] == first["id"]
+    assert previews[0]["status"] == "dismissed" and previews[1] == first
+    assert first["status"] == "pending" and not first["stale"]
+    assert first["operations"][:2] == old["operations"][:2] and stamp(first["batch_start"]) == start
+    assert stamp(first["operations"][2]["scheduled_start"]) == start
+    assert first["diffs"][0]["risk_flag"] == "none"
+    assert [d["before_summary"] for d in first["diffs"]] == [d["after_summary"] for d in old["diffs"]]
+    assert client.post("/api/" + path + "/apply").status_code == 409
+    new_path = f"proposals/{first['id']}"
+    applied = post(client, new_path + "/apply")
+    assert post(client, new_path + "/apply") == applied
+    assert [task["source"] for task in applied["tasks"]] == ["manual", "image", "image"]
+    assert client.post("/api/" + new_path + "/replan").status_code == 409
+    assert post(client, "schedule/undo")["tasks"] == intervening
+
+
+def test_fixed_time_intake_uses_exact_slots_and_never_moves_an_existing_event(client):
+    reply = post(client, "intake/text", {"text": "明天上午9点到10点开会；明天上午9点半到10点半面试",
+                                          "auto_propose": False})
+    call, interview = reply["extracted_tasks"]
+    assert call["title"] == "开会" and not call["deadline"] and call["estimated_minutes"] == 60
+    start = stamp(call["fixed_start"])
+    assert (start.hour, start.minute) == (9, 0)
+    assert stamp(interview["fixed_start"]) == start + timedelta(minutes=30)
+    old = post(client, "tasks/batch/preview", {"drafts": [call, interview, {"title": "Write", "priority": "P0"}],
+                                               "start": start.isoformat()})["proposal"]
+    assert old["diffs"][1]["risk_flag"] == "conflict"
+    assert stamp(old["operations"][3]["scheduled_start"]) == start + timedelta(minutes=75)
+    assert stamp(old["diffs"][1]["suggested_start"]) == start + timedelta(hours=2)
+    slot = (start + timedelta(hours=2)).isoformat()
+    edits = {old["operations"][1]["task_id"]: dict(estimated_minutes=60, priority="P1", deadline=None, fixed_start=slot)}
+    new = post(client, f"proposals/{old['id']}/replan", edits)["proposal"]
+    assert new["diffs"][1]["before_summary"] and new["diffs"][1]["risk_flag"] == "none"
+    assert post(client, f"proposals/{old['id']}/replan", edits)["proposal"] == new
+    saved = post(client, f"proposals/{new['id']}/apply")["tasks"]
+    assert saved[0]["locked"] and stamp(saved[0]["scheduled_start"]) == start
+    assert saved[1]["locked"] and stamp(saved[1]["scheduled_start"]) == stamp(slot)
+    assert not saved[2]["locked"]
+    collision = post(client, "tasks/batch/preview", {"drafts": [interview]})["proposal"]
+    assert collision["diffs"][0]["risk_flag"] == "conflict"
+    saved_again = post(client, f"proposals/{collision['id']}/apply")["tasks"]
+    assert saved_again[:-1] == saved and not saved_again[-1]["scheduled_start"]
+    assert saved_again[-1]["risk_flag"] == "conflict" and not saved_again[-1]["locked"]
+    assert post(client, "schedule/undo")["tasks"] == saved
+    assert post(client, "schedule/undo")["tasks"] == []
+
+
+def test_suggested_slot_skips_short_gaps_and_respects_hard_deadlines(client):
+    start = (datetime.now().astimezone() + timedelta(days=3)).replace(hour=9, minute=0, second=0, microsecond=0)
+    for offset in (0, 75):
+        post(client, "tasks", {"title": "Meeting", "scheduled_start": (start + timedelta(minutes=offset)).isoformat(),
+                               "estimated_minutes": 30})
+    event = dict(title="Review", fixed_start=start.isoformat(), estimated_minutes=60)
+    preview = post(client, "tasks/batch/preview", {"drafts": [event]})["proposal"]
+    assert stamp(preview["diffs"][0]["suggested_start"]) == start + timedelta(hours=2)
+    event["deadline"] = (start + timedelta(hours=2, minutes=59)).isoformat()
+    limited = post(client, "tasks/batch/preview", {"drafts": [event]})["proposal"]
+    assert limited["diffs"][0]["suggested_start"] is None
+
+
+def test_reference_agent_preserves_spoken_ranges_outside_focus_hours(client):
+    result = post(client, "intake/voice", {"transcript": "明天下午三点到四点半开会"})
+    proposal = result["proposal"]
+    tasks = post(client, f"proposals/{proposal['id']}/apply")["tasks"]
+    assert len(tasks) == 1 and tasks[0]["locked"] and tasks[0]["estimated_minutes"] == 90
+    assert stamp(tasks[0]["scheduled_start"]).strftime("%H:%M") == "15:00"
+    assert stamp(tasks[0]["scheduled_end"]).strftime("%H:%M") == "16:30"
+
+
+def test_trial_edits_are_ephemeral_and_promoting_a_draft_resolves_its_conflict(client):
+    start = (datetime.now().astimezone() + timedelta(days=3)).replace(hour=9, minute=0, second=0, microsecond=0)
+    deadline = (start + timedelta(minutes=45)).isoformat()
+    drafts = [{"title": "Review", "estimated_minutes": 60},
+              {"title": "Review", "estimated_minutes": 75, "notes": "Chapter 4", "deadline": deadline}]
+    old = post(client, "tasks/batch/preview", {"start": start.isoformat(), "drafts": drafts, "source": "voice"})["proposal"]
+    assert old["diffs"][1]["risk_flag"] == "conflict"
+    key = old["operations"][1]["task_id"]
+    path = f"proposals/{old['id']}/replan"
+    changes = {key: dict(priority="P0", estimated_minutes=45, deadline=deadline)}
+    before = state(client)
+    trial = post(client, path, changes, params={"preview_only": True})["proposal"]
+    assert trial["diffs"][1]["risk_flag"] == "none"
+    assert stamp(trial["operations"][2]["scheduled_start"]) == start
+    assert trial["operations"][2]["task_id"] == key
+    assert trial["diffs"][0]["before_summary"] and trial["diffs"][1]["before_summary"]
+    assert client.post(f"/api/proposals/{trial['id']}/apply").status_code == 404
+    assert state(client)["messages"] == before["messages"] and not state(client)["tasks"]
+    assert client.post("/api/" + path, json={"unknown": changes[key]}).status_code == 422
+    for invalid in ({"priority": "P9"}, {"estimated_minutes": 0}, {"scheduled_start": start.isoformat()}):
+        assert client.post("/api/" + path, json={key: {**changes[key], **invalid}}).status_code == 422
+    assert state(client)["messages"] == before["messages"]
+    new = post(client, path, changes)["proposal"]
+    assert new["diffs"] == trial["diffs"] and new["operations"] == trial["operations"]
+    assert post(client, path, changes)["proposal"] == new
+    other_change = {key: {**changes[key], "estimated_minutes": 30}}
+    assert client.post("/api/" + path, json=other_change).status_code == 409
+    ready = state(client)
+    assert len(ready["messages"]) == len(before["messages"]) + 1 and not ready["tasks"] and not ready["can_undo"]
+    applied = post(client, f"proposals/{new['id']}/apply")
+    first, second = applied["tasks"]
+    assert first["priority"] == "P2" and first["estimated_minutes"] == 60
+    assert second["id"] == key and second["priority"] == "P0" and second["estimated_minutes"] == 45
+    assert second["notes"] == "Chapter 4" and second["source"] == "voice"
+    assert stamp(second["scheduled_end"]) == stamp(deadline) < stamp(first["scheduled_start"])
+    assert not post(client, "schedule/undo")["tasks"]
+
+
+def test_editing_a_split_draft_keeps_its_identity_and_can_remove_deadline(client):
+    start = (datetime.now().astimezone() + timedelta(days=3)).replace(hour=9, minute=0, second=0, microsecond=0)
+    old = post(client, "tasks/batch/preview", {"start": start.isoformat(), "drafts": [
+        {"title": "Long", "estimated_minutes": 120, "deadline": (start + timedelta(minutes=75)).isoformat()}
+    ]})["proposal"]
+    assert old["operations"][1]["op"] == "SPLIT_TASK" and old["diffs"][0]["risk_flag"] == "conflict"
+    path = f"proposals/{old['id']}/replan"
+    edit = dict(estimated_minutes=90, priority="P1", deadline=None)
+    part = old["operations"][2]["task_id"]
+    assert client.post("/api/" + path, json={part: edit}).status_code == 422
+    new = post(client, path, {old["operations"][0]["task_id"]: edit})["proposal"]
+    assert new["diffs"][0]["change_type"] == "split" and new["diffs"][0]["risk_flag"] == "none"
+    tasks = post(client, f"proposals/{new['id']}/apply")["tasks"]
+    assert [task["estimated_minutes"] for task in tasks] == [60, 30]
+    assert all(task["deadline"] is None and task["priority"] == "P1" for task in tasks)
+
+
+def test_onboarding_replan_keeps_reviewed_rhythm_and_rolls_back_on_failure(client, monkeypatch):
+    from backend.app import db
+
+    rhythm = dict(daily_focus_minutes=120, max_block_minutes=30, preferred_window="morning", break_minutes=5)
+    old = post(client, "tasks/batch/preview", {"drafts": [{"title": "Read", "estimated_minutes": 50}],
+                                               "onboarding": rhythm})["proposal"]
+    client.patch("/api/preferences", json={"max_block_minutes": 90}).raise_for_status()
+    before = state(client)
+    assert before["messages"][-1]["proposal"]["stale"]
+    path = f"proposals/{old['id']}/replan"
+
+    def fail_write(*args):
+        raise ValueError("interrupted")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(db, "put_message", fail_write)
+        assert client.post("/api/" + path).status_code == 422
+    assert state(client)["messages"] == before["messages"]
+    new = post(client, path, params={"language": "en"})["proposal"]
+    assert new["onboarding"] == old["onboarding"] and new["diffs"][0]["change_type"] == "split"
+    assert state(client)["preferences"] == before["preferences"]
+    assert len(post(client, f"proposals/{new['id']}/apply")["tasks"]) == 2
+    assert state(client)["preferences"]["max_block_minutes"] == 30
+    post(client, "schedule/undo")
+    assert state(client)["preferences"] == before["preferences"]
+
+
+def test_legacy_batch_reuses_first_slot_and_agent_plans_cannot_be_replayed(client):
+    start = (datetime.now().astimezone() + timedelta(days=2)).replace(second=0, microsecond=0)
+    old = post(client, "tasks/batch/preview", {"drafts": [{"title": "Read"}], "start": start.isoformat()})["proposal"]
+    with client.app.state.database.transaction(write=True) as conn:
+        conn.execute("UPDATE proposals SET data=json_remove(data, '$.batch_start') WHERE id=?", (old["id"],))
+    new = post(client, f"proposals/{old['id']}/replan", params={"language": "en"})["proposal"]
+    assert "first slot" in new["summary"] and stamp(new["batch_start"]) == start
+    assert not new["diffs"][0]["before_summary"]
+    agent = post(client, "intake/text", {"text": "Read 30m"})["proposal"]
+    assert client.post(f"/api/proposals/{agent['id']}/replan").status_code == 409
+    post(client, "tasks", {"title": "Meeting"})
+    retry = post(client, f"proposals/{old['id']}/replan")["proposal"]
+    assert retry["id"] == new["id"] and retry["stale"]
+    client.delete("/api/chat/messages").raise_for_status()
+    assert client.post(f"/api/proposals/{new['id']}/replan").status_code == 409
+    assert state(client)["messages"] == []
+
+
+def test_connection_check_stored_for_current_configuration(client, monkeypatch):
+    from backend.app import main, schemas
+    before = state(client)
+    cfg = post(client, "agents", {"provider": "anthropic_compatible", "name": "Test", "model_name": "a"})
+    url = "agents/" + cfg["id"]
+    async def denied(*args):
+        return schemas.ConnectionCheck(status="auth")
+    monkeypatch.setattr(main, "check_connection", denied)
+    checked = post(client, url + "/check")
+    assert checked["last_check"]["status"] == "auth"
+    assert next(a for a in state(client)["agents"] if a["id"] == cfg["id"]) == checked
+    assert client.patch("/api/" + url, json={"model_name": "b"}).json()["last_check"] is None
+    after = state(client)
+    assert all(after[k] == before[k] for k in ("tasks", "preferences", "messages", "can_undo"))
 
 
 def test_noisy_agent_guards_raw_comparison_and_benchmark(client):

@@ -169,6 +169,9 @@ class QuickWelcomeDialog(QDialog):
         install_motion(go, rest_y=1.5, hover_y=4.8, press_y=0.0, shadow_color=COLORS["line"])
         foot.addWidget(skip)
         foot.addStretch(1)
+        plan = make_button("规划第一批任务" if self._lang == "zh" else "Plan my first tasks", "SecondaryButton")
+        plan.clicked.connect(lambda: self._on_start(open_planner=True))
+        foot.addWidget(plan)
         foot.addWidget(go)
         root.addLayout(foot)
 
@@ -214,7 +217,7 @@ class QuickWelcomeDialog(QDialog):
         self.completed.emit({"onboarding_completed": True})
         self.accept()
 
-    def _on_start(self) -> None:
+    def _on_start(self, checked=False, *, open_planner=False) -> None:
         rhythm = dict(_GOALS[self._goal_idx][3])
         payload = {
             **rhythm,
@@ -222,6 +225,8 @@ class QuickWelcomeDialog(QDialog):
             "avatar_style": self._style,
             "onboarding_completed": True,
         }
+        if open_planner:
+            payload["_open_planner"] = True
         self.completed.emit(payload)
         self.accept()
 

@@ -5,20 +5,25 @@ from __future__ import annotations
 
 import base64
 import os
+from datetime import timedelta
 
-from PySide6.QtCore import QBuffer, QByteArray, QElapsedTimer, QIODevice, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QBuffer, QByteArray, QDateTime, QElapsedTimer, QIODevice, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
+    QDateTimeEdit,
     QDialog,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -43,15 +48,43 @@ from .theme import (
     make_label,
     normalize_lang,
     parse_iso,
+    preset_deadline,
+    now_local,
     scroll_to_bottom_later,
     set_badge,
     style_pill,
+    to_iso,
 )
 
 _T: dict[str, tuple[str, str]] = {
     # proposal
     "proposal": ("日程调整方案", "Schedule proposal"),
     "st_pending": ("待确认", "Pending review"),
+    "st_stale": ("日历已变化", "Calendar changed"),
+    "st_replaced": ("已生成新版", "Replaced"),
+    "st_editing": ("调整中", "Editing"),
+    "replan": ("重新排期", "Recalculate"),
+    "old_time": ("原时段", "Before"),
+    "new_time": ("新时段", "After"),
+    "edit_draft": ("编辑", "Edit"),
+    "fix_conflict": ("处理冲突", "Resolve"),
+    "try_slot": ("试排 {slot}", "Try {slot}"),
+    "reset_draft": ("还原", "Reset"),
+    "priority": ("优先级", "Priority"),
+    "duration": ("时长", "Duration"),
+    "deadline": ("截止时间", "Deadline"),
+    "fixed_start": ("固定开始", "Fixed start"),
+    "fixed": ("固定", "Fixed"),
+    "edit_hint": ("先保留固定时段，再按 P0 到 P3 试排。同级按录入顺序。", "Fixed slots go first, then P0 to P3. Ties follow entry order."),
+    "trial": ("试排中…", "Calculating…"),
+    "trial_time": ("试排", "Preview"),
+    "trial_ok": ("可排入", "Fits"),
+    "was": ("原", "Was"),
+    "trial_same": ("时段不变", "Same time"),
+    "trial_failed": ("试排失败，可点更新预览重试。", "Preview failed. Use Update preview to retry."),
+    "update_preview": ("更新预览", "Update preview"),
+    "cancel_edit": ("取消修改", "Cancel edits"),
+    "stale_hint": ("任务或专注节奏已变动。重新排期后可对照新旧时段。", "Tasks or focus settings changed. Recalculate to compare time slots."),
     "st_applied": ("已应用", "Applied"),
     "st_dismissed": ("已忽略", "Dismissed"),
     "st_undone": ("已撤销", "Undone"),
@@ -226,13 +259,21 @@ class RoundedImage(QWidget):
 class ProposalDiffCard(QFrame):
     apply_clicked = Signal(str)
     dismiss_clicked = Signal(str)
+    replan_clicked = Signal(str, dict, bool)
+    reveal_requested = Signal(QWidget)
+    editing_changed = Signal(bool)
 
-    def __init__(self, proposal: dict, lang: str = "zh", parent: QWidget | None = None):
+    def __init__(self, proposal: dict, lang: str = "zh", parent: QWidget | None = None, *, edits=None):
         super().__init__(parent)
         self.setObjectName("Card")
         self._proposal = dict(proposal or {})
         self._lang = normalize_lang(lang)
         self._violations_open: bool | None = None
+        self._editing: dict[str, dict] = edits or {}
+        self._active_draft = None
+        self._trial_timer = QTimer(self)
+        self._trial_timer.setSingleShot(True)
+        self._trial_timer.timeout.connect(lambda: self.replan_clicked.emit(self.proposal_id, self.edits(), True))
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         self._root = QVBoxLayout(self)
         self._root.setContentsMargins(16, 14, 16, 14)
@@ -256,9 +297,18 @@ class ProposalDiffCard(QFrame):
         self._render()
 
     def _render(self) -> None:  # noqa: C901 - straightforward UI assembly
+        self._trial_timer.stop()
+        self._trial_labels = {}
+        self._trial_tags = {}
         clear_layout(self._root)
         lang, prop = self._lang, self._proposal
         status = prop.get("status") or "pending"
+        stale = status == "pending" and prop.get("stale")
+        if prop.get("replaced_by"):
+            status = "replaced"
+        if status != "pending":
+            self._editing.clear()
+        self.editing_changed.emit(bool(self._editing))
 
         head = QHBoxLayout()
         head.setSpacing(10)
@@ -271,11 +321,14 @@ class ProposalDiffCard(QFrame):
         head.addWidget(make_label(_t("proposal", lang), "H3"))
         head.addStretch(1)
         tone = {"pending": "warning", "applied": "brand", "dismissed": "slate", "undone": "slate"}.get(status, "slate")
-        head.addWidget(make_badge(_t(f"st_{status}" if f"st_{status}" in _T else "st_pending", lang), tone))
+        badge = "st_editing" if self._editing else "st_stale" if stale else f"st_{status}"
+        head.addWidget(make_badge(_t(badge, lang), tone))
         self._root.addLayout(head)
 
         summary = str(prop.get("summary") or "")
-        if summary:
+        if stale and not self._editing:
+            self._root.addWidget(make_label(_t("stale_hint", lang), "Body", wrap=True))
+        elif summary and prop.get("compliance"):
             self._root.addWidget(make_label(summary, "Body", wrap=True))
 
         diffs = prop.get("diffs") or []
@@ -285,41 +338,189 @@ class ProposalDiffCard(QFrame):
             bl = QVBoxLayout(box)
             bl.setContentsMargins(12, 8, 12, 8)
             bl.setSpacing(0)
+            drafts = {op["task_id"]: op for op in prop.get("operations", [])
+                      if op["op"] == "CREATE_TASK" and prop.get("compliance") is None}
+            self._original = {key: {k: draft.get(k) for k in ("priority", "estimated_minutes", "deadline", "fixed_start")}
+                              for key, draft in drafts.items()}
+            if self._editing:
+                self._root.addWidget(make_label(_t("edit_hint", lang), "Muted", wrap=True))
             for i, diff in enumerate(diffs):
                 if i:
                     sep = QFrame()
                     sep.setObjectName("Divider")
                     sep.setFixedHeight(1)
                     bl.addWidget(sep)
-                bl.addWidget(self._diff_row(diff))
+                row = self._diff_row(diff, drafts.get(diff.get("task_id")))
+                bl.addWidget(row)
+                if diff.get("task_id") == self._active_draft:
+                    self._active_row = row
             self._root.addWidget(box)
-        else:
+        elif not prop.get("onboarding"):
             self._root.addWidget(make_label(_t("no_changes", lang), "Subtle"))
 
-        compliance = prop.get("compliance") or {}
+        compliance = prop.get("compliance")
         if compliance:
             self._root.addWidget(self._shield(compliance))
 
+        if status == "replaced":
+            return
         actions = QHBoxLayout()
         actions.setSpacing(8)
         actions.addStretch(1)
+        if self._editing:
+            cancel = make_button(_t("cancel_edit", lang), "GhostButton")
+            cancel.clicked.connect(self._cancel_edits)
+            actions.addWidget(cancel)
+            self._update_preview = make_button(_t("update_preview", lang), "PrimaryButton")
+            self._update_preview.clicked.connect(lambda: self.replan_clicked.emit(self.proposal_id, self.edits(), False))
+            actions.addWidget(self._update_preview)
+            self._root.addLayout(actions)
+            self._queue_trial()
+            return
         pending = status == "pending"
         dismiss = make_button(_t("dismissed_btn" if status == "dismissed" else "dismiss", lang), "GhostButton")
         dismiss.setEnabled(pending)
         dismiss.clicked.connect(lambda: self.dismiss_clicked.emit(self.proposal_id))
-        apply_text = {"applied": "applied_btn", "undone": "undone_btn"}.get(status, "apply")
-        apply = make_button(_t(apply_text, lang), "PrimaryButton", icon="check", icon_size=14)
-        apply.setEnabled(pending)
-        apply.clicked.connect(lambda: self.apply_clicked.emit(self.proposal_id))
-        if status == "dismissed":
-            apply.hide()
         if status in ("applied", "undone"):
             dismiss.hide()
         actions.addWidget(dismiss)
-        actions.addWidget(apply)
+        if pending and compliance is None:
+            replan = make_button(_t("replan", lang), "PrimaryButton" if stale else "SecondaryButton")
+            replan.clicked.connect(lambda: self.replan_clicked.emit(self.proposal_id, {}, False))
+            actions.addWidget(replan)
+        if not stale and status != "dismissed":
+            apply_text = {"applied": "applied_btn", "undone": "undone_btn"}.get(status, "apply")
+            apply = make_button(_t(apply_text, lang), "PrimaryButton", icon="check", icon_size=14)
+            apply.setEnabled(pending)
+            apply.clicked.connect(lambda: self.apply_clicked.emit(self.proposal_id))
+            actions.addWidget(apply)
         self._root.addLayout(actions)
 
-    def _diff_row(self, diff: dict) -> QWidget:
+    def edits(self) -> dict:
+        return {key: values for key, values in self._editing.items() if values != self._original[key]}
+
+    def _toggle_draft(self, key: str, suggested_start: str | None = None) -> None:
+        if key in self._editing:
+            self._editing.pop(key)
+        elif suggested_start:
+            self._editing[key] = {**self._original[key], "fixed_start": suggested_start}
+        else:
+            self._editing[key] = self._original[key]
+        self._active_draft = key if key in self._editing else None
+        self._render()
+        if self._active_draft:
+            self.reveal_requested.emit(self._active_row)
+
+    def _cancel_edits(self) -> None:
+        self._active_draft = None
+        self._editing.clear()
+        self._render()
+
+    def _queue_trial(self) -> None:
+        self._trial_timer.stop()
+        self._update_preview.setEnabled(False)
+        edits = self.edits()
+        for diff in self._proposal["diffs"]:
+            key = diff["task_id"]
+            if key not in self._trial_labels:
+                continue
+            label = self._trial_labels[key]
+            label.setVisible(key in edits)
+            label.setText(_t("trial", self._lang))
+            label.setStyleSheet("")
+            kind = diff["change_type"]
+            set_badge(self._trial_tags[key], _t(f"ct_{kind}", self._lang), _CHANGE_TONES[kind])
+        if edits:
+            self._trial_timer.start(250)
+
+    def show_trial(self, edits: dict, proposal: dict | None) -> None:
+        if edits != self.edits():
+            return
+        self._update_preview.setEnabled(True)
+        if not proposal:
+            for key in edits:
+                self._trial_labels[key].setText(_t("trial_failed", self._lang))
+            return
+        for diff in proposal["diffs"]:
+            key = diff["task_id"]
+            label = self._trial_labels[key]
+            changed = bool(diff["before_summary"])
+            label.setVisible(changed or key in edits)
+            text = diff["after_summary"] if changed else _t("trial_same", self._lang)
+            conflict = diff["risk_flag"] in ("conflict", "overdue")
+            if changed or key in edits:
+                set_badge(self._trial_tags[key], _t("ct_conflict_flagged" if conflict else "trial_ok", self._lang),
+                          "danger" if conflict else "brand")
+            color = COLORS["coral_text"] if conflict else COLORS["brand_text"]
+            label.setStyleSheet(f"color: {color}; font-weight: 600;")
+            label.setText(f"{_t('trial_time', self._lang)} · {text}")
+        if self._active_draft in edits:
+            last = proposal["diffs"][-1]["task_id"] == self._active_draft
+            self.reveal_requested.emit(self._update_preview if last else self._trial_labels[self._active_draft])
+
+    def _timing_editor(self, key: str) -> QGridLayout:
+        timing = self._editing[key]
+        lang = self._lang
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+        priority = QComboBox()
+        priority.addItems(["P0", "P1", "P2", "P3"])
+        priority.setCurrentText(timing["priority"])
+        minutes = QSpinBox()
+        minutes.setMinimumWidth(120)
+        minutes.setRange(1, max(1440, self._original[key]["estimated_minutes"]))
+        minutes.setSingleStep(5)
+        minutes.setSuffix(" 分钟" if lang == "zh" else " min")
+        minutes.setValue(timing["estimated_minutes"])
+        for i, (name, field) in enumerate((("priority", priority), ("duration", minutes))):
+            field.setAccessibleName(_t(name, lang))
+            grid.addWidget(make_label(_t(name, lang), "Muted"), 0, i * 2)
+            grid.addWidget(field, 0, i * 2 + 1)
+        start = next((parse_iso(op["scheduled_start"]) for op in self._proposal["operations"]
+                      if op["task_id"] == key and op.get("scheduled_start")), None)
+        start = start or parse_iso(self._proposal.get("batch_start"))
+        defaults = {"deadline": start.replace(hour=23, minute=59) if start else preset_deadline("tomorrow"),
+                    "fixed_start": start or now_local().replace(minute=0) + timedelta(hours=1)}
+        dates = {}
+        for i, (name, default) in enumerate(defaults.items(), 1):
+            enabled = QCheckBox(_t(name, lang))
+            enabled.setChecked(bool(timing[name]))
+            field = QDateTimeEdit()
+            field.setAccessibleName(_t(name, lang))
+            field.setCalendarPopup(True)
+            field.setDisplayFormat("yyyy-MM-dd HH:mm")
+            date = parse_iso(timing[name]) or default
+            field.setDateTime(QDateTime(date.replace(tzinfo=None)))
+            field.setEnabled(enabled.isChecked())
+            enabled.toggled.connect(field.setEnabled)
+            grid.addWidget(enabled, i, 0, 1, 2)
+            grid.addWidget(field, i, 2, 1, 2)
+            dates[name] = enabled, field
+
+        def changed():
+            self._active_draft = key
+            values = dict(priority=priority.currentText(), estimated_minutes=minutes.value())
+            for name, (toggle, edit) in dates.items():
+                values[name] = None
+                if toggle.isChecked():
+                    chosen = edit.dateTime().toPython().replace(second=0, microsecond=0)
+                    original = self._original[key][name]
+                    dt = parse_iso(original)
+                    same = dt and chosen == dt.replace(tzinfo=None, second=0, microsecond=0)
+                    values[name] = original if same else to_iso(chosen)
+            self._editing[key] = values
+            self._queue_trial()
+
+        for toggle, edit in dates.values():
+            toggle.toggled.connect(changed)
+            edit.dateTimeChanged.connect(changed)
+        priority.currentTextChanged.connect(changed)
+        minutes.valueChanged.connect(changed)
+        return grid
+
+    def _diff_row(self, diff: dict, draft: dict | None) -> QWidget:
         lang = self._lang
         row = QWidget()
         row.setObjectName("Transparent")
@@ -336,10 +537,46 @@ class ProposalDiffCard(QFrame):
         col = QVBoxLayout()
         col.setSpacing(3)
         title = ElidedLabel(str(diff.get("title") or diff.get("task_id") or ""), "H3")
-        col.addWidget(title)
+        if draft:
+            task_id = draft["task_id"]
+            heading = QHBoxLayout()
+            heading.addWidget(title, 1)
+            unit = "分钟" if lang == "zh" else "min"
+            prefix = _t("was", lang) + " " if task_id in self._editing else ""
+            if draft.get("fixed_start"):
+                prefix += _t("fixed", lang) + " · "
+            heading.addWidget(make_label(f"{prefix}{draft['priority']} · {draft['estimated_minutes']} {unit}", "Muted"))
+            if self._proposal["status"] == "pending":
+                conflict = diff.get("risk_flag") in ("conflict", "overdue")
+                action = "fix_conflict" if conflict and not self._editing else "edit_draft"
+                edit = make_button(_t("reset_draft" if task_id in self._editing else action, lang), "ChipButton")
+                edit.setAccessibleName(f"{edit.text()} {draft['title']}")
+                edit.clicked.connect(lambda: self._toggle_draft(task_id))
+                heading.addWidget(edit)
+            col.addLayout(heading)
+            due = parse_iso(draft.get("deadline"))
+            if task_id in self._editing:
+                col.addLayout(self._timing_editor(task_id))
+            elif due:
+                col.addWidget(make_label(f"{_t('deadline', lang)} · {due:%Y-%m-%d %H:%M}", "Muted"))
+        else:
+            col.addWidget(title)
         before = str(diff.get("before_summary") or "").strip()
         after = str(diff.get("after_summary") or "").strip()
-        if before and len(before) + len(after) > 48:
+        if draft and self._editing:
+            self._trial_tags[task_id] = tag
+            col.addWidget(make_label(f"{_t('old_time', lang)} · {after}", "Muted", wrap=True))
+            self._trial_labels[task_id] = make_label("", "Body", wrap=True)
+            col.addWidget(self._trial_labels[task_id])
+        elif draft and before:
+            slots = QGridLayout()
+            slots.setHorizontalSpacing(10)
+            slots.setColumnStretch(1, 1)
+            for i, (key, text, style) in enumerate((("old_time", before, "Muted"), ("new_time", after, "Body"))):
+                slots.addWidget(make_label(_t(key, lang), style), i, 0, Qt.AlignmentFlag.AlignTop)
+                slots.addWidget(make_label(text, style, wrap=True), i, 1)
+            col.addLayout(slots)
+        elif before and len(before) + len(after) > 48:
             b = QLabel(before)
             b.setWordWrap(True)
             b.setStyleSheet(f"color: {COLORS['subtle']}; font-size: 12px; text-decoration: line-through;")
@@ -364,17 +601,25 @@ class ProposalDiffCard(QFrame):
                 arrow = QLabel()
                 arrow.setPixmap(icon_pixmap("arrow_right", COLORS["subtle"], 12))
                 line.addWidget(arrow)
-            elif ctype == "added":
+            elif ctype == "added" and not draft:
                 line.addWidget(make_badge(_t("new_slot", lang), "neutral"))
             a = QLabel(after or "—")
             a.setWordWrap(True)
             a.setStyleSheet(f"color: {COLORS['ink']}; font-size: 12px; font-weight: 600;")
             line.addWidget(a, 1)
             col.addLayout(line)
+        suggested = parse_iso(diff.get("suggested_start"))
+        if (draft and suggested and not self._editing and not self._proposal.get("stale")
+                and self._proposal["status"] == "pending"):
+            end = suggested + timedelta(minutes=draft["estimated_minutes"])
+            slot = f"{suggested:%H:%M} – {end:%H:%M}"
+            offer = make_button(_t("try_slot", lang, slot=slot), "ChipButton")
+            offer.clicked.connect(lambda: self._toggle_draft(task_id, diff["suggested_start"]))
+            col.addWidget(offer, 0, Qt.AlignmentFlag.AlignLeft)
         lay.addLayout(col, 1)
 
         risk = diff.get("risk_flag") or "none"
-        if risk != "none" and f"risk_{risk}" in _T:
+        if not self._editing and risk != "none" and f"risk_{risk}" in _T and not (risk == "conflict" and ctype == "conflict_flagged"):
             lay.addWidget(make_badge(_t(f"risk_{risk}", lang), "warning" if risk == "tight" else "danger"),
                           0, Qt.AlignmentFlag.AlignTop)
         return row
@@ -497,6 +742,8 @@ class ProposalDiffCard(QFrame):
 class ChatBubbleWidget(QFrame):
     proposal_apply_clicked = Signal(str)
     proposal_dismiss_clicked = Signal(str)
+    proposal_replan_clicked = Signal(str, dict, bool)
+    reveal_requested = Signal(QWidget)
 
     _MAX_TEXT = 600
     _MAX_CARD = 760
@@ -530,6 +777,8 @@ class ChatBubbleWidget(QFrame):
         return self._card
 
     def _render(self) -> None:
+        proposal = self._message.get("proposal")
+        edits = self._card.edits() if self._card and proposal and proposal["id"] == self._card.proposal_id else {}
         clear_layout(self._root)
         self._content = self._bubble = self._card = None
         msg, lang = self._message, self._lang
@@ -609,11 +858,15 @@ class ChatBubbleWidget(QFrame):
             row.addWidget(chip)
             row.addStretch(1)
             bl.addLayout(row)
-        proposal = msg.get("proposal")
         if isinstance(proposal, dict) and proposal:
-            card = ProposalDiffCard(proposal, lang)
+            card = ProposalDiffCard(proposal, lang, edits=edits)
             card.apply_clicked.connect(self.proposal_apply_clicked)
             card.dismiss_clicked.connect(self.proposal_dismiss_clicked)
+            card.replan_clicked.connect(self.proposal_replan_clicked)
+            card.reveal_requested.connect(self.reveal_requested)
+            if self._content:
+                card.editing_changed.connect(self._content.setHidden)
+                self._content.setHidden(bool(card.edits()))
             bl.addWidget(card)
             self._card = card
         self._bubble = bubble
@@ -1093,6 +1346,7 @@ class AIChatPage(QWidget):
     quick_signal_clicked = Signal(str, dict)
     proposal_apply_clicked = Signal(str)
     proposal_dismiss_clicked = Signal(str)
+    proposal_replan_clicked = Signal(str, dict, bool)
     open_agents_requested = Signal()
     model_changed = Signal(str, str)  # agent_id, model_name
     clear_chat_requested = Signal()
@@ -1228,11 +1482,30 @@ class AIChatPage(QWidget):
         self._rebuild()
 
     # ------------------------------------------------------------ public
+    def show_trial(self, proposal_id: str, edits: dict, proposal: dict | None) -> None:
+        for bubble in self._bubbles:
+            card = bubble.proposal_card()
+            if card and card.proposal_id == proposal_id:
+                card.show_trial(edits, proposal)
+                return
+
+    def update_proposal(self, proposal: dict) -> None:
+        for index, bubble in enumerate(self._bubbles):
+            card = bubble.proposal_card()
+            if card and card.proposal_id == proposal["id"]:
+                self._messages[index]["proposal"] = proposal
+                self._signatures[index] = self._signature(self._messages[index])
+                card.set_proposal(proposal)
+                return
+
     def set_messages(self, messages: list[dict]) -> None:
         new = [dict(m) for m in (messages or [])]
         sigs = [self._signature(m) for m in new]
         old = self._signatures
-        if old and len(sigs) >= len(old) and sigs[: len(old)] == old:
+        if old and len(sigs) >= len(old) and all(a[0] == b[0] for a, b in zip(old, sigs)):
+            for i, previous in enumerate(old):
+                if sigs[i] != previous:
+                    self._bubbles[i].update_message(new[i])
             self._messages = new
             self._signatures = sigs
             self._detach_tail()
@@ -1291,6 +1564,10 @@ class AIChatPage(QWidget):
     def set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
         self._busy_bar.set_running(self._busy)
+        for bubble in self._bubbles:
+            card = bubble.proposal_card()
+            if card:
+                card.setEnabled(not busy)
         self.input_bar.set_busy(self._busy)
         self._typing.setVisible(self._busy)
         self._clear_btn.setEnabled(not self._busy)
@@ -1305,12 +1582,17 @@ class AIChatPage(QWidget):
     @staticmethod
     def _signature(m: dict) -> tuple:
         prop = m.get("proposal") or {}
-        return (m.get("id"), len(str(m.get("content") or "")), prop.get("status") if isinstance(prop, dict) else None)
+        return (m.get("id"), len(str(m.get("content") or "")), prop.get("status"), prop.get("stale"),
+                prop.get("replaced_by"))
 
     def _make_bubble(self, m: dict) -> ChatBubbleWidget:
         b = ChatBubbleWidget(m, self._lang)
         b.proposal_apply_clicked.connect(self.proposal_apply_clicked)
         b.proposal_dismiss_clicked.connect(self.proposal_dismiss_clicked)
+        b.proposal_replan_clicked.connect(self.proposal_replan_clicked)
+        b.reveal_requested.connect(
+            lambda widget: QTimer.singleShot(50, widget, lambda: self._scroll.ensureWidgetVisible(widget, 0, 10))
+        )
         self._bubbles.append(b)
         return b
 

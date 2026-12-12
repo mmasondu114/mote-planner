@@ -22,12 +22,12 @@ _DAY = re.compile(
     r"|\b(day after tomorrow|tomorrow|today|tonight|in\s+\d{1,3}\s+days?"
     r"|(?:next\s+)?(?:" + "|".join(_WEEKDAYS) + r"))\b", re.I)
 _CLOCK = re.compile(
-    r"(?<!\d)(?P<period>凌晨|早上|上午|中午|下午|晚上)?\s*(?P<h>\d{1,2})"
+    r"(?P<period>凌晨|早上|上午|中午|下午|晚上)?\s*(?<!\d)(?P<h>\d{1,2})"
     r"(?:[:：](?P<m>[0-5]\d)\s*(?P<ampm1>am|pm)?"
     r"|\s*(?P<ampm2>am|pm)\b|[点时](?P<zhmin>半|[0-5]?\d分?)?(?!间))", re.I)
 _DURATION = re.compile(
     r"(?<![\d.])(?P<amount>\d{1,5}(?:\.\d{1,2})?)\s*"
-    r"(?P<unit>个?小时|钟头|分钟?|hours?\b|hrs?\b|h\b|minutes?\b|mins?\b|m\b)", re.I)
+    r"(?P<unit>个?小时|钟头|分钟?|hours?\b|hrs?\b|h(?=\d{1,3}m\b)|h\b|minutes?\b|mins?\b|m\b)", re.I)
 _PRIORITY = re.compile(r"(?<![A-Za-z0-9])p([0-3])(?![A-Za-z0-9])", re.I)
 _CATEGORIES = {
     "exam": r"考试|测验|期[中末]|备考|\b(?:exam|quiz|midterm|finals?)\b",
@@ -98,8 +98,39 @@ def _deadline(text: str, now: datetime) -> tuple[datetime | None, str]:
     return deadline, text
 
 
+def _time_range(text: str, now: datetime):
+    first = _CLOCK.search(text)
+    if not first:
+        return None
+    join = re.match(r"\s*(?:到|至|[-–—~]|\bto\b)\s*", text[first.end():], re.I)
+    if not join:
+        return None
+    second = _CLOCK.match(text, first.end() + join.end())
+    if not second:
+        return None
+    prefix = re.sub(r"(?:从|\bfrom)\s*$", "", text[:first.start()], flags=re.I)
+    start, title = _deadline(prefix + first[0] + " " + text[second.end():], now)
+    end, _ = _deadline(second[0], now)
+    if not start or not end:
+        return None
+    end = datetime.combine(start.date(), end.time(), now.tzinfo)
+    if start.hour >= 18 and end.hour <= 6:
+        end += timedelta(days=1)
+    elif start.hour >= 12 and 1 <= end.hour < 12 and not any(second[k] for k in ("period", "ampm1", "ampm2")):
+        end += timedelta(hours=12)
+    if end <= start:
+        return None
+    return start, int((end - start).total_seconds() // 60), title
+
+
 def _fields(text: str, now: datetime):
-    deadline, title = _deadline(text, now)
+    window = _time_range(text, now)
+    if window:
+        fixed_start, duration, title = window
+        deadline = None
+    else:
+        fixed_start = None
+        deadline, title = _deadline(text, now)
     minutes = 0
     for match in _DURATION.finditer(title):
         hours = match["unit"].lower().startswith("h") or match["unit"] in ("小时", "个小时", "钟头")
@@ -108,6 +139,8 @@ def _fields(text: str, now: datetime):
     if "半小时" in title:
         minutes += 30
         title = title.replace("半小时", " ")
+    if window:
+        minutes = duration
     priority_match = _PRIORITY.search(text)
     urgent = re.search(r"紧急|加急|急件|很急|急用|^急[：:\s]|\b(?:urgent|asap)\b", text, re.I)
     category = next((k for k, p in _CATEGORIES.items() if re.search(p, text, re.I)), "life")
@@ -129,14 +162,14 @@ def _fields(text: str, now: datetime):
     if urgent:
         title = title.replace(urgent[0], "")
     title = re.sub(r"^(?:\s*(?:[-*•☐]|\d+[.)、]|\[[ xX]?\]))+\s*", "", title)
-    title = re.sub(r"(?:截止(?:日期)?|用时|耗时|时长|需要|预计)\s*[:：]?\s*(?=$|\s)", " ", title)
+    title = re.sub(r"(?:截止(?:日期)?|预计(?:用时|耗时)?|用时|耗时|时长|需要)\s*[:：]?\s*(?=$|\s)", " ", title)
     title = re.sub(r"^(?:\s*(?:我要|我需要|请帮我|请|\bI (?:need|have|want) to\b|\bI must\b))+", "", title, flags=re.I)
     title = re.sub(r"(?:\b(?:due|by|on|at|for|takes?|ddl)\b\s*|之前|以前|前|截止|以内)+\s*[:：]?\s*(?=$|[,)）;])",
                    "", title, flags=re.I)
     title = re.sub(r"^\s*(?:前|之前|以前|截止)\s*", "", title)
     title = re.sub(r"[(（]\s*[)）]", "", title)
     title = re.sub(r"\s+", " ", title).strip(" -:：,，()（）;.。")
-    return title, category, priority, deadline, minutes, energy, priority_match is not None or bool(urgent)
+    return title, category, priority, deadline, minutes, energy, priority_match is not None or bool(urgent), fixed_start
 
 
 def _spoken_number(match: re.Match) -> str:
@@ -152,7 +185,10 @@ def parse_tasks(text: str, language: str | None = None, now: datetime | None = N
     now = now or local_now()
     text = unicodedata.normalize("NFKC", text)
     text = re.sub(r"(?<![零一二两三四五六七八九十])(?:[一二两三四五六七八九]?十[一二三四五六七八九]?|[零一二两三四五六七八九]+)"
-                  r"(?=个?小时|分钟?|点|天后)", _spoken_number, text)
+                  r"(?=个?小时|个半小时|分钟?|点|天后)", _spoken_number, text)
+    # Normalize before splitting so a comma-separated duration stays attached to its task.
+    text = re.sub(r"(?<![\d.])(\d{1,5})(?:个半小时|个?小时半)", r"\1.5小时", text)
+    text = text.replace("半个小时", "半小时")
     # Attach separated qualifiers ("write lab report, due Friday, 45m") to their task.
     fragments: list[str] = []
     qualifiers = ""
@@ -170,10 +206,10 @@ def parse_tasks(text: str, language: str | None = None, now: datetime | None = N
             qualifiers = ""
     drafts = []
     for fragment in fragments:
-        title, category, priority, deadline, minutes, energy, explicit_priority = _fields(fragment, now)
+        title, category, priority, deadline, minutes, energy, explicit_priority, fixed_start = _fields(fragment, now)
         confidence = .66 + .12 * bool(deadline) + .12 * bool(minutes) + .05 * explicit_priority
         drafts.append(TaskDraft(
-            title=title, category=category, priority=priority, deadline=deadline,
+            title=title, category=category, priority=priority, deadline=deadline, fixed_start=fixed_start,
             estimated_minutes=minutes or {"exam": 60, "project": 60, "study": 45, "life": 30}[category],
             energy_required=energy, confidence=round(confidence, 2), notes="",
         ))

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -244,6 +245,8 @@ class _AgentCard(QFrame):
     strict_toggled = Signal(str, bool)
     model_changed = Signal(str, str)
     bench = Signal(str)
+    check = Signal(str)
+    update_key = Signal(str, str)
     delete = Signal(str)
 
     def __init__(self, agent: dict, lang: str, model_choices: list[str] | None = None, parent: QWidget | None = None):
@@ -349,6 +352,29 @@ class _AgentCard(QFrame):
         actions.addWidget(self.bench_btn)
         actions.addStretch(1)
         if provider in _DELETABLE_PROVIDERS:
+            self.check_btn = make_button("Test connection" if lang == "en" else "测试连接", "SecondaryButton")
+            self.check_btn.clicked.connect(lambda: self.check.emit(aid))
+            actions.addWidget(self.check_btn)
+            check = agent.get("last_check")
+            if check:
+                labels = {
+                    "ok": ("已收到回复", "Reply received"),
+                    "auth": ("身份验证失败，请检查登录、密钥或权限", "Check login, API key or permissions"),
+                    "model": ("模型不可用，请在上方更换模型", "Model unavailable. Change the model above"),
+                    "unavailable": ("找不到可用的本地 CLI，请重新检测", "Local CLI unavailable. Run discovery again"),
+                    "failed": ("测试失败，请检查接口地址、网络和响应格式", "Check the endpoint, network and response format"),
+                }
+                stamp = format_datetime(check["checked_at"], lang)
+                zh, en = labels[check["status"]]
+                lay.addWidget(make_label(f"{stamp} · {en if lang == 'en' else zh}", "Body", wrap=True))
+                if check["status"] == "auth" and provider != "local_cli":
+                    key_btn = make_button("Update API key" if lang == "en" else "更新密钥", "SecondaryButton")
+                    def change_key():
+                        key, ok = QInputDialog.getText(self, str(agent["name"]), "API Key", QLineEdit.EchoMode.Password)
+                        if ok and key.strip():
+                            self.update_key.emit(aid, key.strip())
+                    key_btn.clicked.connect(change_key)
+                    actions.addWidget(key_btn)
             self.delete_btn = make_icon_button("trash", _t("delete", lang), size=16)
             self.delete_btn.setProperty("tone", "danger")
             self.delete_btn.clicked.connect(lambda: self.delete.emit(aid))
@@ -357,10 +383,14 @@ class _AgentCard(QFrame):
 
     def set_busy(self, busy: bool) -> None:
         self.bench_btn.setEnabled(not busy)
+        if hasattr(self, "check_btn"):
+            self.check_btn.setEnabled(not busy)
         self.activate_btn.setEnabled(not busy and not self._agent.get("is_active"))
 
 
 class AgentHubDialog(QDialog):
+    agent_check_requested = Signal(str)
+    agent_key_changed = Signal(str, str)
     agent_activate_requested = Signal(str)
     agent_toggle_strict_requested = Signal(str, bool)
     agent_model_changed = Signal(str, str)
@@ -694,6 +724,9 @@ class AgentHubDialog(QDialog):
             tid = str(tool.get("tool_id") or "")
             c_btn = make_button(_t("auto_connect", lang), "PrimaryButton" if detected else "SecondaryButton", icon="bolt", icon_size=13)
             c_btn.clicked.connect(lambda _=False, t=tid: self._on_quick_connect(t))
+            if not tool.get("can_connect"):
+                c_btn.setEnabled(False)
+                c_btn.setToolTip("Set up a CLI or API key to connect." if lang == "en" else "接入需要先配置 CLI 或 API Key。")
             install_motion(c_btn, rest_y=1.2, hover_y=4.2, press_y=0.0)
             o_btn = make_button(_t("auto_open", lang), "ChipButton", icon="play", icon_size=12)
             o_btn.clicked.connect(lambda _=False, t=tid: self.agent_launch_requested.emit(t))
@@ -781,6 +814,8 @@ class AgentHubDialog(QDialog):
             card.strict_toggled.connect(self.agent_toggle_strict_requested)
             card.model_changed.connect(self.agent_model_changed)
             card.bench.connect(self._on_bench)
+            card.check.connect(self.agent_check_requested)
+            card.update_key.connect(self.agent_key_changed)
             card.delete.connect(self._on_delete)
             card.set_busy(self._busy)
             self._cards.append(card)

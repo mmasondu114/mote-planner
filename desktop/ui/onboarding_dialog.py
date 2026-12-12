@@ -103,6 +103,7 @@ _T: dict[str, tuple[str, str]] = {
     "w_afternoon": ("下午", "Afternoon"),
     "w_evening": ("晚上", "Evening"),
     "w_night": ("深夜", "Late night"),
+    "w_flexible": ("灵活", "Flexible"),
     "hours": ("{n} 小时", "{n}h"),
     "mins": ("{n} 分钟", "{n} min"),
     "r_summary": ("每天专注 {focus} · {window}状态最好 · 每段 {block} + 休息 {brk}",
@@ -119,7 +120,7 @@ _T: dict[str, tuple[str, str]] = {
     "no_deadline": ("无截止", "No deadline"),
     "empty_drafts": ("还没有识别到任务。可以返回第一步再试一次，或者直接启动、稍后手动添加。",
                      "No tasks extracted yet. Go back and try again, or launch now and add tasks later."),
-    "launch": ("启动我的 DDL 计划", "Launch My DDL Plan"),
+    "launch": ("预览排期", "Preview Schedule"),
     "back": ("上一步", "Back"),
 }
 
@@ -151,8 +152,8 @@ _VOICE_SAMPLE = (
 )
 
 _FOCUS_CHOICES = (120, 180, 240, 300, 360)
-_WINDOW_CHOICES = ("morning", "afternoon", "evening", "night")
-_BLOCK_CHOICES = (25, 45, 60, 90)
+_WINDOW_CHOICES = ("morning", "afternoon", "evening", "night", "flexible")
+_BLOCK_CHOICES = (25, 30, 45, 60, 90)
 _BREAK_CHOICES = (5, 10, 15, 20)
 _IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
 
@@ -432,10 +433,11 @@ class _DraftRow(QFrame):
         self.priority.setFixedWidth(100)
         self.priority.currentIndexChanged.connect(self._style_priority)
         self.minutes = QSpinBox(self)
-        self.minutes.setRange(5, 720)
+        minutes = int(self._draft.get("estimated_minutes") or 30)
+        self.minutes.setRange(1, max(720, minutes))
         self.minutes.setSingleStep(5)
-        self.minutes.setValue(int(self._draft.get("estimated_minutes") or 30))
-        self.minutes.setFixedWidth(112)
+        self.minutes.setValue(minutes)
+        self.minutes.setFixedWidth(124)
         self.conf = QLabel(self)
         self.conf.setMinimumWidth(70)
         self.conf.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
@@ -462,7 +464,11 @@ class _DraftRow(QFrame):
         clear_layout(self._meta)
         host = self._meta.parentWidget()
         dl = self._draft.get("deadline")
-        self._meta.addWidget(IconChip("clock", format_datetime(dl, lang) if dl else _t("no_deadline", lang), "plain", host))
+        start = self._draft.get("fixed_start")
+        when = format_datetime(dl, lang) if dl else _t("no_deadline", lang)
+        if start:
+            when = ("固定开始 " if lang == "zh" else "Fixed start ") + format_datetime(start, lang)
+        self._meta.addWidget(IconChip("clock", when, "plain", host))
         energy = self._draft.get("energy_required")
         if energy in ("low", "medium", "high"):
             labels = {"low": ("低精力", "Low energy"), "medium": ("中精力", "Medium energy"), "high": ("高精力", "High energy")}
@@ -505,8 +511,9 @@ class OnboardingDialog(QDialog):
     intake_image_requested = Signal(str, bytes, str)
     onboarding_finished = Signal(dict)
 
-    def __init__(self, lang: str = "zh", parent: QWidget | None = None):
+    def __init__(self, lang: str = "zh", parent: QWidget | None = None, *, rhythm=None):
         super().__init__(parent)
+        self._initial_rhythm = rhythm or {}
         ensure_styled(self)
         self._lang = normalize_lang(lang)
         self._step = 0
@@ -735,10 +742,10 @@ class OnboardingDialog(QDialog):
         lay.addWidget(self._r_sub)
         grid = QGridLayout()
         grid.setSpacing(12)
-        self._g_focus = _ChoiceGroup(_FOCUS_CHOICES, 240)
-        self._g_window = _ChoiceGroup(_WINDOW_CHOICES, "evening")
-        self._g_block = _ChoiceGroup(_BLOCK_CHOICES, 60)
-        self._g_break = _ChoiceGroup(_BREAK_CHOICES, 15)
+        self._g_focus = _ChoiceGroup(_FOCUS_CHOICES, self._initial_rhythm.get("daily_focus_minutes", 240))
+        self._g_window = _ChoiceGroup(_WINDOW_CHOICES, self._initial_rhythm.get("preferred_window", "evening"))
+        self._g_block = _ChoiceGroup(_BLOCK_CHOICES, self._initial_rhythm.get("max_block_minutes", 60))
+        self._g_break = _ChoiceGroup(_BREAK_CHOICES, self._initial_rhythm.get("break_minutes", 15))
         for g in (self._g_focus, self._g_window, self._g_block, self._g_break):
             g.changed.connect(self._update_summary)
         grid.addWidget(self._g_focus, 0, 0)
@@ -1070,7 +1077,6 @@ class OnboardingDialog(QDialog):
             r.include.setChecked(target)
 
     def _finish(self) -> None:
-        self._timer.stop()
         payload = {
             "daily_focus_minutes": int(self._g_focus.value()),
             "preferred_window": str(self._g_window.value()),
@@ -1078,9 +1084,9 @@ class OnboardingDialog(QDialog):
             "break_minutes": int(self._g_break.value()),
             "elapsed_seconds": self.elapsed_seconds(),
             "confirmed_drafts": [r.result() for r in self._rows if r.include.isChecked()],
+            "source": "image" if self._mode == "photo" else self._mode,
         }
         self.onboarding_finished.emit(payload)
-        self.accept()
 
     def preferences(self) -> dict:
         """Current rhythm choices (handy for the controller before finishing)."""

@@ -85,6 +85,26 @@ def ensure_operation_ids(operations):
     ]
 
 
+def reserve_fixed(creates, tasks, now):
+    """Reserve explicit clock ranges before flexible work, without displacing calendar entries."""
+    occupied = [(t.scheduled_start, t.scheduled_end) for t in tasks
+                if t.status != "deferred" and t.scheduled_start and t.scheduled_end]
+    result = []
+    for op in creates:
+        if op.fixed_start:
+            if op.op != "CREATE_TASK":
+                raise ValueError("Only a new task may request a fixed start.")
+            start = op.fixed_start.astimezone(now.tzinfo)
+            end = start + (op.estimated_minutes or 30) * MINUTE
+            free = start >= now and (not op.deadline or end <= op.deadline) and not any(
+                left < end and start < right for left, right in occupied)
+            if free:
+                occupied.append((start, end))
+            op = op.model_copy(update={"scheduled_start": start if free else None, "scheduled_end": end if free else None})
+        result.append(op)
+    return result
+
+
 def project_operations(tasks, prefs, operations, now=None, *, source="text"):
     """Pure preview. CREATE ids must already be assigned when persisting a proposal."""
     now = _now(now)
@@ -96,7 +116,7 @@ def project_operations(tasks, prefs, operations, now=None, *, source="text"):
                 raise ValueError("SET_ENERGY_MODE requires energy_mode.")
             prefs = UserPreferences.model_validate({**prefs.model_dump(), "energy_mode": op.energy_mode})
             continue
-        values = op.model_dump(exclude_none=True, exclude={"op", "task_id", "reason", "energy_mode"})
+        values = op.model_dump(exclude_none=True, exclude={"op", "task_id", "reason", "energy_mode", "fixed_start"})
         if kind == "UPDATE_TASK":
             for nullable in ("deadline", "scheduled_start", "scheduled_end"):
                 if nullable in op.model_fields_set:
@@ -108,6 +128,14 @@ def project_operations(tasks, prefs, operations, now=None, *, source="text"):
                 raise ValueError("CREATE_TASK requires a new task id and title.")
             if values.get("scheduled_start") and not values.get("scheduled_end"):
                 values["scheduled_end"] = values["scheduled_start"] + MINUTE * (op.estimated_minutes or 30)
+            if op.fixed_start:
+                if op.scheduled_start:
+                    end = op.fixed_start + (op.estimated_minutes or 30) * MINUTE
+                    if op.scheduled_start != op.fixed_start or values["scheduled_end"] != end:
+                        raise ValueError("A fixed event must match the requested time range.")
+                    values["locked"] = True
+                else:
+                    values.update(risk_flag="conflict", risk_reason=f"Requested start {op.fixed_start:%Y-%m-%d %H:%M} unavailable.")
             task = Task(id=op.task_id, source=source, created_at=now, updated_at=now, **values)
         else:
             if op.task_id not in projected:
@@ -142,6 +170,15 @@ def project_operations(tasks, prefs, operations, now=None, *, source="text"):
     return list(projected.values()), prefs
 
 
+def schedule_drafts(creates, tasks, prefs, now, *, selected_start=None, order=None):
+    creates = reserve_fixed(creates, tasks, now)
+    projected, _ = project_operations(tasks, prefs, creates, now)
+    # An occupied appointment remains an unscheduled task until the user chooses a new time.
+    unavailable = {op.task_id for op in creates if op.fixed_start and not op.scheduled_start}
+    eligible = [task for task in projected if task.id not in unavailable]
+    return creates + schedule_tasks(eligible, prefs, now, selected_start=selected_start, order=order)
+
+
 def _day_usage(intervals, day, tz):
     midnight = datetime.combine(day, time.min, tz)
     tomorrow = midnight + timedelta(days=1)
@@ -149,14 +186,35 @@ def _day_usage(intervals, day, tz):
     return sum(portions, timedelta())
 
 
-def _first_block(intervals, prefs, start, wanted, deadline):
+def _first_gap(intervals, cursor, right, pause, minimum=MINUTE):
+    """Find the first continuous opening long enough for a split block or an entire appointment."""
+    if cursor.second or cursor.microsecond:
+        cursor = cursor.replace(second=0, microsecond=0) + MINUTE
+    for taken_start, taken_end in sorted(intervals):
+        if taken_end + pause <= cursor:
+            continue
+        gap = min(taken_start - pause, right) - cursor
+        if gap >= minimum:
+            return cursor, gap
+        cursor = max(cursor, taken_end + pause)
+        if cursor.second or cursor.microsecond:
+            cursor = cursor.replace(second=0, microsecond=0) + MINUTE
+        if cursor + minimum > right:
+            return None
+    if right - cursor >= minimum:
+        return cursor, right - cursor
+    return None
+
+
+def _first_block(intervals, prefs, start, wanted, deadline, selected_start=None):
     """Find the earliest usable portion, including gaps before a locked slot."""
-    if start.second or start.microsecond:
-        start = start.replace(second=0, microsecond=0) + MINUTE
     pause = prefs.break_minutes * MINUTE
     day = start.date()
     while True:
         left, right = _window(day, prefs.preferred_window, start.tzinfo)
+        if selected_start and day == selected_start.date():
+            left = selected_start
+            right = datetime.combine(day + timedelta(days=1), time.min, start.tzinfo)
         cursor = max(start, left)
         if deadline and cursor >= deadline:
             return None
@@ -165,22 +223,13 @@ def _first_block(intervals, prefs, start, wanted, deadline):
         available = prefs.daily_focus_minutes * MINUTE - _day_usage(intervals, day, start.tzinfo)
         block = min(wanted * MINUTE, prefs.max_block_minutes * MINUTE, available)
         if block >= MINUTE:
-            for taken_start, taken_end in sorted(intervals):
-                if taken_end + pause <= cursor:
-                    continue
-                gap = min(taken_start - pause, right) - cursor
-                if gap >= MINUTE:
-                    return cursor, int(min(block, gap) // MINUTE)
-                cursor = max(cursor, taken_end + pause)
-                if cursor >= right:
-                    break
-            else:
-                if right - cursor >= MINUTE:
-                    return cursor, int(min(block, right - cursor) // MINUTE)
+            slot = _first_gap(intervals, cursor, right, pause)
+            if slot:
+                return slot[0], int(min(block, slot[1]) // MINUTE)
         day += timedelta(days=1)
 
 
-def schedule_tasks(tasks, prefs, now=None, *, earliest=None, order=None):
+def schedule_tasks(tasks, prefs, now=None, *, earliest=None, order=None, selected_start=None):
     """Pack open work by urgency. Each split preserves its remaining minutes as a task."""
     now = _now(now)
     earliest = earliest or {}
@@ -194,9 +243,9 @@ def schedule_tasks(tasks, prefs, now=None, *, earliest=None, order=None):
     operations = []
     existing = {task.id for task in tasks}
     for task in sorted(movable, key=lambda t: (ranks.get(t.id, len(ranks)), _priority(t))):
-        cursor = max(now, earliest.get(task.id, now)).astimezone(now.tzinfo)
+        cursor = max(now, earliest.get(task.id, now), selected_start or now).astimezone(now.tzinfo)
         while True:
-            slot = _first_block(intervals, prefs, cursor, task.estimated_minutes, task.deadline)
+            slot = _first_block(intervals, prefs, cursor, task.estimated_minutes, task.deadline, selected_start)
             if slot is None:
                 if task.scheduled_start or task.scheduled_end:
                     operations.append(AgentOperation(op="RESCHEDULE_TASK", task_id=task.id,
@@ -333,6 +382,76 @@ def _task_summary(task):
     return " · ".join(details)
 
 
+def _batch_slots(operations, prefs, now):
+    projected, _ = project_operations([], prefs, operations, now)
+    tasks = {task.id: task for task in projected}
+    groups = {op.task_id: [tasks[op.task_id]] for op in operations if op.op == "CREATE_TASK"}
+    # schedule_tasks places all parts of a draft consecutively, including any unplaced remainder.
+    parts = None
+    for op in operations:
+        if op.op == "CREATE_TASK":
+            continue
+        if op.task_id in groups:
+            parts = groups[op.task_id]
+            continue
+        if parts is None:
+            raise ValueError("Missing draft for the scheduled block.")
+        parts.append(tasks[op.task_id])
+    return groups
+
+
+def batch_diffs(operations, previous, prefs, now, language, existing):
+    """Compare slots per original draft even when a split is added or merged."""
+    def describe(parts, fixed_start):
+        slots = []
+        for part in parts:
+            if part.scheduled_start or fixed_start:
+                start = part.scheduled_start or fixed_start.astimezone(now.tzinfo)
+                end = part.scheduled_end or start + part.estimated_minutes * MINUTE
+                finish = end.strftime("%H:%M" if end.date() == start.date() else "%Y-%m-%d %H:%M")
+                slot = f"{start:%Y-%m-%d %H:%M} – {finish}"
+                if not part.scheduled_start:
+                    slot += " (unavailable)" if language == "en" else "（不可用）"
+                slots.append(slot)
+            else:
+                slots.append(f"{part.estimated_minutes} min unscheduled" if language == "en"
+                             else f"{part.estimated_minutes} 分钟无法在截止前排入")
+        return "\n".join(slots)
+
+    before = _batch_slots(previous.operations, prefs, now) if previous else {}
+    old_starts = {op.task_id: op.fixed_start for op in previous.operations if op.fixed_start} if previous else {}
+    starts = {op.task_id: op.fixed_start for op in operations if op.fixed_start}
+    groups = _batch_slots(operations, prefs, now)
+    occupied = [(t.scheduled_start, t.scheduled_end) for t in existing
+                if t.status != "deferred" and t.scheduled_start and t.scheduled_end]
+    occupied.extend((t.scheduled_start, t.scheduled_end) for parts in groups.values() for t in parts if t.scheduled_start)
+    diffs = []
+    for task_id, parts in groups.items():
+        old = describe(before[task_id], old_starts.get(task_id)) if task_id in before else ""
+        new = describe(parts, starts.get(task_id))
+        changed = bool(old and old != new)
+        change = "rescheduled" if changed else "added"
+        risk = parts[0].risk_flag
+        suggested = None
+        if any(part.risk_flag == "conflict" for part in parts):
+            risk, change = "conflict", "conflict_flagged"
+            if task_id in starts:
+                start = starts[task_id].astimezone(now.tzinfo)
+                limit = datetime.combine(start.date() + timedelta(days=1), time.min, now.tzinfo)
+                if parts[0].deadline:
+                    limit = min(limit, parts[0].deadline)
+                gap = _first_gap(occupied, max(start, now), limit, prefs.break_minutes * MINUTE,
+                                 parts[0].estimated_minutes * MINUTE)
+                if gap:
+                    suggested = gap[0]
+        elif len(parts) > 1:
+            change = "split"
+        diffs.append(ProposalDiffItem(task_id=task_id, title=parts[0].title, change_type=change,
+                                      before_summary=old if changed else "", after_summary=new, risk_flag=risk,
+                                      suggested_start=suggested))
+    return diffs
+
+
 def compute_proposal_diffs(tasks, prefs, operations, now=None):
     projected, new_prefs = project_operations(tasks, prefs, operations, now)
     before = {t.id: t for t in tasks}
@@ -385,6 +504,8 @@ def apply_operations_with_snapshot(conn, proposal: ScheduleProposal, now=None, *
         raise ValueError("Only pending proposals can be applied.")
     tasks, prefs = db.tasks(conn), db.preferences(conn)
     projected, new_prefs = project_operations(tasks, prefs, proposal.operations, now, source=source)
+    if proposal.onboarding:
+        new_prefs = new_prefs.model_copy(update=proposal.onboarding.preference_changes())
     conn.execute(
         "INSERT INTO snapshots (proposal_id, tasks_json, preferences_json) VALUES (?, ?, ?)",
         (proposal.id, json.dumps([t.model_dump(mode="json") for t in tasks]), prefs.model_dump_json()),
@@ -415,9 +536,16 @@ def undo_last_snapshot(conn):
     conn.execute("DELETE FROM tasks")
     for task in old_tasks:
         db.put_task(conn, task)
-    if any(op.op == "SET_ENERGY_MODE" for op in proposal.operations):
-        old_mode = UserPreferences.model_validate_json(prefs_json).energy_mode
-        db.put_preferences(conn, db.preferences(conn).model_copy(update={"energy_mode": old_mode}))
+    applied = proposal.onboarding.preference_changes() if proposal.onboarding else {}
+    for op in proposal.operations:
+        if op.op == "SET_ENERGY_MODE":
+            applied["energy_mode"] = op.energy_mode
+    if applied:
+        current = db.preferences(conn)
+        before = UserPreferences.model_validate_json(prefs_json)
+        restore = {key: getattr(before, key) for key, value in applied.items()
+                   if getattr(current, key) == value}
+        db.put_preferences(conn, current.model_copy(update=restore))
     db.put_proposal(conn, proposal.model_copy(update={"status": "undone"}))
     conn.execute("DELETE FROM snapshots WHERE id = ?", (version,))
     return True

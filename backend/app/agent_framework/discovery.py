@@ -386,7 +386,16 @@ def discover_local_agents() -> list[dict[str, Any]]:
         "launch_target": "https://chat.deepseek.com",
     })
 
-    # Detected tools first!
+    # A desktop app can be launched without providing a callable model.
+    connectable = {
+        "claude_code": bool(claude_cli or agy_cli or has_anthropic_key),
+        "codex": bool(codex_cli),
+        "chatgpt": bool(has_openai_key or (chatgpt_app and codex_cli)),
+        "gemini": bool(gemini_cli or agy_cli or has_gemini_key),
+        "deepseek": has_deepseek_key,
+    }
+    for tool in tools:
+        tool["can_connect"] = connectable[tool["tool_id"]]
     tools.sort(key=lambda item: (not item["detected"],))
     return tools
 

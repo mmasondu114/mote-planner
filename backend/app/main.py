@@ -12,7 +12,7 @@ from starlette.datastructures import UploadFile
 
 from . import db, intake, pet_engine, scheduler
 from . import schemas as s
-from .agent_framework.adapters import AgentError
+from .agent_framework.adapters import AgentError, check_connection
 from .agent_framework.benchmark import run_benchmark
 from .agent_framework.enforcer import plan
 from .agent_framework.protocol import get_protocol_spec
@@ -141,9 +141,12 @@ def create_app(db_path=None):
             return save_manual_edit(conn, s.Task(**body.model_dump(), scheduled_end=end))
 
     @app.patch("/api/tasks/{task_id}")
-    def edit_task(task_id: str, body: s.TaskPatch) -> s.Task:
+    def edit_task(task_id: str, body: s.TaskPatch, include_state: bool = False) -> s.Task | s.TaskEditResponse:
         with database.transaction(write=True) as conn:
-            return apply_task_patch(conn, db.get_task(conn, task_id), body.model_dump(exclude_unset=True))
+            task = apply_task_patch(conn, db.get_task(conn, task_id), body.model_dump(exclude_unset=True))
+            if include_state:
+                return s.TaskEditResponse(task=task, pet=pet_engine.get_pet_state(conn), can_undo=db.can_undo(conn))
+            return task
 
     @app.delete("/api/tasks/{task_id}")
     def delete_task(task_id: str) -> s.DeletedResponse:
@@ -175,8 +178,107 @@ def create_app(db_path=None):
     @app.post("/api/onboarding/complete")
     def onboard(body: s.OnboardingRequest) -> s.PetPreferences:
         with database.transaction(write=True) as conn:
-            return update_prefs(conn, {**body.model_dump(exclude={"elapsed_seconds"}),
-                                "onboarding_completed": True, "onboarding_seconds": body.elapsed_seconds})
+            return update_prefs(conn, body.preference_changes())
+
+    def make_batch_preview(conn, creates, start, onboarding, source, language, previous=None, *, preview_only=False):
+        now = s.local_now()
+        existing, prefs = db.tasks(conn), db.preferences(conn)
+        rhythm = prefs.model_copy(update=onboarding.preference_changes()) if onboarding else prefs
+        fixed = [task.model_copy(update={"locked": True}) for task in existing]
+        start = start.astimezone(now.tzinfo) if start else None
+        # Keep the draft rows in input order while giving higher priorities the first available slots.
+        order = [op.task_id for op in sorted(creates, key=lambda op: op.priority or "P2")]
+        ops = scheduler.schedule_drafts(creates, fixed, rhythm, now, selected_start=start, order=order)
+        diffs = scheduler.batch_diffs(ops, previous, rhythm, now, language, existing)
+        count = len(creates)
+        en = language == "en"
+        summary = f"Review {count} tasks before saving." if en else f"请确认这 {count} 项任务的排期。"
+        if not count:
+            summary = "Review your focus settings." if en else "请确认专注节奏。"
+        elif previous:
+            changed = sum(bool(diff.before_summary) for diff in diffs)
+            original = {op.task_id: op for op in previous.operations if op.op == "CREATE_TASK"}
+            edited = sum(op != original[op.task_id] for op in creates)
+            summary = (f"Updated {edited} tasks. " if en else f"已修改 {edited} 项任务。") if edited else ""
+            summary += (f"Updated preview · {changed} of {count} tasks changed time slots." if en else
+                        f"已按最新日历重新排期，{count} 项任务中有 {changed} 项的时段发生变化。")
+            if "batch_start" not in previous.model_fields_set and not onboarding:
+                if start:
+                    summary += (" Using the first slot from the older preview." if en else " 旧版未记录所选时间，沿用原预览的首个时段。")
+                else:
+                    summary += (" Using your focus window because the old preview had no slots." if en else
+                                " 旧版未记录所选时间且无可用时段，按当前专注节奏安排。")
+        conflicts = sum(diff.risk_flag in ("conflict", "overdue") for diff in diffs)
+        if conflicts:
+            summary += (f" {conflicts} tasks have unscheduled time." if en else
+                        f" 有 {conflicts} 项任务未排完，应用后剩余部分将保留为待办。")
+        if onboarding:
+            window_name = {"morning": "上午", "afternoon": "下午", "evening": "傍晚", "night": "晚上",
+                           "flexible": "灵活"}.get(rhythm.preferred_window, rhythm.preferred_window)
+            summary += (f" Focus: {rhythm.daily_focus_minutes} min/day, {rhythm.preferred_window}, "
+                        f"{rhythm.max_block_minutes} min/block, {rhythm.break_minutes} min breaks."
+                        if en else
+                        f" 专注节奏：每天 {rhythm.daily_focus_minutes} 分钟，{window_name}，"
+                        f"每段至多 {rhythm.max_block_minutes} 分钟，间隔 {rhythm.break_minutes} 分钟。")
+        proposal = s.ScheduleProposal(summary=summary, operations=ops, onboarding=onboarding,
+                                      batch_start=start, diffs=diffs, created_at=now)
+        message = s.ChatMessage(role="assistant", input_mode=source, content=summary, proposal=proposal)
+        if not preview_only:
+            db.put_proposal(conn, proposal, db.planning_signature(existing, prefs), source)
+            db.put_message(conn, message)
+        return message
+
+    @app.post("/api/tasks/batch/preview")
+    def batch_preview(body: s.BatchPreviewRequest) -> s.ChatMessage:
+        if not body.drafts and not body.onboarding:
+            raise ValueError("The batch has no tasks.")
+        creates = scheduler.ensure_operation_ids([
+            s.AgentOperation(op="CREATE_TASK", **draft.model_dump(exclude={"confidence"}), reason="Batch entry")
+            for draft in body.drafts
+        ])
+        with database.transaction(write=True) as conn:
+            return make_batch_preview(conn, creates, body.start, body.onboarding, body.source, body.language)
+
+    @app.post("/api/proposals/{proposal_id}/replan")
+    def replan_batch(proposal_id: str, language: s.Language = "zh", preview_only: bool = False,
+                     edits: dict[str, s.DraftTiming] | None = None) -> s.ProposalResponse:
+        with database.transaction(write=not preview_only) as conn:
+            old = db.get_proposal(conn, proposal_id)
+            if old.compliance is not None or (old.status != "pending" and not old.replaced_by):
+                raise db.StateChanged("Only pending batch previews can be rescheduled.")
+            row = conn.execute("SELECT p.source, p.baseline FROM proposals p JOIN messages m ON m.proposal_id=p.id "
+                               "WHERE p.id=?", (old.replaced_by or proposal_id,)).fetchone()
+            if not row:
+                raise db.StateChanged("This preview is no longer in chat.")
+            # Edit original drafts only. Split blocks are derived again from the full duration.
+            creates = [op for op in old.operations if op.op == "CREATE_TASK"]
+            if edits:
+                if edits.keys() - {op.task_id for op in creates}:
+                    raise ValueError("Only original tasks in this preview can be edited.")
+                for i, op in enumerate(creates):
+                    if op.task_id in edits:
+                        changes = edits[op.task_id].model_dump(exclude_unset=True)
+                        if op.fixed_start and "fixed_start" in changes and changes["fixed_start"] is None:
+                            changes.update(scheduled_start=None, scheduled_end=None)
+                        creates[i] = op.model_copy(update=changes)
+            if old.replaced_by:
+                replacement = db.get_proposal(conn, old.replaced_by)
+                actual = {op.task_id: s.DraftTiming.model_validate(op, from_attributes=True)
+                          for op in replacement.operations if op.op == "CREATE_TASK"}
+                if edits and any(s.DraftTiming.model_validate(op, from_attributes=True) != actual.get(op.task_id)
+                                 for op in creates):
+                    raise db.StateChanged("Another edit replaced this preview.")
+                if replacement.status == "pending":
+                    replacement.stale = row["baseline"] != db.planning_signature(db.tasks(conn), db.preferences(conn))
+                return s.ProposalResponse(proposal=replacement)
+            start = old.batch_start
+            if "batch_start" not in old.model_fields_set and not old.onboarding:
+                start = min((op.scheduled_start for op in old.operations if op.scheduled_start), default=None)
+            message = make_batch_preview(conn, creates, start, old.onboarding, row["source"], language,
+                                         previous=old, preview_only=preview_only)
+            if not preview_only:
+                db.put_proposal(conn, old.model_copy(update={"status": "dismissed", "replaced_by": message.proposal.id}))
+            return s.ProposalResponse(proposal=message.proposal)
 
     def read_planner_context(agent_id):
         with database.transaction() as conn:
@@ -265,7 +367,7 @@ def create_app(db_path=None):
     @app.post("/api/chat/send")
     async def send(body: s.ChatRequest) -> s.ChatResponse:
         with database.transaction() as conn:
-            recent = db.messages(conn)[-8:]
+            recent = db.messages(conn, limit=8)
             history = [
                 {"role": m.role, "content": m.content}
                 for m in recent
@@ -364,6 +466,8 @@ def create_app(db_path=None):
         tool = find_discovered_tool(body.tool_id)
         if not tool:
             raise db.MissingRecord("Local AI tool not found")
+        if not tool["can_connect"]:
+            raise db.StateChanged("未找到可接入的 CLI 或 API Key。请先配置接口，或直接打开该工具。")
         agent_id = f"agent_local_{tool['tool_id']}"
         env_var = tool.get("env_key_var")
         secret_ref = f"env:{env_var}" if env_var else None
@@ -409,7 +513,11 @@ def create_app(db_path=None):
         with database.transaction(write=True) as conn:
             agent, key = db.agent_with_key(conn, agent_id)
             changes = body.model_dump(exclude_unset=True)
+            previous_key = key
             key = changes.pop("api_key", key)
+            if previous_key != key or any(k in changes and changes[k] != getattr(agent, k)
+                                          for k in ("provider", "endpoint_url", "model_name")):
+                changes["last_check"] = None
             agent = s.AgentConfig.model_validate({**agent.model_dump(), **changes, "has_api_key": bool(key)})
             db.put_agent(conn, agent, key)
             return agent
@@ -431,6 +539,22 @@ def create_app(db_path=None):
             conn.execute("DELETE FROM agents WHERE id=?", (agent_id,))
             return s.DeletedResponse(id=agent_id, deleted=True)
 
+    @app.post("/api/agents/{agent_id}/check")
+    async def check_agent(agent_id: str) -> s.AgentConfig:
+        with database.transaction() as conn:
+            agent, key = db.agent_with_key(conn, agent_id)
+        if agent.provider in {"builtin_reference", "mock_noisy_agent"}:
+            raise ValueError("This agent runs inside Mote.")
+        result = await check_connection(agent, key)
+        with database.transaction(write=True) as conn:
+            current, current_key = db.agent_with_key(conn, agent_id)
+            if current_key != key or any(getattr(current, k) != getattr(agent, k)
+                                         for k in ("provider", "endpoint_url", "model_name")):
+                raise db.StateChanged("Connection settings changed. Run the check again.")
+            current = current.model_copy(update={"last_check": result})
+            db.put_agent(conn, current, key)
+            return current
+
     @app.post("/api/agents/{agent_id}/benchmark")
     async def benchmark(agent_id: str) -> s.BenchmarkResult:
         with database.transaction() as conn:
@@ -438,8 +562,8 @@ def create_app(db_path=None):
         result = await run_benchmark(agent, key)
         with database.transaction(write=True) as conn:
             current, current_key = db.agent_with_key(conn, agent_id)
-            if (current.model_dump(exclude={"is_active", "last_benchmark_score"}) !=
-                    agent.model_dump(exclude={"is_active", "last_benchmark_score"}) or key != current_key):
+            if (current.model_dump(exclude={"is_active", "last_benchmark_score", "last_check"}) !=
+                    agent.model_dump(exclude={"is_active", "last_benchmark_score", "last_check"}) or key != current_key):
                 raise db.StateChanged("Agent settings changed during the benchmark.")
             db.put_agent(conn, current.model_copy(update={"last_benchmark_score": result.constrained_average_score}),
                          current_key)
