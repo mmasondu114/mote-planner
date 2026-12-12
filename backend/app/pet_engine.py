@@ -7,6 +7,29 @@ from . import db
 from .schemas import PetState, PetStats, SuggestedAction, local_now
 
 
+_AGENT_BRANDS = {
+    "ai_deepseek": ("deepseek", "鲸", "dafeiyu"),
+    "ai_claude": ("claude", "anthropic", "opus", "sonnet", "haiku"),
+    "ai_chatgpt": ("chatgpt", "openai", "codex", "gpt", "astra"),
+    "ai_gemini": ("gemini", "google", "neon", "vertex", "agy"),
+    "ai_grok": ("grok", "xai"),
+    "ai_kimi": ("kimi", "moonshot"),
+    "ai_glm": ("glm", "zhipu", "bigmodel", "chatglm", "智谱"),
+    "ai_qwen": ("qwen", "dashscope", "tongyi", "alibaba", "千问", "通义"),
+    "ai_doubao": ("doubao", "volces", "bytedance", "豆包"),
+    "ai_minimax": ("minimax", "hailuo", "abab"),
+}
+
+
+def agent_avatar_id(agent: dict) -> str:
+    for key in ("model_name", "name", "endpoint_url"):
+        value = str(agent.get(key) or "").lower()
+        for avatar, keywords in _AGENT_BRANDS.items():
+            if any(keyword in value for keyword in keywords):
+                return avatar
+    return "ai_claude" if agent.get("provider") == "anthropic_compatible" else "ai_mote"
+
+
 _WHISPERS = {
     "calm": ("今天想先做哪件事？", "What do you want to start with today?"),
     "focused": ("计时开始了。", "Timer started."),

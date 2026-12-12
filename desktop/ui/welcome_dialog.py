@@ -5,26 +5,15 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QDialog,
-    QFrame,
-    QGridLayout,
     QHBoxLayout,
-    QLabel,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
 from .animations import ClickSparkleOverlay, install_motion
-from .pet_widget import (
-    AVATAR_CATALOG,
-    MoteOrbAvatar,
-    avatar_meta,
-    persona_whisper_text,
-)
 from .theme import COLORS, ensure_styled, make_button, make_label, normalize_lang
 
-
-_FEATURED_IDS = ("ai_deepseek", "ai_claude", "ai_chatgpt", "ai_gemini", "ai_doubao", "ai_kimi")
 
 _GOALS = (
     ("study", "课业 / 考试", "Study & Exams", {"daily_focus_minutes": 240, "preferred_window": "evening", "max_block_minutes": 45}),
@@ -33,62 +22,15 @@ _GOALS = (
 )
 
 
-class _MiniCompanionPick(QFrame):
-    clicked = Signal(str)
-
-    def __init__(self, meta: dict, style: str, lang: str, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.avatar_id = meta["id"]
-        self._meta = meta
-        self._lang = lang
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(8, 8, 8, 6)
-        lay.setSpacing(4)
-        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-        self._orb = MoteOrbAvatar(44, "calm", avatar_id=self.avatar_id, parent=self, style=style)
-        lay.addWidget(self._orb, 0, Qt.AlignmentFlag.AlignHCenter)
-
-        txt = meta["call_en"] if lang == "en" else meta["call_zh"]
-        self._lbl = QLabel(txt, self)
-        self._lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._lbl.setStyleSheet(f"color: {COLORS['ink']}; font-size: 11px; font-weight: 800;")
-        lay.addWidget(self._lbl)
-        install_motion(self, rest_y=1.5, hover_y=4.5, press_y=0.0, shadow_color=meta["accent"])
-
-    def set_style(self, style: str) -> None:
-        self._orb.set_style(style)
-
-    def set_selected(self, selected: bool) -> None:
-        accent = self._meta["accent"]
-        bg = self._meta["soft_bg"] if selected else COLORS["surface"]
-        border = COLORS["line"] if selected else "#DFCFC2"
-        self.setStyleSheet(
-            f"QFrame {{ background: {bg}; border: {'2px' if selected else '1.4px'} solid {border};"
-            f" border-bottom: {'3.5px' if selected else '2px'} solid {accent if selected else '#DFCFC2'};"
-            " border-radius: 13px; }"
-            "QLabel { border: none; background: transparent; }"
-        )
-
-    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit(self.avatar_id)
-        super().mouseReleaseEvent(event)
-
-
 class QuickWelcomeDialog(QDialog):
-    """Minimal 3-tap welcome card: pick AI-chan, Standard/Chibi style, and focus goal -> straight into app."""
+    """Choose a starting rhythm without selecting an unconnected agent."""
 
     completed = Signal(dict)
 
-    def __init__(self, lang: str = "zh", initial_avatar_id: str = "ai_deepseek", parent: QWidget | None = None) -> None:
+    def __init__(self, lang: str = "zh", parent: QWidget | None = None) -> None:
         super().__init__(parent)
         ensure_styled(self)
         self._lang = normalize_lang(lang)
-        self._avatar_id = initial_avatar_id if initial_avatar_id in _FEATURED_IDS else "ai_deepseek"
-        self._style = "standard"
         self._goal_idx = 0
 
         self.setModal(True)
@@ -105,47 +47,18 @@ class QuickWelcomeDialog(QDialog):
         # Compact Title
         title = make_label("3 秒认识一下～" if self._lang == "zh" else "Quick 3-Second Setup", "H1")
         sub = make_label(
-            "选好喜欢的搭档就能直接开始排日程，之后随时都能在「设置」里微调。",
+            "先选择每天的节奏。之后可以在 Agent 中心接入工具，每接入一个就解锁对应形象。",
             "Muted",
             wrap=True,
         ) if self._lang == "zh" else make_label(
-            "Pick your favorite companion and jump straight into your calendar.",
+            "Choose a daily rhythm. Connect agents in Agent Hub to unlock their avatars.",
             "Muted",
             wrap=True,
         )
         root.addWidget(title)
         root.addWidget(sub)
 
-        # 1. Pick Companion (6 popular ZipZipPipe characters)
-        root.addWidget(make_label("1. 先选一位桌面形象" if self._lang == "zh" else "1. Pick your avatar", "H3"))
-        grid = QGridLayout()
-        grid.setSpacing(8)
-        self._picks: dict[str, _MiniCompanionPick] = {}
-        featured = [m for m in AVATAR_CATALOG if m["id"] in _FEATURED_IDS]
-        for idx, meta in enumerate(featured):
-            card = _MiniCompanionPick(meta, self._style, self._lang, self)
-            card.clicked.connect(self._select_avatar)
-            self._picks[meta["id"]] = card
-            grid.addWidget(card, idx // 3, idx % 3)
-        root.addLayout(grid)
-
-        # 2. Standard vs Q-Chibi Style
-        root.addWidget(make_label("2. 喜欢哪种画风？" if self._lang == "zh" else "2. Preferred style?", "H3"))
-        st_row = QHBoxLayout()
-        st_row.setSpacing(8)
-        self._style_btns: dict[str, QPushButton] = {}
-        for key, zh, en in (("standard", "目前立绘（清晰高清）", "Standard HD"), ("chibi", "Q版萌系（大头Q版）", "Q-Chibi")):
-            b = QPushButton(en if self._lang == "en" else zh, self)
-            b.setCheckable(True)
-            b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.clicked.connect(lambda _=False, k=key: self._select_style(k))
-            install_motion(b, rest_y=1.2, hover_y=4.0, press_y=0.0)
-            self._style_btns[key] = b
-            st_row.addWidget(b, 1)
-        root.addLayout(st_row)
-
-        # 3. Primary Usage
-        root.addWidget(make_label("3. 主要用来规划什么？" if self._lang == "zh" else "3. Main focus?", "H3"))
+        root.addWidget(make_label("主要用来规划什么？" if self._lang == "zh" else "Main focus?", "H3"))
         g_row = QHBoxLayout()
         g_row.setSpacing(8)
         self._goal_btns: list[QPushButton] = []
@@ -177,16 +90,6 @@ class QuickWelcomeDialog(QDialog):
 
         self._sync_ui()
 
-    def _select_avatar(self, aid: str) -> None:
-        self._avatar_id = aid
-        self._sync_ui()
-
-    def _select_style(self, st: str) -> None:
-        self._style = st
-        for card in self._picks.values():
-            card.set_style(st)
-        self._sync_ui()
-
     def _select_goal(self, idx: int) -> None:
         self._goal_idx = idx
         self._sync_ui()
@@ -206,10 +109,6 @@ class QuickWelcomeDialog(QDialog):
             )
 
     def _sync_ui(self) -> None:
-        for aid, card in self._picks.items():
-            card.set_selected(aid == self._avatar_id)
-        for key, btn in self._style_btns.items():
-            self._style_choice_btn(btn, key == self._style)
         for idx, btn in enumerate(self._goal_btns):
             self._style_choice_btn(btn, idx == self._goal_idx)
 
@@ -221,8 +120,6 @@ class QuickWelcomeDialog(QDialog):
         rhythm = dict(_GOALS[self._goal_idx][3])
         payload = {
             **rhythm,
-            "avatar_id": self._avatar_id,
-            "avatar_style": self._style,
             "onboarding_completed": True,
         }
         if open_planner:

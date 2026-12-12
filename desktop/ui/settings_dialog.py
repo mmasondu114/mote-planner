@@ -49,14 +49,12 @@ _T: dict[str, tuple[str, str]] = {
     "title": ("个性化设置", "Preferences"),
     "sub": ("自由切换立绘 / Q版画风、勾选首页展示的 AI 娘，并选择喜欢的点击粒子特效。",
             "Switch between Standard / Chibi style, choose front-layer AI-chans, and pick click particles."),
-    "sec_avatar": ("1. AI 娘画风与首页展示（10 款全收录）", "1. AI-chan Style & Front-Layer Lineup (All 10)"),
+    "sec_avatar": ("1. 已解锁形象与首页展示", "1. Unlocked avatars"),
     "style_lbl": ("形象画风", "Art Style"),
     "style_std": ("目前立绘（清晰高清）", "Standard Art (HD)"),
     "style_chibi": ("Q版萌系（大头Q版）", "Chibi Style (Q-Version)"),
-    "pin_hint": ("勾选下方「首页显示」即可控制主界面右侧栏出现哪几位 AI 娘：",
-                 "Toggle 'Show on Home' below to choose which AI-chans appear on the main screen:"),
+    "pin_hint": ("选择要在首页显示的形象", "Choose avatars for the home screen"),
     "pin_all": ("全部显示", "Show All"),
-    "pin_top4": ("精选 4 款", "Top 4"),
     "pin_on": ("✓ 首页显示", "✓ On Home"),
     "pin_off": ("＋ 首页隐藏", "+ Hidden"),
     "custom_btn": ("导入本地 2D 图片 (PNG/JPG)", "Import Custom 2D PNG/JPG"),
@@ -295,12 +293,12 @@ class SettingsDialog(QDialog):
         self._click_effect = str(self._prefs.get("click_effect") or "sparkle")
         self._click_intensity = str(self._prefs.get("click_effect_intensity") or "medium")
 
-        all_ids = [m["id"] for m in AVATAR_CATALOG]
-        raw_pinned = self._prefs.get("pinned_avatars")
-        if isinstance(raw_pinned, list) and raw_pinned:
-            self._pinned: set[str] = {str(x) for x in raw_pinned if str(x) in all_ids} or set(all_ids)
-        else:
-            self._pinned = set(all_ids)
+        unlocked = set(self._prefs.get("unlocked_avatars") or [])
+        catalog = [m for m in AVATAR_CATALOG if m["id"] in unlocked]
+        all_ids = [m["id"] for m in catalog]
+        self._pinned = set(self._prefs.get("pinned_avatars") or []) & unlocked
+        if self._avatar_id not in unlocked and not (unlocked and self._avatar_id == "custom"):
+            self._avatar_id = "none"
 
         self.setModal(True)
         self.resize(940, 760)
@@ -366,23 +364,19 @@ class SettingsDialog(QDialog):
 
         pin_bar = QHBoxLayout()
         pin_bar.setSpacing(8)
-        pin_bar.addWidget(make_label(_t("pin_hint", self._lang), "Muted"), 1)
+        pin_bar.addWidget(make_label(_t("pin_hint", self._lang) if all_ids else (
+            "Connect an agent to unlock an avatar." if self._lang == "en" else "在 Agent 中心接入后，即可解锁对应形象。"), "Muted"), 1)
         btn_all = make_button(_t("pin_all", self._lang), "ChipButton")
         btn_all.clicked.connect(lambda: self._apply_pin_preset(all_ids))
-        btn_top4 = make_button(_t("pin_top4", self._lang), "ChipButton")
-        btn_top4.clicked.connect(
-            lambda: self._apply_pin_preset(["ai_deepseek", "ai_claude", "ai_chatgpt", "ai_gemini"])
-        )
         install_motion(btn_all, rest_y=1.0, hover_y=3.5, press_y=0.0)
-        install_motion(btn_top4, rest_y=1.0, hover_y=3.5, press_y=0.0)
         pin_bar.addWidget(btn_all)
-        pin_bar.addWidget(btn_top4)
+        btn_all.setVisible(bool(all_ids))
         s1.addLayout(pin_bar)
 
         grid = QGridLayout()
         grid.setSpacing(10)
         self._avatar_cards: dict[str, _AvatarOptionCard] = {}
-        for idx, meta in enumerate(AVATAR_CATALOG):
+        for idx, meta in enumerate(catalog):
             card = _AvatarOptionCard(
                 meta,
                 style=self._avatar_style,
@@ -399,6 +393,7 @@ class SettingsDialog(QDialog):
         custom_row = QHBoxLayout()
         custom_row.setSpacing(10)
         self._custom_btn = make_button(_t("custom_btn", self._lang), "SecondaryButton", icon="upload", icon_size=15)
+        self._custom_btn.setVisible(bool(unlocked))
         self._custom_btn.clicked.connect(self._pick_custom_image)
         install_motion(self._custom_btn, rest_y=1.2, hover_y=4.0, press_y=0.0)
         self._custom_badge = make_badge("", "coral")
@@ -633,8 +628,6 @@ class SettingsDialog(QDialog):
 
     def _on_save(self) -> None:
         ordered_pinned = [m["id"] for m in AVATAR_CATALOG if m["id"] in self._pinned]
-        if not ordered_pinned:
-            ordered_pinned = [AVATAR_CATALOG[0]["id"]]
         set_active_click_effect(self._click_effect)
         set_active_click_intensity(self._click_intensity)
         payload = {

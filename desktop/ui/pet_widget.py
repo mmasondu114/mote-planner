@@ -17,6 +17,7 @@ from PySide6.QtCore import QElapsedTimer, QObject, QPointF, QRectF, QSize, Qt, Q
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
+from backend.app.pet_engine import agent_avatar_id
 from .theme import COLORS, MOOD_PALETTES, avatars_dir, blend, heart_path, icon_pixmap, sparkle_path
 
 _TAU = math.tau
@@ -32,70 +33,66 @@ AVATAR_CATALOG: list[dict] = [
         "name_zh": "DeepSeek", "name_en": "DeepSeek",
         "tag_zh": "ZipZipPipe · 蓝鲸造型", "tag_en": "ZipZipPipe · Whale Style",
         "accent": "#4B9EFF", "soft_bg": "#EDF6FF", "filename": "ai_deepseek.png",
-        "keywords": ("deepseek", "鲸", "dafeiyu"),
     },
     {
         "id": "ai_claude", "call_zh": "Claude", "call_en": "Claude",
         "name_zh": "Claude", "name_en": "Claude",
         "tag_zh": "ZipZipPipe · 暖橘书卷", "tag_en": "ZipZipPipe · Amber Book",
         "accent": "#FF8C42", "soft_bg": "#FFF4E4", "filename": "ai_claude.png",
-        "keywords": ("claude", "anthropic", "opus", "sonnet", "haiku"),
     },
     {
         "id": "ai_chatgpt", "call_zh": "ChatGPT", "call_en": "ChatGPT",
         "name_zh": "ChatGPT", "name_en": "ChatGPT",
         "tag_zh": "ZipZipPipe · 白龙造型", "tag_en": "ZipZipPipe · White Dragon",
         "accent": "#2EB897", "soft_bg": "#E8FBF4", "filename": "ai_chatgpt.png",
-        "keywords": ("chatgpt", "openai", "codex", "gpt", "astra", "o1", "o3", "o4"),
     },
     {
         "id": "ai_gemini", "call_zh": "Gemini", "call_en": "Gemini",
         "name_zh": "Gemini", "name_en": "Gemini",
         "tag_zh": "ZipZipPipe · 紫星造型", "tag_en": "ZipZipPipe · Starlight",
         "accent": "#8B6EFF", "soft_bg": "#F3EEFF", "filename": "ai_gemini.png",
-        "keywords": ("gemini", "google", "neon", "vertex", "agy"),
     },
     {
         "id": "ai_grok", "call_zh": "Grok", "call_en": "Grok",
         "name_zh": "Grok", "name_en": "Grok",
         "tag_zh": "ZipZipPipe · 黑金双马尾", "tag_en": "ZipZipPipe · Black-Gold",
         "accent": "#E85D75", "soft_bg": "#FFF0F3", "filename": "ai_grok.png",
-        "keywords": ("grok", "xai"),
     },
     {
         "id": "ai_kimi", "call_zh": "Kimi", "call_en": "Kimi",
         "name_zh": "Kimi", "name_en": "Kimi",
         "tag_zh": "ZipZipPipe · 月牙白发", "tag_en": "ZipZipPipe · Crescent",
         "accent": "#7C7CE6", "soft_bg": "#F2F1FF", "filename": "ai_kimi.png",
-        "keywords": ("kimi", "moonshot"),
     },
     {
         "id": "ai_glm", "call_zh": "GLM", "call_en": "GLM",
         "name_zh": "GLM", "name_en": "GLM",
         "tag_zh": "ZipZipPipe · 黑白哥特", "tag_en": "ZipZipPipe · Gothic",
         "accent": "#5A657D", "soft_bg": "#F2F4F8", "filename": "ai_glm.png",
-        "keywords": ("glm", "zhipu", "bigmodel", "chatglm", "智谱"),
     },
     {
         "id": "ai_qwen", "call_zh": "千问", "call_en": "Qwen",
         "name_zh": "千问", "name_en": "Qwen",
         "tag_zh": "ZipZipPipe · 青花折扇", "tag_en": "ZipZipPipe · Porcelain Fan",
         "accent": "#4E7CF6", "soft_bg": "#EEF3FF", "filename": "ai_qwen.png",
-        "keywords": ("qwen", "dashscope", "tongyi", "alibaba", "千问", "通义"),
     },
     {
         "id": "ai_doubao", "call_zh": "豆包", "call_en": "Doubao",
         "name_zh": "豆包", "name_en": "Doubao",
         "tag_zh": "ZipZipPipe · 紫蓝双马尾", "tag_en": "ZipZipPipe · Violet Style",
         "accent": "#7F8BFF", "soft_bg": "#F0F2FF", "filename": "ai_doubao.png",
-        "keywords": ("doubao", "volces", "bytedance", "ark", "豆包"),
     },
     {
         "id": "ai_minimax", "call_zh": "MiniMax", "call_en": "MiniMax",
         "name_zh": "MiniMax", "name_en": "MiniMax",
         "tag_zh": "ZipZipPipe · 海螺贝雷帽", "tag_en": "ZipZipPipe · Shell Beret",
         "accent": "#FF7A59", "soft_bg": "#FFF1EC", "filename": "ai_minimax.png",
-        "keywords": ("minimax", "hailuo", "abab"),
+    },
+    {
+        "id": "ai_mote", "call_zh": "Mote", "call_en": "Mote",
+        "name_zh": "自定义 Agent", "name_en": "Custom agent",
+        "tag_zh": "Mote", "tag_en": "Mote", "accent": "#2EB897", "soft_bg": "#E8FBF4",
+        "filename": "../mote.png",
     },
 ]
 
@@ -112,24 +109,17 @@ CUSTOM_AVATAR_META: dict = {
     "name_zh": "自定义形象", "name_en": "Custom 2D",
     "tag_zh": "导入你自己的 2D 立绘 / Q版图", "tag_en": "Import your own 2D PNG",
     "accent": "#FF5E7E", "soft_bg": "#FFF0F3", "filename": "",
-    "keywords": (),
-}
-
-DEFAULT_MODEL_CATALOG: dict[str, list[str]] = {
-    "ai_chatgpt": ["gpt-6.2-astra", "gpt-5.3-codex", "gpt-5.2-codex", "o3", "gpt-4o", "gpt-4o-mini"],
-    "ai_gemini": ["gemini-4-neon-high", "gemini-4-neon-medium", "gemini-3.8-flash-high", "gemini-3.8-flash-low", "gemini-2.5-pro", "gemini-2.5-flash"],
-    "ai_claude": ["claude-opus-5-5-high", "claude-sonnet-5-5-high", "claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5"],
-    "ai_deepseek": ["deepseek-chat", "deepseek-reasoner"],
-    "ai_grok": ["grok-3", "grok-3-mini"],
-    "ai_kimi": ["kimi-k2", "moonshot-v1-32k"],
-    "ai_glm": ["glm-4.5", "glm-4-plus"],
-    "ai_qwen": ["qwen-max", "qwen-plus"],
-    "ai_doubao": ["doubao-1.5-pro", "doubao-pro-32k"],
-    "ai_minimax": ["MiniMax-M1", "MiniMax-Text-01"],
 }
 
 _CATALOG_BY_ID = {a["id"]: a for a in AVATAR_CATALOG}
-DEFAULT_AVATAR_ID = "ai_deepseek"
+DEFAULT_AVATAR_ID = "none"
+_CATALOG_BY_ID["none"] = dict(id="none", name_zh="未接入 Agent", name_en="No agent",
+                              call_zh="Mote", call_en="Mote", accent="#2EB897", soft_bg="#E8FBF4")
+
+
+def is_connected(agent: dict) -> bool:
+    return (agent.get("id") not in {"agent_builtin", "agent_noisy"}
+            and (agent.get("last_check") or {}).get("status") == "ok")
 
 
 def avatar_meta(avatar_id: str | None) -> dict:
@@ -154,22 +144,12 @@ def avatar_call_name(avatar_id: str | None, lang: str = "zh") -> str:
 def detect_agent_persona(agent: dict | None, fallback_avatar_id: str | None = None) -> tuple[str | None, str, str]:
     """Detect (matched_avatar_id_or_None, call_name_zh, call_name_en) from an active Agent config."""
     if isinstance(agent, dict):
-        haystack = " ".join(
-            str(agent.get(k) or "")
-            for k in ("name", "model_name", "endpoint_url", "description", "provider")
-        ).lower()
-        for meta in AVATAR_CATALOG:
-            if any(kw in haystack for kw in meta.get("keywords", ())):
-                return meta["id"], meta["call_zh"], meta["call_en"]
-        # Provider fallback when custom name doesn't contain brand keyword
-        prov = str(agent.get("provider") or "")
-        if prov == "anthropic_compatible":
-            m = _CATALOG_BY_ID["ai_claude"]
-            return m["id"], m["call_zh"], m["call_en"]
-        if prov == "openai_compatible":
-            m = _CATALOG_BY_ID["ai_chatgpt"]
-            return m["id"], m["call_zh"], m["call_en"]
-    # Built-in / generic agent: follow currently chosen AI-chan!
+        aid = agent_avatar_id(agent)
+        if aid == "ai_mote":
+            name = agent.get("name") or "Mote"
+            return aid, name, name
+        meta = avatar_meta(aid)
+        return aid, meta["call_zh"], meta["call_en"]
     meta = avatar_meta(fallback_avatar_id)
     return None, meta.get("call_zh", "DeepSeek"), meta.get("call_en", "DeepSeek")
 
@@ -292,6 +272,10 @@ def resolve_avatar_pixmap(
             return pm
     st = _valid_avatar_style(style if style is not None else active_avatar_style())
     meta = _CATALOG_BY_ID.get(_valid_avatar_id(avatar_id), _CATALOG_BY_ID[DEFAULT_AVATAR_ID])
+    if meta["id"] == "none":
+        pm = QPixmap(64, 64)
+        pm.fill(Qt.GlobalColor.transparent)
+        return pm
     expr = _valid_expression(expression)
 
     base_key = ("bundled", meta["id"], st)
@@ -401,6 +385,14 @@ def paint_face_badge(p: QPainter, center: QPointF, radius: float, avatar_id: str
                      mood: str = "calm", ring: float = 2.0, depth: float = 0.0, bob: float = 0.0,
                      style: str | None = None, expression: str | None = None) -> None:
     """Circular cropped cute anime face portrait with pastel backdrop + crisp ink ring."""
+    if avatar_id == "none":
+        p.save()
+        p.setPen(QPen(QColor(COLORS["brand"]), max(2, radius / 6)))
+        p.drawEllipse(center, radius * .82, radius * .82)
+        p.drawLine(center + QPointF(-radius*.38, 0), center + QPointF(radius*.38, 0))
+        p.drawLine(center + QPointF(0, -radius*.38), center + QPointF(0, radius*.38))
+        p.restore()
+        return
     meta = avatar_meta(avatar_id)
     pal = MOOD_PALETTES.get(mood, MOOD_PALETTES["calm"])
     expr = _valid_expression(expression) if expression is not None else "neutral"
@@ -950,6 +942,8 @@ class MotePetWidget(QWidget):
         return cached
 
     def paintEvent(self, _event) -> None:  # noqa: N802
+        if self._avatar_id == "none":
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
@@ -1381,7 +1375,7 @@ class MoteOrbAvatar(QWidget):
 
 
 __all__ = [
-    "AVATAR_CATALOG", "CUSTOM_AVATAR_META", "DEFAULT_AVATAR_ID", "DEFAULT_MODEL_CATALOG", "EXPRESSION_NAMES",
+    "AVATAR_CATALOG", "CUSTOM_AVATAR_META", "DEFAULT_AVATAR_ID", "EXPRESSION_NAMES",
     "avatar_meta", "avatar_display_name", "avatar_call_name", "detect_agent_persona", "persona_whisper_text",
     "has_expression_pack", "resolve_avatar_pixmap", "avatar_face_pixmap", "paint_face_badge", "is_cutout",
     "avatar_hub", "active_avatar", "active_avatar_style", "set_active_avatar", "set_active_avatar_style",

@@ -127,10 +127,7 @@ ClickEffect = Literal["sparkle", "hearts", "petals", "bubbles", "confetti", "non
 ClickIntensity = Literal["low", "medium", "high"]
 AvatarStyle = Literal["standard", "chibi"]
 LayoutPreset = Literal["balanced", "compact", "companion_left", "focus_wide"]
-DEFAULT_PINNED_AVATARS = (
-    "ai_deepseek", "ai_claude", "ai_chatgpt", "ai_gemini", "ai_grok",
-    "ai_kimi", "ai_glm", "ai_qwen", "ai_doubao", "ai_minimax",
-)
+
 
 
 class UserPreferences(Rhythm):
@@ -146,12 +143,12 @@ class UserPreferences(Rhythm):
     calendar_orientation: Literal["vertical", "horizontal"] = "vertical"
     timetable_orientation: Literal["vertical", "horizontal"] = "vertical"
     layout_preset: LayoutPreset = "balanced"
-    avatar_id: Nonblank = "ai_deepseek"
+    avatar_id: Nonblank = "none"
     avatar_style: AvatarStyle = "standard"
     custom_avatar_path: str | None = None
     click_effect: ClickEffect = "sparkle"
     click_effect_intensity: ClickIntensity = "medium"
-    pinned_avatars: list[str] = Field(default_factory=lambda: list(DEFAULT_PINNED_AVATARS))
+    pinned_avatars: list[str] = Field(default_factory=list)
 
 
 class PreferencesPatch(Model):
@@ -351,6 +348,7 @@ class VoiceRequest(AgentRequest):
 
 
 class ImageRequest(AgentRequest):
+    from_chat: bool = False
     filename: Nonblank
     image_base64: str | None = None
     hint: str | None = None

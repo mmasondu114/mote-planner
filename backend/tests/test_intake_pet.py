@@ -189,7 +189,16 @@ def test_community_personas_and_v4_preferences_preserve_planning_signature():
         database.close()
 
 
-def test_local_agent_discovery_quick_connect_and_v5_prefs():
+def test_local_agent_discovery_quick_connect_and_v5_prefs(monkeypatch):
+    from backend.app.schemas import ConnectionCheck
+    from backend.app.agent_framework import discovery
+
+    async def connected(agent, key):
+        assert agent.id == "agent_local_codex"
+        return ConnectionCheck(status="ok")
+
+    monkeypatch.setattr(discovery, "_find_cli", lambda name, *args, **kwargs: "codex.cmd" if name == "codex" else None)
+    monkeypatch.setattr("backend.app.main.check_connection", connected)
     from fastapi.testclient import TestClient
     from backend.app.main import create_app
 
@@ -199,9 +208,10 @@ def test_local_agent_discovery_quick_connect_and_v5_prefs():
         assert disc.status_code == 200
         tools = disc.json()["tools"]
         tool_ids = {t["tool_id"] for t in tools}
-        assert {"claude_code", "codex", "chatgpt", "gemini", "deepseek"}.issubset(tool_ids)
+        assert "codex" in tool_ids and "chatgpt" not in tool_ids
+        assert all(t["detected"] for t in tools)
 
-        qc = client.post("/api/agents/quick-connect", json={"tool_id": "codex"})
+        qc = client.post("/api/agents/quick-connect", json={"tool_id": "chatgpt"})
         assert qc.status_code == 200
         data = qc.json()
         assert data["active_agent_id"] == "agent_local_codex"

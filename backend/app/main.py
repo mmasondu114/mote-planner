@@ -1,5 +1,6 @@
 """REST entry point for Uvicorn and the embedded desktop backend."""
 
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Literal
@@ -12,7 +13,7 @@ from starlette.datastructures import UploadFile
 
 from . import db, intake, pet_engine, scheduler
 from . import schemas as s
-from .agent_framework.adapters import AgentError, check_connection
+from .agent_framework.adapters import AgentError, chat_wants_tasks, check_connection
 from .agent_framework.benchmark import run_benchmark
 from .agent_framework.enforcer import plan
 from .agent_framework.protocol import get_protocol_spec
@@ -34,6 +35,18 @@ def update_prefs(conn, changes):
     db.agent_with_key(conn, prefs.active_agent_id)
     db.put_preferences(conn, prefs)
     return s.PetPreferences(preferences=prefs, pet=pet_engine.get_pet_state(conn))
+
+
+def sync_agent_preferences(conn, active_id: str):
+    prefs = db.preferences(conn)
+    unlocked = {a.id: pet_engine.agent_avatar_id(a.model_dump()) for a in db.agents(conn)
+                if a.last_check and a.last_check.status == "ok"}
+    avatar = unlocked.get(active_id, "none")
+    pins = [pin for pin in prefs.pinned_avatars if pin in unlocked.values()]
+    if avatar != "none" and avatar not in pins:
+        pins.append(avatar)
+    update_prefs(conn, {"active_agent_id": active_id, "avatar_id": avatar,
+                        "custom_avatar_path": None, "pinned_avatars": pins})
 
 
 def save_manual_edit(conn, task):
@@ -290,12 +303,35 @@ def create_app(db_path=None):
         baseline = db.planning_signature(tasks, prefs)
         now = s.local_now()
         proposal = None
+        auto_add = False
         if propose:
             summary, operations, report = await plan(agent, key, tasks, prefs, request, now=now)
             if operations or request["kind"] == "quick":
                 operations = scheduler.ensure_operation_ids(operations)
+                creates = [op for op in operations if op.op == "CREATE_TASK"]
+                auto_add = bool(creates) and (request.get("from_chat") or (
+                    request["kind"] == "chat" and chat_wants_tasks(content))) and all(
+                    op.op in {"CREATE_TASK", "RESCHEDULE_TASK", "SPLIT_TASK", "FLAG_CONFLICT"} for op in operations)
+                if auto_add:
+                    # Refit just the additions. Already scheduled items stay put, including flexible ones.
+                    occupied = [task.model_copy(update={"locked": True}) for task in tasks]
+                    creates = [s.AgentOperation.model_validate(op.model_dump(
+                        exclude_unset=True, exclude={"scheduled_start", "scheduled_end"})) for op in creates]
+                    start = intake.chat_plan_start(content, now) if request["kind"] == "chat" else now
+                    operations = scheduler.schedule_drafts(creates, occupied, prefs, start,
+                                                           order=[op.task_id for op in creates])
+                    diffs = scheduler.batch_diffs(operations, None, prefs, now, request.get("language"), tasks)
+                    pending = sum(d.risk_flag == "conflict" for d in diffs)
+                    if request.get("language") == "en":
+                        summary = f"Added {len(creates)} to your to-do list. " + (
+                            f"{pending} still need a time." if pending else "Scheduled on your calendar.")
+                    else:
+                        summary = f"已加入 {len(creates)} 项待办，" + (
+                            f"还有 {pending} 项待安排。" if pending else "已排入日历。")
+                else:
+                    diffs = scheduler.compute_proposal_diffs(tasks, prefs, operations, now)
                 proposal = s.ScheduleProposal(summary=summary, operations=operations, compliance=report,
-                    diffs=scheduler.compute_proposal_diffs(tasks, prefs, operations, now), created_at=now)
+                                              diffs=diffs, created_at=now)
         elif request.get("language") == "en":
             summary = f"Found {len(request['drafts'])} tasks to review."
         else:
@@ -307,6 +343,8 @@ def create_app(db_path=None):
                 raise db.StateChanged("Tasks or scheduling preferences changed. Please request a new plan.")
             if proposal:
                 db.put_proposal(conn, proposal, baseline, mode)
+                if auto_add:
+                    proposal = scheduler.apply_operations_with_snapshot(conn, proposal, now, source=mode)
             pet = pet_engine.get_pet_state(conn)
             user = s.ChatMessage(role="user", content=content, input_mode=mode, attachment_preview=attachment,
                                  pet_mood=pet.mood)
@@ -316,10 +354,10 @@ def create_app(db_path=None):
             db.put_message(conn, answer)
             return s.ChatResponse(user_message=user, assistant_message=answer, proposal=proposal, pet=pet)
 
-    async def intake_response(context, drafts, content, mode, language, *, propose=True, attachment=None):
+    async def intake_response(context, drafts, content, mode, language, *, propose=True, attachment=None, from_chat=False):
         if not drafts:
             raise ValueError("No tasks could be extracted from the input.")
-        result = await conversation(context, {"kind": "intake", "drafts": drafts, "source": mode,
+        result = await conversation(context, {"kind": "intake", "drafts": drafts, "source": mode, "from_chat": from_chat,
                                     "language": language}, content, mode, propose=propose, attachment=attachment)
         return s.IntakeResponse(extracted_tasks=drafts, message=result.assistant_message,
                                 proposal=result.proposal, pet=result.pet)
@@ -360,7 +398,8 @@ def create_app(db_path=None):
         extracted, drafts = await intake.extract_tasks_from_image(body.filename, data, body.hint, body.language,
                                                                  agent=context[2], api_key=context[3])
         result = await intake_response(context, drafts, extracted, "image", body.language,
-                                       propose=body.auto_propose, attachment=body.filename)
+                                       propose=body.auto_propose, attachment=body.filename,
+                                       from_chat=body.from_chat and all(d.confidence > .45 for d in drafts))
         return s.ImageResponse(**{name: getattr(result, name) for name in s.IntakeResponse.model_fields},
                                extracted_text=extracted)
 
@@ -451,7 +490,8 @@ def create_app(db_path=None):
     def discover_agents() -> dict:
         from .agent_framework.discovery import discover_local_agents, list_model_catalog
 
-        return {"tools": discover_local_agents(), "models": list_model_catalog()}
+        tools = discover_local_agents()
+        return {"tools": tools, "models": list_model_catalog(tools)}
 
     @app.get("/api/agents/models")
     def agent_models() -> dict:
@@ -459,11 +499,19 @@ def create_app(db_path=None):
 
         return {"models": list_model_catalog()}
 
+    def require_connected(result):
+        if result.status != "ok":
+            raise db.StateChanged({
+                "auth": "登录已失效，请先登录本机工具或检查 API Key。",
+                "model": "当前模型不可用，请重新扫描并选择可用模型。",
+                "unavailable": "本机工具不可用，请重新扫描。",
+            }.get(result.status, "Agent 未返回有效响应，请检查连接后重试。"))
+
     @app.post("/api/agents/quick-connect")
-    def quick_connect(body: s.ToolActionRequest) -> dict:
+    async def quick_connect(body: s.ToolActionRequest) -> dict:
         from .agent_framework.discovery import find_discovered_tool
 
-        tool = find_discovered_tool(body.tool_id)
+        tool = await asyncio.to_thread(find_discovered_tool, body.tool_id)
         if not tool:
             raise db.MissingRecord("Local AI tool not found")
         if not tool["can_connect"]:
@@ -481,9 +529,12 @@ def create_app(db_path=None):
             strict_constraints=True,
             has_api_key=bool(secret_ref),
         )
+        result = await check_connection(agent, secret_ref)
+        require_connected(result)
+        agent = agent.model_copy(update={"last_check": result})
         with database.transaction(write=True) as conn:
             db.put_agent(conn, agent, secret_ref)
-            update_prefs(conn, {"active_agent_id": agent_id})
+            sync_agent_preferences(conn, agent_id)
             return {
                 "active_agent_id": agent_id,
                 "agent": agent.model_copy(update={"is_active": True}).model_dump(mode="json"),
@@ -501,31 +552,54 @@ def create_app(db_path=None):
         return s.ProtocolResponse(**get_protocol_spec())
 
     @app.post("/api/agents")
-    def add_agent(body: s.AgentCreate) -> s.AgentConfig:
+    async def add_agent(body: s.AgentCreate, connect: bool = False) -> s.AgentConfig:
         agent = s.AgentConfig(**body.model_dump(exclude={"api_key"}), id=s.new_id("agent"),
                               has_api_key=bool(body.api_key))
+        if connect:
+            result = await check_connection(agent, body.api_key)
+            require_connected(result)
+            agent = agent.model_copy(update={"last_check": result, "is_active": True})
         with database.transaction(write=True) as conn:
             db.put_agent(conn, agent, body.api_key)
+            if connect:
+                sync_agent_preferences(conn, agent.id)
         return agent
 
     @app.patch("/api/agents/{agent_id}")
-    def edit_agent(agent_id: str, body: s.AgentPatch) -> s.AgentConfig:
-        with database.transaction(write=True) as conn:
+    async def edit_agent(agent_id: str, body: s.AgentPatch, verify: bool = False) -> s.AgentConfig:
+        with database.transaction() as conn:
             agent, key = db.agent_with_key(conn, agent_id)
             changes = body.model_dump(exclude_unset=True)
-            previous_key = key
+            previous, previous_key = agent, key
             key = changes.pop("api_key", key)
             if previous_key != key or any(k in changes and changes[k] != getattr(agent, k)
                                           for k in ("provider", "endpoint_url", "model_name")):
                 changes["last_check"] = None
             agent = s.AgentConfig.model_validate({**agent.model_dump(), **changes, "has_api_key": bool(key)})
+        if verify:
+            result = await check_connection(agent, key)
+            require_connected(result)
+            agent = agent.model_copy(update={"last_check": result})
+        with database.transaction(write=True) as conn:
+            if db.agent_with_key(conn, agent_id) != (previous, previous_key):
+                raise db.StateChanged("Connection settings changed. Retry the edit.")
             db.put_agent(conn, agent, key)
+            if verify and agent.is_active:
+                sync_agent_preferences(conn, agent_id)
             return agent
 
     @app.post("/api/agents/{agent_id}/activate")
-    def activate(agent_id: str) -> s.ActivatedResponse:
+    async def activate(agent_id: str) -> s.ActivatedResponse:
+        with database.transaction() as conn:
+            agent, _ = db.agent_with_key(conn, agent_id)
+        if agent.provider not in {"builtin_reference", "mock_noisy_agent"}:
+            if not agent.last_check or agent.last_check.status != "ok":
+                require_connected((await check_agent(agent_id)).last_check)
         with database.transaction(write=True) as conn:
-            update_prefs(conn, {"active_agent_id": agent_id})
+            current, _ = db.agent_with_key(conn, agent_id)
+            if current.provider not in {"builtin_reference", "mock_noisy_agent"}:
+                require_connected(current.last_check or s.ConnectionCheck(status="unavailable"))
+            sync_agent_preferences(conn, agent_id)
             return s.ActivatedResponse(active_agent_id=agent_id, agents=db.agents(conn))
 
     @app.delete("/api/agents/{agent_id}")
@@ -534,9 +608,8 @@ def create_app(db_path=None):
             agent, _ = db.agent_with_key(conn, agent_id)
             if agent_id in {"agent_builtin", "agent_noisy"}:
                 raise db.StateChanged("Demo agents are part of the built-in planner.")
-            if agent.is_active:
-                update_prefs(conn, {"active_agent_id": "agent_builtin"})
             conn.execute("DELETE FROM agents WHERE id=?", (agent_id,))
+            sync_agent_preferences(conn, "agent_builtin" if agent.is_active else db.preferences(conn).active_agent_id)
             return s.DeletedResponse(id=agent_id, deleted=True)
 
     @app.post("/api/agents/{agent_id}/check")
@@ -553,6 +626,9 @@ def create_app(db_path=None):
                 raise db.StateChanged("Connection settings changed. Run the check again.")
             current = current.model_copy(update={"last_check": result})
             db.put_agent(conn, current, key)
+            if current.is_active and result.status != "ok":
+                sync_agent_preferences(conn, "agent_builtin")
+                current = current.model_copy(update={"is_active": False})
             return current
 
     @app.post("/api/agents/{agent_id}/benchmark")

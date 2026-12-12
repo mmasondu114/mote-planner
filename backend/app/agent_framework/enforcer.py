@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from .. import scheduler
 from ..intake import parse_tasks
 from ..schemas import AgentOperation, ComplianceReport, ComplianceViolation, TaskDraft
-from .adapters import ADAPTERS, AgentError, explicit_delete, reference_plan
+from .adapters import ADAPTERS, AgentError, asks_for_new_plan, chat_wants_tasks, explicit_delete, reference_plan
 from .protocol import AgentActionPlan, build_context_snapshot
 
 
@@ -98,7 +98,7 @@ class ConstraintEnforcer:
             if self.strict:
                 drafts = [TaskDraft.model_validate(d) for d in self.request.get("drafts", [])]
                 if self.request["kind"] == "chat":
-                    drafts = parse_tasks(self.request["content"], now=now)
+                    drafts = parse_tasks(self.request["content"], now=now, chat=True)
                 requested = Counter((d.fixed_start, d.estimated_minutes) for d in drafts if d.fixed_start)
                 supplied = Counter((op.fixed_start, op.estimated_minutes) for op in proposed if op.fixed_start)
                 if supplied - requested:
@@ -226,10 +226,15 @@ class ConstraintEnforcer:
                 op.op == "SET_ENERGY_MODE" and op.energy_mode == "low_energy" for op in ops
             ):
                 return "The requested low energy mode was missing."
-        if (kind == "schedule" or (kind == "chat" and
-                re.search(r"\b(?:schedule|replan|plan my|organize)\b|安排|重排|规划", self.request.get("content", ""), re.I))
-        ) and creates and not any(op.op == "CREATE_TASK" for op in reference_plan(self.context, self.request).operations):
+        if kind == "schedule" and creates:
             return "The schedule request created an unrelated task."
+        if kind == "chat" and creates:
+            if not chat_wants_tasks(self.request["content"]) and not any(
+                    op.op == "CREATE_TASK" for op in reference_plan(self.context, self.request).operations):
+                return "The request did not ask to add tasks."
+            requested = parse_tasks(self.request["content"], now=self.context.now_iso, chat=True)
+            if Counter(d.fixed_start for d in requested if d.fixed_start) - Counter(op.fixed_start for op in creates):
+                return "Preserve the user's requested start times using fixed_start."
         if not ops and reference_plan(self.context, self.request).operations:
             return "The agent returned no applicable operations for the request."
         return ""
@@ -239,6 +244,10 @@ class ConstraintEnforcer:
         raw_valid_json, retries, fallback = False, 0, False
         feedback = None
         accepted = False
+        external_chat = (self.request["kind"] == "chat"
+                         and adapter.config.provider not in {"builtin_reference", "mock_noisy_agent"})
+        content = self.request.get("content", "")
+        needs_plan = external_chat and asks_for_new_plan(content) and chat_wants_tasks(content)
         summary, operations = "", []
         for attempt in range(2 if self.strict else 1):
             retries = attempt
@@ -249,6 +258,7 @@ class ConstraintEnforcer:
                 # and the model replied in natural plain prose (no JSON/brace payload), accept it directly!
                 if (
                     self.request.get("kind") == "chat"
+                    and not needs_plan
                     and data is None
                     and isinstance(raw, str)
                     and raw.strip()
@@ -267,6 +277,8 @@ class ConstraintEnforcer:
                                 "Extracted the object and normalized recoverable fields.")
                 operations, _, _ = self.inspect(candidate)
                 problem = self.unmet_request(operations) if self.strict else ""
+                if needs_plan and not any(op.op == "CREATE_TASK" for op in operations):
+                    problem = "Return the new plan as CREATE_TASK operations, one per task."
                 if self.strict and len(candidate.operations) != len(data["operations"]):
                     problem = "One or more requested operations could not be represented."
                 if self.strict and (problem or (not attempt and (repaired or not exact_json))):
@@ -285,11 +297,16 @@ class ConstraintEnforcer:
                 accepted = True
                 break
             except (AgentError, ValueError, RecursionError, OverflowError) as exc:
+                if isinstance(exc, AgentError) and self.request.get("kind") == "chat":
+                    raise
                 feedback = str(exc)
                 self.record("PROVIDER_ERROR" if isinstance(exc, AgentError) else "SCHEMA_REPAIR",
                             "warning", feedback, "Requested a corrected action plan." if self.strict
                             else "No usable raw proposal was returned.")
                 summary, operations = feedback, []
+        if not accepted and external_chat:
+            raise AgentError("The agent returned an unusable response. No tasks were added." if self.request.get("language") == "en"
+                             else "模型没有返回可用的结果，日历未改动。请重试或补充任务和时间。")
         if self.strict and not accepted:
             fallback = True
             corrected = reference_plan(self.context, self.request)

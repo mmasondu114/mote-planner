@@ -169,8 +169,8 @@ _T: dict[str, tuple[str, str]] = {
     "btn_tired_on": ("轻松模式中 · 点我重排", "Low Energy · Replan"),
     "btn_urgent": ("紧急插入", "Urgent Drop-in"),
     # Right Rail 2: Pinned ZipZipPipe AI-chans + DDL Radar
-    "rail2_avatars": ("形象快切 · {n}款", "Avatars · {n}"),
-    "rail2_auto_hint": ("点击自动切对应 API 额度", "Auto-routes to brand API"),
+    "rail2_avatars": ("已解锁形象 · {n}", "Avatars · {n}"),
+    "rail2_auto_hint": ("点击切换到对应的 Agent", "Select an agent"),
     "rail2_radar": ("近期 DDL 雷达", "Upcoming DDLs"),
     "rail2_radar_empty": ("暂无紧急 DDL\n按自己的节奏推进就行", "No urgent DDLs\nProceed at your own pace"),
     "rail2_agent_btn": ("切换接入 Agent", "Switch Agent"),
@@ -1436,10 +1436,10 @@ class TaskListPage(PaperCanvas):
         self._energy_mode = "normal"
         self._late_minutes = 45
         self._status_filter = "all"
-        self._persona_zh = "DeepSeek"
-        self._persona_en = "DeepSeek"
+        self._persona_zh = "Mote"
+        self._persona_en = "Mote"
         self._active_agent: dict | None = None
-        self._pinned_avatars: list[str] = [m["id"] for m in AVATAR_CATALOG]
+        self._pinned_avatars: list[str] = []
         self._screen_tier = "1k"
 
         self._week_start = "sunday"
@@ -1527,7 +1527,7 @@ class TaskListPage(PaperCanvas):
         self._render_companion_panel()
 
     def set_persona_name(self, call_zh: str, call_en: str) -> None:
-        self._persona_zh = str(call_zh or "DeepSeek")
+        self._persona_zh = str(call_zh or "Mote")
         self._persona_en = str(call_en or self._persona_zh)
         self._sync_status_buttons()
         self._render_companion_panel()
@@ -1556,13 +1556,7 @@ class TaskListPage(PaperCanvas):
         co = str(prefs.get("calendar_orientation") or "vertical")
         to = str(prefs.get("timetable_orientation") or "vertical")
         lp = str(prefs.get("layout_preset") or "balanced")
-        pinned = prefs.get("pinned_avatars")
-        if isinstance(pinned, list) and pinned:
-            valid_ids = {m["id"] for m in AVATAR_CATALOG}
-            filtered = [str(x) for x in pinned if str(x) in valid_ids]
-            self._pinned_avatars = filtered if filtered else [m["id"] for m in AVATAR_CATALOG]
-        else:
-            self._pinned_avatars = [m["id"] for m in AVATAR_CATALOG]
+        self._pinned_avatars = list(prefs.get("pinned_avatars") or [])
         new_lp = lp if lp in ("balanced", "compact", "companion_left", "focus_wide") else "balanced"
         need_rebuild = (co != self._cal_orient) or (new_lp != self._layout_preset)
         self._week_start = ws if ws in ("sunday", "monday") else "sunday"
@@ -2211,6 +2205,9 @@ class TaskListPage(PaperCanvas):
         self._pet_widget.set_mood(mood)
 
         aid, _ = active_avatar()
+        for widget in (self._pet_widget, self._switch_avatar_btn, self._lvl_badge, self._mood_badge,
+                       *self._pet_action_btns.values()):
+            widget.setVisible(aid != "none")
         self._pet_name_lbl.setText(avatar_display_name(aid, lang))
         self._switch_avatar_btn.setText(_t("change_avatar", lang))
         for expr_key, lbl_key, _tint in self._pet_expr_meta:
@@ -2221,6 +2218,8 @@ class TaskListPage(PaperCanvas):
 
         # Prefer server persona whisper (includes pat/completed reactions); fallback to local persona table
         whisper = pet.get("whisper_en") if lang == "en" else pet.get("whisper")
+        if aid == "none":
+            whisper = "Connect an agent to unlock an avatar." if lang == "en" else "在 Agent 中心接入后，形象会出现在这里。"
         self._whisper_lbl.setText(str(whisper or persona_whisper_text(aid, mood, lang)))
 
         lvl = int(pet.get("level") or 1)
@@ -2246,15 +2245,18 @@ class TaskListPage(PaperCanvas):
         cur_aid, _ = active_avatar()
 
         # 1. User-selected ZipZipPipe AI-chans shown on the front layer
-        pinned_set = set(self._pinned_avatars or [m["id"] for m in AVATAR_CATALOG])
+        pinned_set = set(self._pinned_avatars)
         visible_catalog = [m for m in AVATAR_CATALOG if m["id"] in pinned_set]
-        if not visible_catalog:
-            visible_catalog = [AVATAR_CATALOG[0]]
         tile_h = 62 if len(visible_catalog) <= 6 else 54
 
         self._rail2_av_title.setText(_t("rail2_avatars", lang, n=len(visible_catalog)))
         self._rail2_av_hint.setText(_t("rail2_auto_hint", lang))
         clear_layout(self._avatar_grid)
+        self._rail2_av_hint.setVisible(bool(visible_catalog))
+        if not visible_catalog:
+            connect = make_button("Connect an agent" if lang == "en" else "接入 Agent 解锁形象", "SecondaryButton")
+            connect.clicked.connect(self.open_agents_requested.emit)
+            self._avatar_grid.addWidget(connect, 0, 0, 1, 2)
         for idx, meta in enumerate(visible_catalog):
             tile = _QuickAvatarTile(
                 meta,
@@ -2274,8 +2276,7 @@ class TaskListPage(PaperCanvas):
         if ag_name:
             self._rail2_agent_lbl.set_full_text(f"● {ag_name}")
         else:
-            persona = self._persona_en if lang == "en" else self._persona_zh
-            self._rail2_agent_lbl.set_full_text(f"● {persona} · MACP")
+            self._rail2_agent_lbl.set_full_text("No agent connected" if lang == "en" else "未接入 Agent")
         self._rail2_agent_btn.setText(_t("rail2_agent_btn", lang))
 
     def _render_radar(self) -> None:

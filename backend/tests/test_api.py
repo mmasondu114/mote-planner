@@ -47,7 +47,8 @@ def test_bootstrap_seed_and_reset(client):
     assert data["preferences"]["week_start"] == "sunday"
     assert data["preferences"]["calendar_orientation"] == "vertical"
     assert data["preferences"]["timetable_orientation"] == "vertical"
-    assert data["preferences"]["avatar_id"] == "ai_deepseek"
+    assert data["preferences"]["avatar_id"] == "none"
+    assert data["preferences"]["pinned_avatars"] == []
     assert [a["id"] for a in data["agents"] if a["is_active"]] == ["agent_builtin"]
     restored = seeded_week(client)
     assert 4 <= len(restored["tasks"]) <= 5 and sum(t["locked"] for t in restored["tasks"]) == 1
@@ -243,7 +244,13 @@ def test_pet_interactions_and_energy(client):
     assert client.post("/api/pet/interact", json={"action": "unknown"}).status_code == 422
 
 
-def test_chat_and_custom_agent_lifecycle(client):
+async def connection_ok(agent, key):
+    from backend.app.schemas import ConnectionCheck
+    return ConnectionCheck(status="ok")
+
+
+def test_chat_and_custom_agent_lifecycle(client, monkeypatch):
+    monkeypatch.setattr("backend.app.main.check_connection", connection_ok)
     fresh(client)
     chat = post(client, "chat/send", {"content": "Hello!", "language": "en"})
     assert chat["proposal"] is None and chat["assistant_message"]["content"]
@@ -279,9 +286,91 @@ def test_discovery_separates_opening_an_app_from_connecting(client, monkeypatch)
         response = client.post("/api/agents/quick-connect", json={"tool_id": tool["tool_id"]})
         assert response.status_code == 409
     assert state(client)["preferences"]["active_agent_id"] == "agent_builtin"
+    monkeypatch.setattr(discovery, "_find_msix_aumid", lambda prefix: None)
+    assert client.get("/api/agents/discover").json() == {"tools": [], "models": {}}
     monkeypatch.setenv("DEEPSEEK_API_KEY", "test-only")
+    from backend.app.schemas import ConnectionCheck
+    async def refused(agent, key):
+        return ConnectionCheck(status="auth")
+    monkeypatch.setattr("backend.app.main.check_connection", refused)
+    before = state(client)
+    assert client.post("/api/agents/quick-connect", json={"tool_id": "deepseek"}).status_code == 409
+    assert client.post("/api/agents?connect=true", json={"provider":"openai_compatible", "name":"Test"}).status_code == 409
+    assert state(client)["agents"] == before["agents"] and state(client)["preferences"] == before["preferences"]
+    monkeypatch.setattr("backend.app.main.check_connection", connection_ok)
     connected = post(client, "agents/quick-connect", {"tool_id": "deepseek"})
+    assert connected["agent"]["last_check"]["status"] == "ok"
+    assert state(client)["preferences"]["pinned_avatars"] == ["ai_deepseek"]
     assert connected["agent"]["is_active"] and connected["agent"]["has_api_key"]
+
+
+def test_chat_adds_fixed_todos_atomically_and_preserves_occupied_time(client):
+    fresh(client)
+    first = post(client, "chat/send", {"content": "帮我安排明天上午9点到10点开例会"})
+    assert first["proposal"]["status"] == "applied"
+    saved = state(client)
+    event, = saved["tasks"]
+    assert (event["title"], event["status"]) == ("开例会", "todo")
+    assert datetime.fromisoformat(event["scheduled_start"]).hour == 9
+    assert datetime.fromisoformat(event["scheduled_end"]).hour == 10
+    conflict = post(client, "chat/send", {"content": "添加明天上午九点半打电话 15分钟", "input_mode": "voice"})
+    assert conflict["proposal"]["status"] == "applied" and "待安排" in conflict["assistant_message"]["content"]
+    current = state(client)
+    assert event in current["tasks"] and current["can_undo"]
+    call, = [t for t in current["tasks"] if t != event]
+    assert call["status"] == "todo" and not call["scheduled_start"] and call["source"] == "voice"
+    assert post(client, "schedule/undo")["tasks"] == [event]
+    assert post(client, "schedule/undo")["tasks"] == []
+
+
+def test_chat_plan_respects_the_day_and_skips_questions(client):
+    from backend.app.schemas import local_now
+    fresh(client)
+    tomorrow = local_now().date() + timedelta(days=1)
+    post(client, "chat/send", {"content": "添加明天看书30分钟；整理笔记20分钟"})
+    tasks = state(client)["tasks"]
+    assert len(tasks) == 2
+    assert all(datetime.fromisoformat(t["scheduled_start"]).date() == tomorrow for t in tasks)
+    for content in ("明天有什么安排？", "不要添加任务", "What is on my schedule?", "我有哪些待办？"):
+        assert post(client, "chat/send", {"content": content})["proposal"] is None
+    assert state(client)["tasks"] == tasks
+
+
+def test_local_chat_calls_provider_for_plans_and_surfaces_failure(client, monkeypatch, tmp_path):
+    from backend.app.agent_framework import adapters, discovery
+    fresh(client)
+    agy = tmp_path / "agy.exe"
+    agy.touch()
+    monkeypatch.delenv("MOTE_DISABLE_LOCAL_CLI", raising=False)
+    monkeypatch.setattr(discovery, "_find_cli", lambda name, *a, **kw: str(agy) if name == "agy" else None)
+    monkeypatch.setattr(discovery, "_discover_agy_models", lambda path: [{"id":"gemini-live"}])
+    assert client.get("/api/agents/models").json()["models"]["ai_gemini"] == ["gemini-live"]
+    calls = []
+    def generate(kind, path, model, prompt):
+        assert kind == "agy" and path == str(agy) and model == "gemini-live"
+        calls.append(prompt)
+        if prompt == "Please reply OK.":
+            return "OK"
+        if "学习计划" in prompt:
+            return ('{"assistant_message":"复习","pet_mood":"calm","pet_whisper":"好","operations":'
+                    '[{"op":"CREATE_TASK","title":"听写","estimated_minutes":20,"reason":"练习"}]}')
+        raise adapters.AgentError("CLI unavailable")
+    monkeypatch.setattr(adapters, "_run_local_cli_sync", generate)
+    post(client, "agents/quick-connect", {"tool_id": "gemini"})
+    added = post(client, "chat/send", {"content": "请制定一份学习计划"})
+    assert added["proposal"]["status"] == "applied"
+    before = state(client)
+    assert [t["title"] for t in before["tasks"]] == ["听写"]
+    assert len(calls) == 2
+    def offline(*args):
+        raise adapters.AgentError("CLI unavailable")
+    monkeypatch.setattr(adapters, "_run_local_cli_sync", offline)
+    failed = client.post("/api/chat/send", json={"content":"添加散步15分钟"})
+    assert failed.status_code == 502
+    changed = client.patch("/api/agents/agent_local_gemini?verify=true", json={"model_name":"retired-model"})
+    assert changed.status_code == 409
+    after = state(client)
+    assert all(after[k] == before[k] for k in ("tasks", "messages", "agents", "preferences"))
 
 
 def test_recent_chat_context_keeps_chronological_order(client):

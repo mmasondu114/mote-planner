@@ -181,7 +181,21 @@ def _spoken_number(match: re.Match) -> str:
     return "".join(str(digits.index(c)) for c in number)
 
 
-def parse_tasks(text: str, language: str | None = None, now: datetime | None = None) -> list[TaskDraft]:
+_DUE = re.compile(r"截止|之前|以前|[点时分\d]前|\b(?:due|by|before|ddl)\b", re.I)
+
+
+def chat_plan_start(text: str, now: datetime) -> datetime:
+    """A plan for tomorrow should not fill today's open blocks."""
+    days = {m[0] for m in _DAY.finditer(text)}
+    if len(days) == 1 and not _DUE.search(text):
+        day, _ = _deadline(days.pop(), now)
+        if day:
+            return max(now, day.replace(hour=0, minute=0, second=0, microsecond=0))
+    return now
+
+
+def parse_tasks(text: str, language: str | None = None, now: datetime | None = None,
+                *, chat: bool = False) -> list[TaskDraft]:
     now = now or local_now()
     text = unicodedata.normalize("NFKC", text)
     text = re.sub(r"(?<![零一二两三四五六七八九十])(?:[一二两三四五六七八九]?十[一二三四五六七八九]?|[零一二两三四五六七八九]+)"
@@ -207,6 +221,8 @@ def parse_tasks(text: str, language: str | None = None, now: datetime | None = N
     drafts = []
     for fragment in fragments:
         title, category, priority, deadline, minutes, energy, explicit_priority, fixed_start = _fields(fragment, now)
+        if chat and deadline and _CLOCK.search(fragment) and not _DUE.search(fragment):
+            fixed_start, deadline = deadline, None
         confidence = .66 + .12 * bool(deadline) + .12 * bool(minutes) + .05 * explicit_priority
         drafts.append(TaskDraft(
             title=title, category=category, priority=priority, deadline=deadline, fixed_start=fixed_start,

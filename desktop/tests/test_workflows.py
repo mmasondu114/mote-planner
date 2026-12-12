@@ -86,7 +86,7 @@ def test_background_work_does_not_hold_chat_busy(window):
         QApplication.processEvents()
 
 
-def test_bootstrap_respects_saved_agent_and_avatar(window, monkeypatch):
+def test_bootstrap_hides_unverified_legacy_avatars(window, monkeypatch):
     monkeypatch.setenv("MOTE_SKIP_WELCOME", "1")
     window._model_catalog = {"ai_gemini": []}
     calls = []
@@ -96,8 +96,9 @@ def test_bootstrap_respects_saved_agent_and_avatar(window, monkeypatch):
         "agents": [{"id": "agent_builtin", "name": "Mote", "is_active": True},
                    {"id": "agent_local_gemini", "name": "Gemini", "is_active": False}],
     })
-    assert window._active_agent()["id"] == "agent_builtin"
-    assert window._preferences["avatar_id"] == "ai_deepseek"
+    assert window._active_agent() is None
+    assert window._preferences["avatar_id"] == "none"
+    assert window._preferences["pinned_avatars"] == []
     assert not calls
 
 
@@ -115,6 +116,57 @@ def connected_window(window, monkeypatch):
         monkeypatch.setattr(window, "_run_api", lambda work, done, **kwargs: done(work()))
         window._apply_bootstrap_payload(window.api.bootstrap())
         yield window
+
+
+def test_agent_center_empty_then_one_avatar_per_connection(connected_window):
+    from desktop.ui.agent_drawer import AgentHubDialog
+    from desktop.ui.settings_dialog import SettingsDialog
+    window = connected_window
+    hub = AgentHubDialog(parent=window)
+    hub.set_agents(window._agents)
+    hub.set_discovered_tools([{"tool_id": "unknown", "detected": False}])
+    assert hub._discover_grid.itemAtPosition(0, 0).widget().text() == "空空如也"
+    assert not hub._cards
+    assert not SettingsDialog(preferences=window._preferences, parent=window)._avatar_cards
+    first = {"id": "agent_local_gemini", "name": "Gemini", "provider": "local_cli", "is_active": True,
+             "last_check": {"status": "ok", "checked_at": "2026-12-01T10:00:00+08:00"}}
+    second = {**first, "id": "agent_local_codex", "name": "ChatGPT / Codex", "is_active": False}
+    window._sync_agents([first], auto_switch_avatar=True)
+    assert window._preferences["pinned_avatars"] == ["ai_gemini"]
+    assert window._preferences["avatar_id"] == "ai_gemini"
+    window._sync_agents([first, second])
+    assert set(SettingsDialog(preferences=window._preferences, parent=window)._avatar_cards) == {"ai_gemini", "ai_chatgpt"}
+    hub.set_agents([first, second, {**second, "id": "agent_local_chatgpt"}])
+    assert len(hub._cards) == 2
+    window._sync_agents([])
+    assert not window._preferences["pinned_avatars"] and window._preferences["avatar_id"] == "none"
+
+
+def test_chat_optimistic_bubble_failure_and_calendar_refresh(connected_window, monkeypatch):
+    window = connected_window
+    page = window.chat_page
+    before = list(window._messages)
+    waiting = []
+    with monkeypatch.context() as scoped:
+        scoped.setattr(window, "_run_api", lambda work, done, **kw: waiting.append(kw))
+        page.input_bar.prefill_text("添加明天上午10点看牙")
+        page.input_bar._on_send()
+        assert not page._typing.isHidden() and page._messages[-1]["role"] == "user"
+        assert page._messages[-1]["content"] == "添加明天上午10点看牙"
+        assert page._list.indexOf(page._bubbles[-1]) < page._list.indexOf(page._typing)
+        waiting.pop()["on_error"]("Offline")
+        assert page._typing.isHidden() and page._messages == before
+        assert page.input_bar.text() == "添加明天上午10点看牙"
+    page.input_bar._on_send()
+    assert page._typing.isHidden() and len(page._messages) == len(before) + 2
+    assert window._can_undo and window._tasks[0]["scheduled_start"][11:16] == "10:00"
+    assert window._tasks[0]["title"] == "看牙"
+    card = page._bubbles[-1].proposal_card()
+    next(b for b in card.findChildren(QPushButton) if b.text() == "查看日历").click()
+    assert window.task_page.selected_date().isoformat() == window._tasks[0]["scheduled_start"][:10]
+    window._set_busy(True)
+    assert page._typing.isHidden()
+    window._set_busy(False)
 
 
 def test_quick_batch_and_onboarding_use_preview(connected_window):

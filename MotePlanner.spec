@@ -84,6 +84,7 @@ a = Analysis(
     binaries=[],
     datas=[
         ("assets/mote.ico", "assets"),
+        ("assets/mote.png", "assets"),
         ("assets/avatars/ai_deepseek.png", "assets/avatars"),
         ("assets/avatars/ai_claude.png", "assets/avatars"),
         ("assets/avatars/ai_chatgpt.png", "assets/avatars"),

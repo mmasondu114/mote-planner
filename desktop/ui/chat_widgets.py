@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 from .animations import install_motion
-from .pet_widget import DEFAULT_MODEL_CATALOG, MoteOrbAvatar, MotePetWidget, detect_agent_persona
+from .pet_widget import MoteOrbAvatar, MotePetWidget, detect_agent_persona
 from .task_widgets import UrgentDropInDialog
 from .theme import (
     COLORS,
@@ -257,6 +257,7 @@ class RoundedImage(QWidget):
 # Proposal diff card
 # ---------------------------------------------------------------------------
 class ProposalDiffCard(QFrame):
+    calendar_requested = Signal(str)
     apply_clicked = Signal(str)
     dismiss_clicked = Signal(str)
     replan_clicked = Signal(str, dict, bool)
@@ -325,11 +326,9 @@ class ProposalDiffCard(QFrame):
         head.addWidget(make_badge(_t(badge, lang), tone))
         self._root.addLayout(head)
 
-        summary = str(prop.get("summary") or "")
         if stale and not self._editing:
             self._root.addWidget(make_label(_t("stale_hint", lang), "Body", wrap=True))
-        elif summary and prop.get("compliance"):
-            self._root.addWidget(make_label(summary, "Body", wrap=True))
+
 
         diffs = prop.get("diffs") or []
         if diffs:
@@ -359,10 +358,17 @@ class ProposalDiffCard(QFrame):
             self._root.addWidget(make_label(_t("no_changes", lang), "Subtle"))
 
         compliance = prop.get("compliance")
-        if compliance:
+        if compliance and (status != "applied" or compliance.get("fallback_used")):
             self._root.addWidget(self._shield(compliance))
 
-        if status == "replaced":
+        if status in ("replaced", "undone"):
+            return
+        if status == "applied":
+            first = next((op["task_id"] for op in prop.get("operations", []) if op.get("scheduled_start")), None)
+            if first:
+                go = make_button("View on calendar" if lang == "en" else "查看日历", "SecondaryButton", icon="calendar")
+                go.clicked.connect(lambda: self.calendar_requested.emit(first))
+                self._root.addWidget(go, 0, Qt.AlignmentFlag.AlignRight)
             return
         actions = QHBoxLayout()
         actions.setSpacing(8)
@@ -381,16 +387,13 @@ class ProposalDiffCard(QFrame):
         dismiss = make_button(_t("dismissed_btn" if status == "dismissed" else "dismiss", lang), "GhostButton")
         dismiss.setEnabled(pending)
         dismiss.clicked.connect(lambda: self.dismiss_clicked.emit(self.proposal_id))
-        if status in ("applied", "undone"):
-            dismiss.hide()
         actions.addWidget(dismiss)
         if pending and compliance is None:
             replan = make_button(_t("replan", lang), "PrimaryButton" if stale else "SecondaryButton")
             replan.clicked.connect(lambda: self.replan_clicked.emit(self.proposal_id, {}, False))
             actions.addWidget(replan)
         if not stale and status != "dismissed":
-            apply_text = {"applied": "applied_btn", "undone": "undone_btn"}.get(status, "apply")
-            apply = make_button(_t(apply_text, lang), "PrimaryButton", icon="check", icon_size=14)
+            apply = make_button(_t("apply", lang), "PrimaryButton", icon="check", icon_size=14)
             apply.setEnabled(pending)
             apply.clicked.connect(lambda: self.apply_clicked.emit(self.proposal_id))
             actions.addWidget(apply)
@@ -740,6 +743,7 @@ class ProposalDiffCard(QFrame):
 # Chat bubble
 # ---------------------------------------------------------------------------
 class ChatBubbleWidget(QFrame):
+    calendar_requested = Signal(str)
     proposal_apply_clicked = Signal(str)
     proposal_dismiss_clicked = Signal(str)
     proposal_replan_clicked = Signal(str, dict, bool)
@@ -837,6 +841,7 @@ class ChatBubbleWidget(QFrame):
         bl.setSpacing(10)
         if content:
             label = QLabel(content)
+            label.setTextFormat(Qt.TextFormat.PlainText)
             label.setWordWrap(True)
             label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             label.setStyleSheet(f"font-size: 14px; color: {COLORS['ink']}; line-height: 140%;")
@@ -860,6 +865,7 @@ class ChatBubbleWidget(QFrame):
             bl.addLayout(row)
         if isinstance(proposal, dict) and proposal:
             card = ProposalDiffCard(proposal, lang, edits=edits)
+            card.calendar_requested.connect(self.calendar_requested)
             card.apply_clicked.connect(self.proposal_apply_clicked)
             card.dismiss_clicked.connect(self.proposal_dismiss_clicked)
             card.replan_clicked.connect(self.proposal_replan_clicked)
@@ -1251,13 +1257,13 @@ class MultimodalInputBar(QFrame):
         text = self._edit.toPlainText().strip()
         if self._attachment is not None:
             name, raw = self._attachment
-            self.image_attached.emit(name, raw, text)
             self._edit.clear()
             self.clear_attachment()
+            self.image_attached.emit(name, raw, text)
             return
         if text:
-            self.send_text.emit(text)
             self._edit.clear()
+            self.send_text.emit(text)
 
     def _on_mic(self) -> None:
         new_state = not self._recording
@@ -1339,6 +1345,7 @@ class MultimodalInputBar(QFrame):
 # Chat page
 # ---------------------------------------------------------------------------
 class AIChatPage(QWidget):
+    calendar_requested = Signal(str)
     send_text = Signal(str)
     voice_record_toggled = Signal(bool)
     voice_sample_requested = Signal()
@@ -1361,10 +1368,9 @@ class AIChatPage(QWidget):
         self._bubbles: list[ChatBubbleWidget] = []
         self._pet: dict = {}
         self._agent: dict | None = None
-        self._model_catalog: dict[str, list[str]] = {k: list(v) for k, v in DEFAULT_MODEL_CATALOG.items()}
-        self._persona_zh = "DeepSeek"
-        self._persona_en = "DeepSeek"
-        self._impersonated_by = ""
+        self._model_catalog: dict[str, list[str]] = {}
+        self._persona_zh = "Mote"
+        self._persona_en = "Mote"
         self._busy = False
 
         root = QVBoxLayout(self)
@@ -1533,10 +1539,9 @@ class AIChatPage(QWidget):
         self._model_catalog = {str(k): list(v) for k, v in (catalog or {}).items()}
         self._update_agent()
 
-    def set_persona_name(self, call_zh: str, call_en: str, impersonated_by: str = "") -> None:
-        self._persona_zh = str(call_zh or "DeepSeek")
+    def set_persona_name(self, call_zh: str, call_en: str) -> None:
+        self._persona_zh = str(call_zh or "Mote")
         self._persona_en = str(call_en or self._persona_zh)
-        self._impersonated_by = str(impersonated_by or "").strip()
         self._retranslate()
 
     def scroll_to_bottom(self) -> None:
@@ -1569,10 +1574,14 @@ class AIChatPage(QWidget):
             if card:
                 card.setEnabled(not busy)
         self.input_bar.set_busy(self._busy)
-        self._typing.setVisible(self._busy)
         self._clear_btn.setEnabled(not self._busy)
         self.pet.set_mood("thinking" if self._busy else (self._pet.get("mood") or "calm"))
         if self._busy:
+            scroll_to_bottom_later(self._scroll)
+
+    def set_replying(self, replying: bool) -> None:
+        self._typing.setVisible(replying)
+        if replying:
             scroll_to_bottom_later(self._scroll)
 
     def prefill_text(self, text: str) -> None:
@@ -1587,6 +1596,7 @@ class AIChatPage(QWidget):
 
     def _make_bubble(self, m: dict) -> ChatBubbleWidget:
         b = ChatBubbleWidget(m, self._lang)
+        b.calendar_requested.connect(self.calendar_requested)
         b.proposal_apply_clicked.connect(self.proposal_apply_clicked)
         b.proposal_dismiss_clicked.connect(self.proposal_dismiss_clicked)
         b.proposal_replan_clicked.connect(self.proposal_replan_clicked)
@@ -1629,11 +1639,7 @@ class AIChatPage(QWidget):
         lang = self._lang
         name = self._persona_en if lang == "en" else self._persona_zh
         base_title = f"{name} Assistant" if lang == "en" else f"{name} 助手"
-        if self._impersonated_by:
-            suffix = f" (roleplayed by {self._impersonated_by})" if lang == "en" else f" (由{self._impersonated_by}假扮)"
-            self._title.setText(base_title + suffix)
-        else:
-            self._title.setText(base_title)
+        self._title.setText(base_title)
         self._clear_btn.setToolTip(_t("clear", lang))
         self._typing_label.setText(_t("thinking", lang))
         self._empty_title.setText(_t("empty_title", lang))
@@ -1656,7 +1662,6 @@ class AIChatPage(QWidget):
         aid = str(self._agent.get("id") or "")
         model = self._model_combo.currentText().strip()
         if aid and model and model != str(self._agent.get("model_name") or "").strip():
-            self._agent["model_name"] = model
             self.model_changed.emit(aid, model)
 
     def _update_agent(self) -> None:
@@ -1679,7 +1684,7 @@ class AIChatPage(QWidget):
         if is_custom:
             brand_aid, _, _ = detect_agent_persona(agent, fallback_avatar_id=None)
             cur_model = str(agent.get("model_name") or "").strip()
-            choices = list(self._model_catalog.get(brand_aid or "", []))
+            choices = list(self._model_catalog.get(brand_aid or "", [])) if agent.get("provider") == "local_cli" else []
             if cur_model and cur_model not in choices:
                 choices.insert(0, cur_model)
             self._model_combo.blockSignals(True)

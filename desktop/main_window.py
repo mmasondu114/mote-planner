@@ -36,7 +36,7 @@ from desktop.ui import (
     set_active_click_intensity,
 )
 from desktop.ui.animations import AnimatedStackedWidget, ClickSparkleOverlay, install_motion
-from desktop.ui.pet_widget import avatar_call_name, detect_agent_persona, persona_whisper_text
+from desktop.ui.pet_widget import detect_agent_persona, is_connected, persona_whisper_text
 from desktop.ui.theme import make_badge, make_button, make_label, set_badge
 from desktop.voice_helper import SAMPLE_VOICE_TRANSCRIPTS, VoiceDictationWorker
 
@@ -114,9 +114,9 @@ class MoteMainWindow(QMainWindow):
         self._model_catalog: dict[str, list[str]] = {}
         self._protocol_spec: dict[str, Any] = {}
         self._can_undo = False
-        self._persona_zh = "DeepSeek"
-        self._persona_en = "DeepSeek"
-        self._manual_persona_override: str | None = None
+        self._persona_zh = "Mote"
+        self._persona_en = "Mote"
+        self._pending_chat: dict | None = None
         self._welcome_shown = False
 
         self._workers: list[ApiWorker] = []
@@ -338,6 +338,7 @@ class MoteMainWindow(QMainWindow):
         self.chat_page.proposal_dismiss_clicked.connect(self._on_proposal_dismiss)
         self.chat_page.proposal_replan_clicked.connect(self._on_proposal_replan)
         self.chat_page.open_agents_requested.connect(self.open_agent_hub)
+        self.chat_page.calendar_requested.connect(self._open_chat_task)
         self.chat_page.model_changed.connect(self._on_agent_model_change)
         self.chat_page.clear_chat_requested.connect(self._on_clear_chat)
 
@@ -382,6 +383,8 @@ class MoteMainWindow(QMainWindow):
                 self._sync_pet(self._pet)
             if on_error:
                 on_error(msg)
+            elif self._agent_dlg and self._agent_dlg.isVisible():
+                self._agent_dlg.show_notice(msg)
             else:
                 self.show_toast(msg, tone="danger")
 
@@ -458,195 +461,53 @@ class MoteMainWindow(QMainWindow):
         self._update_agent_badge()
 
     def _active_agent(self) -> dict[str, Any] | None:
-        for ag in self._agents:
-            if ag.get("is_active"):
-                return ag
-        return self._agents[0] if self._agents else None
+        return next((a for a in self._agents if a.get("is_active") and is_connected(a)), None)
 
     def _update_agent_badge(self) -> None:
         active = self._active_agent()
         base = _tr("agents", self._lang)
-        if active:
-            short = str(active.get("name") or base)
-            if len(short) > 12:
-                short = short[:11] + "…"
-            self._agents_btn.setText(f"{base}: {short}")
-            self.chat_page.set_active_agent(active)
-            self.task_page.set_active_agent(active)
-        else:
-            self._agents_btn.setText(base)
-            self.task_page.set_active_agent(None)
-
-    def _connected_real_agents(self) -> list[dict[str, Any]]:
-        """All user-connected external or local agents (excluding the 2 built-in demo agents)."""
-        return [ag for ag in self._agents if ag.get("id") not in ("agent_builtin", "agent_noisy")]
+        self._agents_btn.setText(f"{base} · {active['name']}" if active else base)
+        self.chat_page.set_active_agent(active)
+        self.task_page.set_active_agent(active)
 
     def _find_connected_agent_for_avatar(self, avatar_id: str) -> dict[str, Any] | None:
-        """Strictly find the connected agent belonging to ``avatar_id`` (preferring active / real API key)."""
-        aid = str(avatar_id or "")
-        candidates: list[dict[str, Any]] = []
-        for ag in self._connected_real_agents():
-            matched_aid, _, _ = detect_agent_persona(ag, fallback_avatar_id=None)
-            if matched_aid == aid:
-                candidates.append(ag)
-        if not candidates:
-            return None
-
-        def _rank(a: dict[str, Any]) -> tuple:
-            is_real_api = a.get("provider") in ("openai_compatible", "anthropic_compatible", "webhook_macp")
-            return (
-                bool(a.get("is_active")),
-                is_real_api and bool(a.get("has_api_key")),
-                is_real_api,
-                bool(a.get("has_api_key")),
-            )
-
-        candidates.sort(key=_rank, reverse=True)
-        return candidates[0]
-
-    def _active_model_display_name(self, agent: dict[str, Any] | None) -> str:
-        """Human-readable model name for '(由xxx假扮)' when an unconnected AI-chan is selected."""
-        if not agent or agent.get("id") == "agent_builtin":
-            return "Mote Built-in" if self._lang == "en" else "Mote内置模型"
-        if agent.get("id") == "agent_noisy":
-            return "Demo Model" if self._lang == "en" else "演示模型"
-        mn = str(agent.get("model_name") or "").strip()
-        friendly = {
-            "codex-local": "Codex",
-            "chatgpt-local": "ChatGPT",
-            "claude-local": "Claude Code",
-            "claude-code-cli": "Claude Code",
-            "gemini-local": "Gemini",
-        }.get(mn.lower())
-        if friendly:
-            return friendly
-        if mn and mn not in ("reference-v1", "noisy-demo-v1"):
-            return mn
-        return str(agent.get("name") or "Agent").strip()
-
-    def _impersonated_by_label(self, avatar_id: str) -> str:
-        """Empty string when ``avatar_id`` genuinely uses its own connected API; otherwise last selected model name."""
-        active = self._active_agent()
-        is_real = bool(active and active.get("id") not in ("agent_builtin", "agent_noisy"))
-        active_brand_aid, _, _ = detect_agent_persona(active, fallback_avatar_id=None)
-        if is_real and active_brand_aid == avatar_id:
-            return ""
-        return self._active_model_display_name(active)
-
-    def _route_agent_for_avatar(self, avatar_id: str, *, show_notice: bool = False) -> dict[str, Any] | None:
-        """Strictly route API & quota to the connected agent matching ``avatar_id`` when available."""
-        matching = self._find_connected_agent_for_avatar(avatar_id)
-        if not matching:
-            return None
-        was_active = bool(matching.get("is_active"))
-        target_id = str(matching["id"])
-        for ag in self._agents:
-            ag["is_active"] = (ag.get("id") == target_id)
-        if self._agent_dlg:
-            self._agent_dlg.set_agents(self._agents)
-        self._update_agent_badge()
-        if not was_active:
-            self._run_api(
-                lambda aid=target_id: self.api.activate_agent(aid),
-                lambda res: self._on_silent_agent_synced(res.get("agents") or []),
-                set_busy=False,
-            )
-            if show_notice:
-                nm = str(matching.get("name") or matching.get("model_name") or target_id)
-                self.show_toast(
-                    f"Switched API to {nm}" if self._lang == "en" else f"已同步切换至 {nm} 接口",
-                    duration_ms=2800,
-                )
-        return matching
-
-    def _on_silent_agent_synced(self, agents: list[dict[str, Any]]) -> None:
-        if agents:
-            self._agents = list(agents)
-            if self._agent_dlg:
-                self._agent_dlg.set_agents(self._agents)
-            self._update_agent_badge()
-            self._sync_persona_from_agent(auto_switch_avatar=False)
+        return next((a for a in self._agents if is_connected(a)
+                     and detect_agent_persona(a)[0] == avatar_id), None)
 
     def _sync_persona_from_agent(self, *, auto_switch_avatar: bool = False) -> None:
-        """Keep AI-chan avatar, '一键告诉 XXX', and '(由xxx假扮)' strictly in sync with connected APIs."""
         active = self._active_agent()
-        cur_aid = str(self._preferences.get("avatar_id") or "ai_deepseek")
-
-        if self._manual_persona_override and not auto_switch_avatar:
-            aid = self._manual_persona_override
-            call_zh = avatar_call_name(aid, "zh")
-            call_en = avatar_call_name(aid, "en")
-            self._persona_zh, self._persona_en = call_zh, call_en
-            imp = self._impersonated_by_label(aid)
-            self.task_page.set_persona_name(call_zh, call_en)
-            self.chat_page.set_persona_name(call_zh, call_en, impersonated_by=imp)
-            return
-
-        matched_aid, call_zh, call_en = detect_agent_persona(active, fallback_avatar_id=cur_aid)
-
-        if auto_switch_avatar and matched_aid and matched_aid != cur_aid:
-            self._preferences["avatar_id"] = matched_aid
-            self._preferences["custom_avatar_path"] = None
-            set_active_avatar(matched_aid, None, style=self._preferences.get("avatar_style"))
-            mood = str((self._pet or {}).get("mood") or "calm")
-            if self._pet is not None:
-                self._pet["whisper"] = persona_whisper_text(matched_aid, mood, "zh")
-                self._pet["whisper_en"] = persona_whisper_text(matched_aid, mood, "en")
-                self._sync_pet(self._pet)
-            self._persona_zh, self._persona_en = call_zh, call_en
-            imp = self._impersonated_by_label(matched_aid)
-            self.task_page.set_persona_name(call_zh, call_en)
-            self.chat_page.set_persona_name(call_zh, call_en, impersonated_by=imp)
+        prefs = self._preferences
+        unlocked = list(dict.fromkeys(aid for ag in self._agents if is_connected(ag)
+                                      if (aid := detect_agent_persona(ag)[0])))
+        pins = [aid for aid in (prefs.get("pinned_avatars") or []) if aid in unlocked]
+        matched, zh, en = detect_agent_persona(active)
+        if matched and auto_switch_avatar and matched not in pins:
+            pins.append(matched)
+        use_custom = active and prefs.get("avatar_id") == "custom" and not auto_switch_avatar
+        avatar = "custom" if use_custom else matched or "none"
+        prefs.update(avatar_id=avatar, unlocked_avatars=unlocked, pinned_avatars=pins or unlocked)
+        if not use_custom:
+            prefs["custom_avatar_path"] = None
+        set_active_avatar(avatar, prefs.get("custom_avatar_path"), style=prefs.get("avatar_style"))
+        self._mini_pet.setVisible(avatar != "none")
+        self.chat_page.pet.setVisible(avatar != "none")
+        self.chat_page.hero_pet.setVisible(avatar != "none")
+        self._persona_zh, self._persona_en = zh, en
+        self.task_page.set_persona_name(zh, en)
+        self.chat_page.set_persona_name(zh, en)
+        self.task_page.set_preferences(prefs)
+        if auto_switch_avatar and active:
             self.task_page.trigger_avatar_switch_anim()
             self._mini_pet.trigger_bounce()
-            self._run_api(
-                lambda aid=matched_aid: self.api.update_preferences(
-                    {"avatar_id": aid, "custom_avatar_path": None}
-                ),
-                lambda res: self._preferences.update(res.get("preferences") or {}),
-                set_busy=False,
-            )
-            return
-
-        # Display the currently selected avatar's call name, with '(由xxx假扮)' if its brand isn't active
-        shown_aid = cur_aid
-        shown_zh = avatar_call_name(shown_aid, "zh")
-        shown_en = avatar_call_name(shown_aid, "en")
-        self._persona_zh, self._persona_en = shown_zh, shown_en
-        imp = self._impersonated_by_label(shown_aid)
-        self.task_page.set_persona_name(shown_zh, shown_en)
-        self.chat_page.set_persona_name(shown_zh, shown_en, impersonated_by=imp)
+            if self._pet:
+                mood = self._pet.get("mood") or "calm"
+                self._sync_pet({**self._pet, "whisper": persona_whisper_text(avatar, mood, "zh"),
+                                "whisper_en": persona_whisper_text(avatar, mood, "en")})
 
     def _on_quick_avatar_select(self, avatar_id: str) -> None:
-        """Clicking any ZipZipPipe AI-chan switches avatar AND strictly routes to that brand's connected API."""
-        self._manual_persona_override = avatar_id
-        self._preferences["avatar_id"] = avatar_id
-        self._preferences["custom_avatar_path"] = None
-        set_active_avatar(avatar_id, None, style=self._preferences.get("avatar_style"))
-
-        # Strictly switch active backend Agent to this brand's connected API/quota if available!
-        self._route_agent_for_avatar(avatar_id, show_notice=True)
-
-        call_zh = avatar_call_name(avatar_id, "zh")
-        call_en = avatar_call_name(avatar_id, "en")
-        self._persona_zh, self._persona_en = call_zh, call_en
-        imp = self._impersonated_by_label(avatar_id)
-        mood = str((self._pet or {}).get("mood") or "calm")
-        if self._pet is not None:
-            self._pet["whisper"] = persona_whisper_text(avatar_id, mood, "zh")
-            self._pet["whisper_en"] = persona_whisper_text(avatar_id, mood, "en")
-            self._sync_pet(self._pet)
-        self.task_page.set_persona_name(call_zh, call_en)
-        self.chat_page.set_persona_name(call_zh, call_en, impersonated_by=imp)
-        self.task_page.trigger_avatar_switch_anim()
-        self._mini_pet.trigger_bounce()
-        self._run_api(
-            lambda aid=avatar_id: self.api.update_preferences(
-                {"avatar_id": aid, "custom_avatar_path": None}
-            ),
-            lambda res: self._preferences.update(res.get("preferences") or {}),
-            set_busy=False,
-        )
+        target = self._find_connected_agent_for_avatar(avatar_id)
+        if target:
+            self._on_agent_activate(target["id"])
 
     # ------------------------------------------------------------------ State Sync
     def _apply_bootstrap_payload(self, data: dict[str, Any]) -> None:
@@ -657,28 +518,19 @@ class MoteMainWindow(QMainWindow):
         self._agents = list(data.get("agents") or [])
         self._can_undo = bool(data.get("can_undo", False))
 
-        saved_aid = str(self._preferences.get("avatar_id") or "ai_deepseek")
-
-        # Sync global 2D AI-chan avatar, style (standard/chibi) & click particle effect everywhere
-        set_active_avatar(
-            saved_aid,
-            self._preferences.get("custom_avatar_path"),
-            style=self._preferences.get("avatar_style") or "standard",
-        )
+        self._sync_persona_from_agent()
         set_active_click_effect(self._preferences.get("click_effect") or "sparkle")
         set_active_click_intensity(self._preferences.get("click_effect_intensity") or "medium")
 
         self._undo_btn.setEnabled(self._can_undo)
         self.task_page.set_energy_mode(str(self._preferences.get("energy_mode") or "normal"))
-        self.task_page.set_preferences(self._preferences)
         self.task_page.set_tasks(self._tasks)
         self._sync_pet(self._pet)
-        self.chat_page.set_messages(self._messages)
+        self.chat_page.set_messages(self._messages + ([self._pending_chat] if self._pending_chat else []))
         if self._agent_dlg:
             self._agent_dlg.set_agents(self._agents)
         self._apply_nav_texts()
-        self._sync_persona_from_agent(auto_switch_avatar=False)
-        if not self._model_catalog:
+        if not self._model_catalog and self._active_agent():
             self._run_api(self.api.get_agent_models, self._on_model_catalog_loaded, set_busy=False)
 
         # Ultra-minimal 3-second preference picker on very first launch only
@@ -691,8 +543,7 @@ class MoteMainWindow(QMainWindow):
             QTimer.singleShot(180, self._open_quick_welcome)
 
     def _open_quick_welcome(self) -> None:
-        cur_aid = str(self._preferences.get("avatar_id") or "ai_deepseek")
-        dlg = QuickWelcomeDialog(lang=self._lang, initial_avatar_id=cur_aid, parent=self)
+        dlg = QuickWelcomeDialog(lang=self._lang, parent=self)
         dlg.completed.connect(self._on_quick_welcome_done)
         dlg.exec()
 
@@ -706,13 +557,7 @@ class MoteMainWindow(QMainWindow):
         def _done(res: dict[str, Any]) -> None:
             prefs = res.get("preferences") or {}
             self._preferences = prefs
-            aid = str(prefs.get("avatar_id") or "ai_deepseek")
-            if "avatar_id" in patch:
-                self._manual_persona_override = aid
-                self._route_agent_for_avatar(aid, show_notice=False)
-            set_active_avatar(aid, prefs.get("custom_avatar_path"), style=prefs.get("avatar_style") or "standard")
-            self.task_page.set_preferences(prefs)
-            self._sync_persona_from_agent(auto_switch_avatar=False)
+            self._sync_persona_from_agent()
             if res.get("pet"):
                 self._sync_pet(res["pet"])
             self.task_page.trigger_avatar_switch_anim()
@@ -756,24 +601,21 @@ class MoteMainWindow(QMainWindow):
         dlg.exec()
 
     def _on_settings_saved(self, patch: dict[str, Any]) -> None:
+        target = self._find_connected_agent_for_avatar(patch.get("avatar_id", ""))
+        if target:
+            patch["active_agent_id"] = target["id"]
         def _done(res: dict[str, Any]) -> None:
             prefs = res.get("preferences") or {}
             rhythm = ("daily_focus_minutes", "preferred_window", "max_block_minutes", "break_minutes", "energy_mode")
             rhythm_changed = any(self._preferences.get(k) != prefs.get(k) for k in rhythm)
             self._preferences = prefs
-            aid = str(prefs.get("avatar_id") or "ai_deepseek")
-            if "avatar_id" in patch:
-                self._manual_persona_override = aid
-                self._route_agent_for_avatar(aid, show_notice=False)
-            set_active_avatar(
-                aid,
-                prefs.get("custom_avatar_path"),
-                style=prefs.get("avatar_style") or "standard",
-            )
+            if target:
+                for agent in self._agents:
+                    agent["is_active"] = agent["id"] == target["id"]
+                self._update_agent_badge()
             set_active_click_effect(prefs.get("click_effect") or "sparkle")
             set_active_click_intensity(prefs.get("click_effect_intensity") or "medium")
-            self.task_page.set_preferences(prefs)
-            self._sync_persona_from_agent(auto_switch_avatar=False)
+            self._sync_persona_from_agent()
             if res.get("pet"):
                 self._sync_pet(res["pet"])
             self.task_page.trigger_avatar_switch_anim()
@@ -787,7 +629,7 @@ class MoteMainWindow(QMainWindow):
         self._preferences["timetable_orientation"] = orient
         self._run_api(
             lambda: self.api.update_preferences({"timetable_orientation": orient}),
-            lambda res: self._preferences.update(res.get("preferences") or {}),
+            lambda _res: None,
             set_busy=False,
         )
 
@@ -1101,21 +943,54 @@ class MoteMainWindow(QMainWindow):
         self._run_api(self.api.undo_schedule, _done)
 
     # ------------------------------------------------------------------ Page 2: Multimodal AI Chat
-    def _on_chat_send(self, text: str) -> None:
-        def _done(res: dict[str, Any]) -> None:
-            for key in ("user_message", "assistant_message"):
-                if res.get(key):
-                    self._messages.append(res[key])
-            self.chat_page.set_messages(self._messages)
-            if res.get("pet"):
-                self._sync_pet(res["pet"])
-            self._apply_nav_texts()
+    def _open_chat_task(self, task_id: str) -> None:
+        task = next((t for t in self._tasks if t["id"] == task_id), None)
+        if task and task.get("scheduled_start"):
+            self.task_page.select_date(datetime.fromisoformat(task["scheduled_start"]).astimezone().date())
+        self.switch_page(0)
 
-        self._run_api(
-            lambda: self.api.send_chat(text, input_mode="text", language=self._lang),
-            _done,
-            thinking_pet=True,
-        )
+    def _on_chat_send(self, text: str) -> None:
+        self._send_chat_message(text, "text")
+
+    def _send_chat_message(self, text: str, mode: str, attachment: tuple[str, bytes] | None = None) -> None:
+        if self._pending_chat:
+            return
+        agent_id = (self._active_agent() or {}).get("id", "agent_builtin")
+        self._pending_chat = {"id": "sending", "role": "user", "input_mode": mode, "content": text,
+                              "attachment_preview": attachment[0] if attachment else None,
+                              "created_at": datetime.now().astimezone().isoformat()}
+        self.chat_page.set_messages([*self._messages, self._pending_chat])
+        self.chat_page.set_replying(True)
+
+        def send():
+            if attachment:
+                return self.api.intake_image(*attachment, hint=text, language=self._lang,
+                                             agent_id=agent_id, from_chat=True)
+            return self.api.send_chat(text, input_mode=mode, language=self._lang, agent_id=agent_id)
+
+        def sent(result):
+            self._pending_chat = None
+            self.chat_page.set_replying(False)
+            if result.get("user_message"):
+                self._messages.extend([result["user_message"], result["assistant_message"]])
+                self.chat_page.set_messages(self._messages)
+                self._sync_pet(result["pet"])
+                self._apply_nav_texts()
+            if attachment or (result.get("proposal") or {}).get("status") == "applied":
+                self._refresh_all_state()
+
+        def failed(message):
+            self._pending_chat = None
+            self.chat_page.set_replying(False)
+            self.chat_page.set_messages(self._messages)
+            bar = self.chat_page.input_bar
+            if text:
+                bar.prefill_text((text + "\n" + bar.text()).strip())
+            if attachment:
+                bar.attach_image(*attachment)
+            self.show_toast(message, tone="danger")
+
+        self._run_api(send, sent, on_error=failed, thinking_pet=True)
 
     def _on_voice_toggled(self, recording: bool) -> None:
         if not recording:
@@ -1153,18 +1028,10 @@ class MoteMainWindow(QMainWindow):
         self._submit_voice_transcript(SAMPLE_VOICE_TRANSCRIPTS[self._lang], 4.5)
 
     def _submit_voice_transcript(self, transcript: str, duration_sec: float) -> None:
-        self._run_api(
-            lambda: self.api.intake_voice(transcript, duration_sec=duration_sec, language=self._lang, auto_propose=True),
-            lambda _res: self._refresh_all_state(),
-            thinking_pet=True,
-        )
+        self._send_chat_message(transcript, "voice")
 
     def _on_chat_image(self, filename: str, raw_bytes: bytes, hint: str) -> None:
-        self._run_api(
-            lambda: self.api.intake_image(filename, raw_bytes, hint=hint, language=self._lang, auto_propose=True),
-            lambda _res: self._refresh_all_state(),
-            thinking_pet=True,
-        )
+        self._send_chat_message(hint, "image", (filename, raw_bytes))
 
     def _confirm_removal(self, action: str, detail: str) -> bool:
         box = QMessageBox(self)
@@ -1247,7 +1114,8 @@ class MoteMainWindow(QMainWindow):
         if self._model_catalog:
             dlg.set_model_catalog(self._model_catalog)
         dlg.set_agents(self._agents)
-        self._run_api(self.api.discover_agents, self._on_agents_discovered, set_busy=False)
+        self._run_api(self.api.discover_agents, self._on_agents_discovered, set_busy=False,
+                      on_error=lambda msg: (dlg.set_discovered_tools([]), dlg.show_notice(msg)))
         if self._protocol_spec:
             dlg.set_protocol_spec(self._protocol_spec)
         else:
@@ -1270,16 +1138,13 @@ class MoteMainWindow(QMainWindow):
 
     def _on_model_catalog_loaded(self, data: dict[str, Any]) -> None:
         models = dict(data.get("models") or {})
-        if not models:
-            return
         self._model_catalog = models
         self.chat_page.set_model_catalog(models)
         if self._agent_dlg:
             self._agent_dlg.set_model_catalog(models)
 
     def _on_agents_discovered(self, data: dict[str, Any]) -> None:
-        if data.get("models"):
-            self._on_model_catalog_loaded(data)
+        self._on_model_catalog_loaded(data)
         if self._agent_dlg:
             self._agent_dlg.set_discovered_tools(list(data.get("tools") or []))
 
@@ -1294,19 +1159,33 @@ class MoteMainWindow(QMainWindow):
                 duration_ms=2800,
             )
 
-        self._run_api(lambda: self.api.update_agent(agent_id, {"model_name": clean}), _done, set_busy=False)
+        def failed(message):
+            self._update_agent_badge()
+            if self._agent_dlg:
+                self._agent_dlg.set_agents(self._agents)
+                self._agent_dlg.show_notice(message)
+            else:
+                self.show_toast(message, tone="danger")
+
+        self._run_api(lambda: self.api.update_agent(agent_id, {"model_name": clean}), _done, on_error=failed)
 
     def _on_agent_config_saved(self, updated: dict) -> None:
         self._sync_agents([updated if agent["id"] == updated["id"] else agent for agent in self._agents])
+        if self._agent_dlg and not is_connected(updated):
+            self._agent_dlg.show_notice("Connection failed. Reconnect to retry." if self._lang == "en"
+                                        else "连接测试未通过，请重新接入。")
 
     def _on_agent_quick_connect(self, tool_id: str) -> None:
         def _done(res: dict[str, Any]) -> None:
-            self._manual_persona_override = None
             self._sync_agents(res.get("agents") or [], auto_switch_avatar=True)
+            if self._agent_dlg:
+                self._agent_dlg.connected()
             ag = res.get("agent") or self._active_agent()
             if ag:
                 self.show_toast(_tr("toast_agent_active", self._lang, name=ag.get("name", tool_id)))
 
+        if self._agent_dlg:
+            self._agent_dlg.show_notice("Testing connection…" if self._lang == "en" else "正在发送测试消息，等待模型回复…")
         self._run_api(lambda: self.api.quick_connect_agent(tool_id), _done)
 
     def _on_agent_launch(self, tool_id: str) -> None:
@@ -1326,7 +1205,6 @@ class MoteMainWindow(QMainWindow):
 
     def _on_agent_activate(self, agent_id: str) -> None:
         def _done(res: dict[str, Any]) -> None:
-            self._manual_persona_override = None
             self._sync_agents(res.get("agents") or [], auto_switch_avatar=True)
             active = self._active_agent()
             if active:
@@ -1361,18 +1239,11 @@ class MoteMainWindow(QMainWindow):
 
     def _on_agent_create(self, payload: dict[str, Any]) -> None:
         def _done(created: dict[str, Any]) -> None:
-            def _after_list(r: dict[str, Any]) -> None:
-                agents = r.get("agents") or []
-                self._agents = list(agents)
-                connected = self._connected_real_agents()
-                # If this is the ONLY connected agent, activate it and switch avatar to its brand immediately!
-                if len(connected) == 1 and created.get("id"):
-                    self._on_agent_activate(str(created["id"]))
-                else:
-                    self._sync_agents(agents)
-
-            self._run_api(self.api.list_agents, _after_list, set_busy=False)
-            self.show_toast(_tr("toast_agent_added", self._lang, name=created.get("name", "")))
+            others = [{**a, "is_active": False} for a in self._agents]
+            self._sync_agents([*others, created], auto_switch_avatar=True)
+            if self._agent_dlg:
+                self._agent_dlg.connected()
+            self.show_toast(_tr("toast_agent_added", self._lang, name=created["name"]))
 
         self._run_api(lambda: self.api.create_agent(payload), _done)
 

@@ -21,9 +21,9 @@ Mote Planner is an interactive scheduling and deadline-management desktop applic
   - **Right Rail 2**: User-customizable front-layer **ZipZipPipe AI-chan** quick-switch wall (pick which characters appear in Settings), **Upcoming DDL Radar**, and active Agent quick-switcher.
   - **4 Workspace Layout Presets**: Switch freely in Settings between **`经典四栏` (`balanced`)**, **`三栏精简` (`compact`)**, **`AI 娘在左侧` (`companion_left`)**, and **`顶栏周历宽屏` (`focus_wide`)**.
   - **Full Tactile Motion & Selectable Click Particles**: 60fps hover-lift + click squish-rebound (`HoverPressMotion`), **6 click particle styles × 3 intensity levels (`少 / 中 / 多`)** in Settings with instant live preview, and directional slide/fade transitions across every view switch.
-- **Page 2 — AI Chat (`AI 对话`)**: Multimodal composer (Text + Voice + Image/Clipboard Paste/Drag-Drop), dynamic `{品牌} 助手` persona synced with the connected Agent, inline `ProposalDiffCard`s with **MACP Compliance Shields**, and 1-click Apply/Dismiss.
+- **Page 2 — AI Chat (`AI 对话`)**: Multimodal composer (Text + Voice + Image/Clipboard Paste/Drag-Drop), dynamic `{品牌} 助手` persona synced with the connected Agent, immediate outgoing messages and a reply indicator. New chat plans go to the calendar and to-do list together. Edits to existing tasks remain reviewable.
 - **Unified Normal Task Creation (`新建任务`)**: Merges **Single Task** and **Quick-Add (`文字 / 语音 / 拍照速建`)** inside the same regular task dialog — zero redundant top-bar wizards.
-- **Zero-Typing Local Agent Auto-Discovery (`Agent 中心`)**: Automatically detects locally installed **Claude Code**, **Codex**, **ChatGPT Desktop**, **Gemini / agy CLI**, and environment keys (e.g., `DEEPSEEK_API_KEY`) for **1-click Connect** or **1-click App Launch**, with manual API/Webhook configuration neatly collapsed under Advanced.
+- **Agent Hub** shows detected tools and verified connections. ChatGPT and Codex share one entry. A successful CLI, API or MACP webhook probe unlocks the matching avatar. Desktop-only apps have an Open action.
 - **Auxiliary Modals**:
   - **3-Second First-Launch Taste Picker (`QuickWelcomeDialog`)**: Minimal 3-tap starter card (AI-chan + Standard/Chibi + primary focus) — straight into the core calendar.
   - **Settings Dialog** (Standard vs Q-Chibi toggle, all 10 ZipZipPipe AI-chans with front-layer `首页显示` switches, 6 click particle styles + `少 / 中 / 多` intensity, 4 workspace layout presets, custom PNG upload & focus rhythm)
@@ -71,9 +71,11 @@ flowchart LR
 
 - **手动编辑**只提交用户改过的字段。后端重新计算受影响的时间与风险。手动修改会清除旧排期快照，防止撤销旧提案时覆盖新编辑。
 - **Agent 排期**先基于当前任务和偏好生成提案。应用时后端再次核对状态，在同一笔 SQLite 事务里保存快照、写入任务并标记提案已应用。同一提案重复应用只生效一次。任务卡上的快捷顺延可以自动应用提案。
-- **Agent 接入**分为发现、配置、激活和实际调用。检测到桌面应用可以打开它；可用 CLI 或已配置的环境变量密钥才支持一键接入。启动时读取上次保存的活动 Agent。本地 CLI 适配器处理自由对话时可调用订阅模型，排期请求则使用内置确定性规划器。外部 API 和 Webhook 的排期结果进入 MACP 校验。
+- **Agent 接入**时，中心只列出本机识别的工具和验证通过的连接。ChatGPT 与 Codex 共用一个入口。仅检测到桌面应用时可以直接打开，CLI、环境变量里的 API Key 和手动填写的 API 或 MACP Webhook 会先发送测试请求。接入成功后解锁对应形象。旧版未验证的配置需在本机发现页重新接入。
+- **Gemini** 优先使用本机 `agy models` 实际返回的 Gemini 型号，列表缓存 5 分钟。也支持原生 Gemini CLI 或已配置的 API。切换型号前会验证新模型，失败时保留原来的可用配置。
+- **聊天计划**由接入的模型输出任务，MACP 校验后由本地排程器安排时段。新增待办、聊天记录和撤销快照一起保存。遇到时间冲突时保留待办，已有日程保持原位。点“查看日历”可跳到第一个已安排的时段。修改或删除已有任务仍需确认。未接入时，内置规则支持明确的新增指令，例如“添加明天上午九点到十点开会”。
 - **批量速建与首次引导**共用本地排期预览。已有日程和指定的固定时段优先保留。其余任务从所选开始时间之后找空档，优先排 P0，优先级相同的按录入顺序排。当天排满后按专注偏好继续跨日安排。引导中的节奏设置随任务一起提交，撤销时保留之后另行修改的设置。
-- **Agent 连接测试**在已配置的 Agent 卡片上发起。它发送固定测试文本，不携带任务或聊天历史，也不启用规划器回退。卡片记录时间和结果，模型或凭据变更会清除旧结果。可以在原卡片换模型，在鉴权失败时更新 API 密钥。
+- **连接测试**只发送固定的测试文本，不携带任务和聊天历史。切换模型或密钥时先验证再保存。本地 CLI 用于聊天和生成计划，快捷信号与批量预览由本地排程器处理。
 - **单项编辑**由同一笔请求返回任务、伙伴状态与撤销状态。普通改名只替换该任务卡并更新截止日期列表。改变日期或排序时会重排相应视图，聊天草稿和聊天历史无需重新加载。
 
 ### 在卡片里试排

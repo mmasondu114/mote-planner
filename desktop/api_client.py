@@ -139,6 +139,7 @@ class MoteApiClient:
         raw_bytes: bytes,
         *,
         hint: str = "",
+        from_chat: bool = False,
         language: str = "zh",
         auto_propose: bool = True,
         agent_id: str | None = None,
@@ -147,6 +148,7 @@ class MoteApiClient:
             "filename": filename or "capture.png",
             "image_base64": base64.b64encode(raw_bytes).decode("ascii"),
             "hint": hint,
+            "from_chat": from_chat,
             "language": language,
             "auto_propose": auto_propose,
         }
@@ -233,7 +235,7 @@ class MoteApiClient:
         return self._request("GET", "/api/agents/models")
 
     def quick_connect_agent(self, tool_id: str) -> dict[str, Any]:
-        return self._request("POST", "/api/agents/quick-connect", json={"tool_id": tool_id})
+        return self._request("POST", "/api/agents/quick-connect", json={"tool_id": tool_id}, read_timeout=100)
 
     def launch_local_agent(self, tool_id: str) -> dict[str, Any]:
         return self._request("POST", "/api/agents/launch", json={"tool_id": tool_id})
@@ -242,13 +244,14 @@ class MoteApiClient:
         return self._request("GET", "/api/agents/protocol")
 
     def create_agent(self, payload: dict[str, Any]) -> dict[str, Any]:
-        return self._request("POST", "/api/agents", json=payload)
+        return self._request("POST", "/api/agents?connect=true", json=payload, read_timeout=90)
 
     def update_agent(self, agent_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return self._request("PATCH", f"/api/agents/{agent_id}", json=payload)
+        query = "?verify=true" if {"model_name", "api_key"} & payload.keys() else ""
+        return self._request("PATCH", f"/api/agents/{agent_id}{query}", json=payload, read_timeout=90)
 
     def activate_agent(self, agent_id: str) -> dict[str, Any]:
-        return self._request("POST", f"/api/agents/{agent_id}/activate")
+        return self._request("POST", f"/api/agents/{agent_id}/activate", read_timeout=90)
 
     def delete_agent(self, agent_id: str) -> dict[str, Any]:
         return self._request("DELETE", f"/api/agents/{agent_id}")

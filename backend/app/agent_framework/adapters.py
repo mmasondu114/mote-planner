@@ -163,6 +163,25 @@ def _natural_chat_reply(content: str, avatar_id: str | None, tasks, en: bool) ->
     return "我现在走的是离线内置模式，复杂问题答得比较简略。去右上角「多 Agent」接上你本机的 Codex / agy 订阅或 API，就能直接用你自己的套餐模型正常聊。", "calm"
 
 
+def asks_for_new_plan(content: str) -> bool:
+    return bool(re.search(r"制定|(?:帮我|给我|做|列|拟|生成|来|一份|一个|今天的|明天的).{0,16}计划"
+                          r"|(?:make|create|design|write).{0,24}\bplan\b", content, re.I))
+
+
+def chat_wants_tasks(content: str) -> bool:
+    if re.search(r"不要|不用|别(?:帮|给|加|记|排|安排)|仅供|只(?:是|想)?(?:聊|问|看)|不(?:需要|想)|\b(?:don't|do not|no need)\b", content, re.I):
+        return False
+    if re.search(r"有什么安排|什么计划|怎么安排|安排了什么|有哪些|查看|查询|重排|重新安排|调整|改到|取消|删除|标记完成"
+                 r"|(?:什么|如何|为什么|怎样|是否).*?(?:安排|计划|待办)|(?:吗|呢)[？?]?$"
+                 r"|\b(?:replan|what|show|list my|how|why|delete|remove|cancel)\b", content, re.I):
+        return False
+    return asks_for_new_plan(content) or bool(re.search(
+        r"添加|新增|新建|记下|记到|记一?笔|加入|^待办|提醒我|安排|规划|插单|临时任务|计划[：:]|^我(?:要|需要)"
+        r"|\b(?:add|create|remember|schedule|make a plan|plan my|i need to)\b"
+        r"|^我?(?:今天|明天|后天|下?周[一二三四五六日]).*[一二两三四五六七八九十\d]{1,3}(?:点|时|[:：]\d\d)",
+        content.strip(), re.I))
+
+
 def reference_plan(context, request) -> AgentActionPlan:
     kind = request["kind"]
     tasks, prefs, now = context.tasks, context.preferences, context.now_iso
@@ -183,11 +202,14 @@ def reference_plan(context, request) -> AgentActionPlan:
             if signal == "urgent_dropin":
                 draft = parse_tasks(content, request.get("language"), now)[0]
                 request.update(urgent_title=draft.title, urgent_deadline=draft.deadline)
-        elif re.match(r"^(?:please\s+)?(?:add\b|create\b|remember\b|i need to|添加|新建|记下|我要|我需要)", content.strip(), re.I):
-            text = re.sub(r"^(?:please\s+)?(?:add\b|create\b|remember\b|i need to|添加|新建|记下|我要|我需要)\s*[:：]?\s*",
+        elif chat_wants_tasks(content) and not asks_for_new_plan(content) and not re.search(r"plan my|已有任务|剩下的任务", content, re.I):
+            text = re.sub(r"^(?:请|帮我|给我|把|我(?=明天|今天|后天)|please\s+)*(?:add\b|create\b|remember\b|schedule\b|i need to|"
+                          r"添加|新建|新增|记下|提醒我|(?:安排|规划)(?:一下)?|加入|我要|我需要)?\s*(?:一个)?(?:待办事项|待办|任务|计划[：:])?\s*[:：]?\s*",
                           "", content.strip(), flags=re.I)
-            request = {**request, "drafts": parse_tasks(text, request.get("language"), now)}
-            kind = "intake"
+            text = re.sub(r"(?:加入|添加到|记到)(?:我的)?(?:日历|待办事项|待办)$", "", text)
+            drafts = parse_tasks(text, request.get("language"), now, chat=True) if text.strip() else []
+            kind = "intake" if drafts else "schedule"
+            request = {**request, "drafts": drafts}
         else:
             target = _chat_target(tasks, content)
             delete = explicit_delete(request, target, tasks)
@@ -196,7 +218,10 @@ def reference_plan(context, request) -> AgentActionPlan:
                 verb = "DELETE_TASK" if delete else "COMPLETE_TASK"
                 reason = ("Requested in chat." if en else "按聊天中的指示处理。")
                 return _local_plan(reason, [AgentOperation(op=verb, task_id=target.id, reason=reason)], en)
-            if re.search(r"\b(?:schedule|replan|plan my|organize|prioriti[sz]e)\b|安排|排程|重排|规划", content, re.I):
+            if asks_for_new_plan(content) and chat_wants_tasks(content):
+                return _local_plan("Connect an agent to generate a plan." if en else
+                                   "请先在 Agent 中心接入模型生成计划，也可以直接告诉我要添加的待办。", [], en)
+            if re.search(r"\b(?:replan|plan my|organize|prioriti[sz]e)\b|重新安排|排程|重排|剩下的任务", content, re.I):
                 kind = "schedule"
             else:
                 reply, mood = _natural_chat_reply(content, getattr(prefs, "avatar_id", None), tasks, en)
@@ -348,6 +373,8 @@ def _parse_local_cli_endpoint(endpoint_url: str | None) -> tuple[str, str | None
         return "", None
     parsed = urlparse(str(endpoint_url))
     kind = (parsed.netloc or parsed.path or "").strip("/").lower()
+    if kind == "chatgpt":
+        kind = "codex"
     qs = parse_qs(parsed.query)
     raw_path = (qs.get("path") or [""])[0].strip()
     if raw_path and Path(raw_path).is_file():
@@ -369,31 +396,26 @@ def _parse_local_cli_endpoint(endpoint_url: str | None) -> tuple[str, str | None
     return kind, None
 
 
-def _build_local_cli_chat_prompt(context, request) -> str:
-    """Build a concise, zero-AI-slop prompt for a user's local subscription CLI."""
-    en = request.get("language") == "en"
-    lines = [
-        "你是一个日常桌面助手，平时和用户自然聊天，顺手可以帮忙理一下日程。",
-        "说话规则：1) 自称只用「我」，绝不自称「XX娘」「小女仆」「前辈」「本小姐」；"
-        "2) 像正常朋友一样简洁自然，用正常标点，不要过度使用波浪号、感叹号、emoji 或夸张客套；"
-        "3) 普通聊天直接正常回答，不要硬往日程上扯。",
-    ] if not en else [
-        "You are a calm, helpful desktop assistant. Refer to yourself simply as 'I' (never anime roleplay titles).",
-        "Be concise, grounded, and natural—no forced hype or emoji spam. Answer casual chat directly.",
-    ]
-    open_tasks = [t for t in context.tasks if t.status in ("todo", "in_progress")]
-    if open_tasks:
-        brief = "; ".join(f"{t.title} ({t.priority}, {t.estimated_minutes}m)" for t in open_tasks[:6])
-        lines.append(f"[当前待办参考，用户没问就不必主动提]: {brief}")
-    history = request.get("history") or []
-    if history:
-        lines.append("[最近对话]")
-        for item in history[-6:]:
-            role = "用户" if item.get("role") == "user" else "我"
-            lines.append(f"{role}: {str(item.get('content') or '')[:400]}")
-    lines.append(f"用户: {request.get('content', '')}")
-    lines.append("请直接给出自然回复（纯文本即可，不要输出代码块或元数据）：" if not en else "Reply naturally in plain text:")
-    return "\n".join(lines)
+def _build_local_cli_chat_prompt(context, request, feedback=None) -> str:
+    # Keep CLI arguments short even when the calendar or conversation is long.
+    payload = {
+        "now": context.now_iso.isoformat(), "language": request.get("language", "zh"),
+        "tasks": [{"id": t.id, "title": t.title[:120], "start": t.scheduled_start}
+                  for t in context.tasks if t.status in scheduler.OPEN][:20],
+        "history": [{"role": m["role"], "content": m["content"][:400]} for m in request.get("history", [])[-6:]],
+        "user": request["content"], "repair": feedback,
+    }
+    return (
+        "You are Mote's daily planner. Use no tools or files. Reply naturally in the user's language. "
+        "For casual chat or questions reply directly in plain text. Only when asked to make a plan or "
+        "change tasks return one JSON object, no markdown. Translate a new plan into concrete CREATE_TASK "
+        "operations, one per todo. Example: "
+        '{"assistant_message":"好的","pet_mood":"calm","pet_whisper":"好的","operations":'
+        '[{"op":"CREATE_TASK","title":"阅读","estimated_minutes":30,"priority":"P2","reason":"按计划"}]}. '
+        "Include fixed_start with timezone-aware ISO 8601 only for explicit start times or ranges, deadline for due dates. "
+        "For edits use UPDATE_TASK, COMPLETE_TASK, DELETE_TASK or RESCHEDULE_TASK with existing task_id "
+        "and reason. Only act on the latest user message. Data:\n" + json.dumps(payload, ensure_ascii=False, default=str)
+    )
 
 
 def _run_local_cli_sync(kind: str, exe_path: str, model_name: str, prompt: str, timeout_s: float = 55.0) -> str:
@@ -458,8 +480,9 @@ def _run_local_cli_sync(kind: str, exe_path: str, model_name: str, prompt: str, 
         reply = (proc.stdout or "").strip()
         if proc.returncode == 0 and reply:
             return reply
-        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()[-1:]
-        raise AgentError(f"agy CLI error: {' '.join(err)[:180]}")
+        lines = (proc.stderr or proc.stdout or "").strip().splitlines() or [f"exit {proc.returncode}"]
+        err = next((line for line in lines if "error" in line.lower() or "model" in line.lower()), lines[0])
+        raise AgentError(f"agy CLI error: {err[:200]}")
 
     if kind == "claude":
         base_cmd = ["cmd.exe", "/c", exe_path] if low_exe.endswith(".cmd") else [exe_path]
@@ -512,34 +535,16 @@ class LocalCLIAdapter(BaseAgentAdapter):
     """Bridge for auto-detected local AI subscriptions (Codex, agy, Claude Code, Gemini CLI) under MACP/1.0."""
 
     async def generate(self, context, request, feedback=None):
+        if request.get("kind") != "chat":
+            return reference_plan(context, request).model_dump_json(exclude_unset=True)
         kind, exe_path = _parse_local_cli_endpoint(self.config.endpoint_url)
-        ref = reference_plan(context, request)
-
-        # For real casual chat when a local subscription CLI binary is installed, actually call the user's subscription!
-        if (
-            request.get("kind") == "chat"
-            and not ref.operations
-            and exe_path
-            and os.environ.get("MOTE_DISABLE_LOCAL_CLI") != "1"
-        ):
-            prompt = _build_local_cli_chat_prompt(context, request)
-            try:
-                reply = await asyncio.to_thread(
-                    _run_local_cli_sync, kind, exe_path, self.config.model_name or "", prompt
-                )
-                if reply and reply.strip():
-                    return reply.strip()
-            except Exception as exc:
-                en = request.get("language") == "en"
-                msg = (
-                    f"Local {kind or 'CLI'} call failed ({exc}). Check your login or pick another model."
-                    if en
-                    else f"本机 {kind or 'CLI'} 调用未成功（{exc}）。可以检查终端登录状态，或在上方换一个模型。"
-                )
-                return msg
-
-        # Schedule mutations, quick signals, intakes & benchmarks use deterministic MACP solver for <5s reliability.
-        return ref.model_dump_json(exclude_unset=True)
+        if not exe_path or os.environ.get("MOTE_DISABLE_LOCAL_CLI") == "1":
+            raise AgentError("本机 CLI 不可用，请在 Agent 中心重新接入。")
+        prompt = _build_local_cli_chat_prompt(context, request, feedback)
+        try:
+            return await asyncio.to_thread(_run_local_cli_sync, kind, exe_path, self.config.model_name, prompt)
+        except (subprocess.SubprocessError, OSError) as exc:
+            raise AgentError(f"{kind} 调用超时或无法启动，请重试。") from exc
 
 
 def _envelope(context, request, feedback):
@@ -584,6 +589,8 @@ async def check_connection(agent, api_key):
             kind, path = _parse_local_cli_endpoint(installed["endpoint_url"])
             if not path:
                 return ConnectionCheck(status="unavailable")
+            if kind in {"agy", "agy-claude"} and agent.model_name not in installed.get("models", []):
+                return ConnectionCheck(status="model")
             await asyncio.to_thread(_run_local_cli_sync, kind, path, agent.model_name, prompt)
         elif agent.provider == "webhook_macp":
             request = {"kind": "chat", "content": prompt, "language": "en"}
