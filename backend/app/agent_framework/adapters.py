@@ -349,9 +349,17 @@ class AnthropicCompatibleAdapter(OpenAICompatibleAdapter):
         url = base + ("/messages" if base.endswith("/v1") else "/v1/messages")
         msgs = []
         for item in (history or []):
-            if item.get("role") in ("user", "assistant") and item.get("content"):
-                msgs.append({"role": item["role"], "content": str(item["content"])})
-        msgs.append({"role": "user", "content": content})
+            role, text = item.get("role"), str(item.get("content") or "")
+            if role not in ("user", "assistant") or not text or (not msgs and role == "assistant"):
+                continue
+            if msgs and msgs[-1]["role"] == role:
+                msgs[-1]["content"] += "\n\n" + text
+            else:
+                msgs.append({"role": role, "content": text})
+        if msgs and msgs[-1]["role"] == "user" and isinstance(content, str):
+            msgs[-1]["content"] += "\n\n" + content
+        else:
+            msgs.append({"role": "user", "content": content})
         body = {"model": self.config.model_name, "max_tokens": 4096, "system": system, "messages": msgs}
         result = await _post(url, headers, body)
         try:
@@ -418,39 +426,51 @@ def _build_local_cli_chat_prompt(context, request, feedback=None) -> str:
     )
 
 
+def _cli_cmd(exe_path: str) -> list[str]:
+    """Build argv for a local CLI, bypassing cmd.exe for npm .cmd shims and handling .ps1."""
+    path = Path(exe_path)
+    if path.suffix.lower() == ".ps1":
+        cmd_sib = path.with_suffix(".cmd")
+        if cmd_sib.is_file():
+            path = cmd_sib
+        else:
+            return ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(path)]
+    if path.suffix.lower() == ".cmd":
+        try:
+            body = path.read_text(encoding="utf-8", errors="replace")
+            match = re.search(r'"%dp0%\\([^"]+\.(?:js|cjs|mjs))"', body, re.I)
+            if match:
+                script = path.parent / match.group(1)
+                if script.is_file():
+                    node = path.parent / "node.exe"
+                    return [str(node) if node.is_file() else "node", str(script)]
+        except OSError:
+            pass
+        return ["cmd.exe", "/c", str(path)]
+    return [str(path)]
+
+
 def _run_local_cli_sync(kind: str, exe_path: str, model_name: str, prompt: str, timeout_s: float = 55.0) -> str:
     """Invoke the user's installed subscription CLI safely on Windows without flashing a console."""
     model = str(model_name or "").strip()
     use_model = model if model.lower() not in _PLACEHOLDER_MODELS else ""
-    work_dir = tempfile.gettempdir()
-    low_exe = exe_path.lower()
+    base_cmd = _cli_cmd(exe_path)
+    shell = Path(base_cmd[0]).name.lower()
+    if use_model and shell == "cmd.exe" and not re.fullmatch(r"[\w.:/-]+", use_model):
+        raise AgentError(f"Invalid model name for CLI: {use_model}")
+    run_kw = dict(capture_output=True, text=True, encoding="utf-8", errors="replace",
+                  cwd=tempfile.gettempdir(), creationflags=_CREATE_NO_WINDOW)
 
     if kind == "codex" or "codex" in Path(exe_path).stem.lower():
         out_fd, out_file = tempfile.mkstemp(prefix="mote_codex_", suffix=".txt")
         os.close(out_fd)
         try:
-            # Prefer codex.cmd on Windows so we don't invoke PowerShell wrapper overhead
-            actual_exe = exe_path
-            if low_exe.endswith(".ps1"):
-                cmd_sib = Path(exe_path).with_suffix(".cmd")
-                if cmd_sib.is_file():
-                    actual_exe = str(cmd_sib)
-            base_cmd = ["cmd.exe", "/c", actual_exe] if actual_exe.lower().endswith(".cmd") else [actual_exe]
-            args = base_cmd + ["exec", "--skip-git-repo-check", "--sandbox", "read-only", "-o", out_file]
+            args = base_cmd + ["exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "-o", out_file]
             if use_model:
                 args += ["--model", use_model]
-            args.append("-")
-            proc = subprocess.run(
-                args,
-                input=prompt,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                cwd=work_dir,
-                timeout=timeout_s,
-                creationflags=_CREATE_NO_WINDOW,
-            )
+                if use_model.endswith("-sol"):
+                    args += ["-c", "model_reasoning_effort=low"]
+            proc = subprocess.run(args + ["-"], input=prompt, timeout=timeout_s, **run_kw)
             reply = Path(out_file).read_text(encoding="utf-8", errors="replace").strip() if Path(out_file).is_file() else ""
             if proc.returncode == 0 and reply:
                 return reply
@@ -463,20 +483,12 @@ def _run_local_cli_sync(kind: str, exe_path: str, model_name: str, prompt: str, 
                 pass
 
     if kind in ("agy", "agy-claude") or "agy" in Path(exe_path).stem.lower():
-        args = [exe_path, "-p", prompt, "--output-format", "text", "--disable-slash-commands", "--print-timeout", f"{int(timeout_s)}s"]
+        if shell in {"cmd.exe", "powershell.exe"}:
+            raise AgentError("agy CLI must be a direct executable.")
+        args = base_cmd + ["-p", prompt, "--output-format", "text", "--disable-slash-commands", "--print-timeout", f"{int(timeout_s)}s"]
         if use_model:
             args += ["--model", use_model]
-        proc = subprocess.run(
-            args,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            cwd=work_dir,
-            timeout=timeout_s + 5,
-            creationflags=_CREATE_NO_WINDOW,
-        )
+        proc = subprocess.run(args, stdin=subprocess.DEVNULL, timeout=timeout_s + 5, **run_kw)
         reply = (proc.stdout or "").strip()
         if proc.returncode == 0 and reply:
             return reply
@@ -484,49 +496,19 @@ def _run_local_cli_sync(kind: str, exe_path: str, model_name: str, prompt: str, 
         err = next((line for line in lines if "error" in line.lower() or "model" in line.lower()), lines[0])
         raise AgentError(f"agy CLI error: {err[:200]}")
 
-    if kind == "claude":
-        base_cmd = ["cmd.exe", "/c", exe_path] if low_exe.endswith(".cmd") else [exe_path]
-        args = base_cmd + ["-p", prompt, "--output-format", "text"]
+    if kind in ("claude", "gemini"):
+        # Pass prompt via stdin so cmd.exe never truncates newlines or interprets metacharacters.
+        flags = ["-p", "--output-format", "text"] if kind == "claude" else ["-p", ""]
         if use_model:
-            args += ["--model", use_model]
-        proc = subprocess.run(
-            args,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            cwd=work_dir,
-            timeout=timeout_s,
-            creationflags=_CREATE_NO_WINDOW,
-        )
+            flags += ["--model" if kind == "claude" else "-m", use_model]
+        proc = subprocess.run(base_cmd + flags, input=prompt, timeout=timeout_s, **run_kw)
         reply = (proc.stdout or "").strip()
         if proc.returncode == 0 and reply:
             return reply
+        if kind == "gemini" and (proc.returncode == 41 or "set an auth method" in (proc.stderr or "").lower()):
+            raise AgentError("Gemini CLI login required.")
         err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()[-1:]
-        raise AgentError(f"Claude CLI error: {' '.join(err)[:180]}")
-
-    if kind == "gemini":
-        base_cmd = ["cmd.exe", "/c", exe_path] if low_exe.endswith(".cmd") else [exe_path]
-        args = base_cmd + ["-p", prompt]
-        if use_model:
-            args += ["-m", use_model]
-        proc = subprocess.run(
-            args,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            cwd=work_dir,
-            timeout=timeout_s,
-            creationflags=_CREATE_NO_WINDOW,
-        )
-        reply = (proc.stdout or "").strip()
-        if proc.returncode == 0 and reply:
-            return reply
-        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()[-1:]
-        raise AgentError(f"Gemini CLI error: {' '.join(err)[:180]}")
+        raise AgentError(f"{kind.title()} CLI error: {' '.join(err)[:180]}")
 
     raise AgentError(f"Unsupported local CLI kind: {kind}")
 
@@ -535,12 +517,30 @@ class LocalCLIAdapter(BaseAgentAdapter):
     """Bridge for auto-detected local AI subscriptions (Codex, agy, Claude Code, Gemini CLI) under MACP/1.0."""
 
     async def generate(self, context, request, feedback=None):
-        if request.get("kind") != "chat":
+        if request.get("kind") == "schedule" and request.get("scope") == "unscheduled":
+            prefs = context.preferences
+            window = scheduler._window(context.now_iso.date(), prefs.preferred_window, context.now_iso.tzinfo)
+            payload = {
+                "now": context.now_iso, "daily_window": [t.strftime("%H:%M") for t in window],
+                "energy_mode": prefs.energy_mode,
+                "daily_minutes": prefs.daily_focus_minutes, "break_minutes": prefs.break_minutes,
+                "max_block_minutes": prefs.max_block_minutes,
+                "busy": [[t.scheduled_start, t.scheduled_end] for t in context.tasks if t.scheduled_start],
+                "tasks": [{"id": t.id, "title": t.title[:120], "minutes": t.estimated_minutes,
+                           "energy": t.energy_required, "deadline": t.deadline, "priority": t.priority}
+                          for t in context.tasks if not t.locked],
+            }
+            prompt = ("You are Mote's planner. Use no tools or files. " + request["instructions"]
+                      + ' Return JSON only: {"operations":[{"op":"RESCHEDULE_TASK","task_id":"...",'
+                        '"scheduled_start":"ISO-8601 with offset","reason":"..."}]}. Data:\n'
+                      + json.dumps(payload, default=str, ensure_ascii=False))
+        elif request.get("kind") == "chat":
+            prompt = _build_local_cli_chat_prompt(context, request, feedback)
+        else:
             return reference_plan(context, request).model_dump_json(exclude_unset=True)
         kind, exe_path = _parse_local_cli_endpoint(self.config.endpoint_url)
         if not exe_path or os.environ.get("MOTE_DISABLE_LOCAL_CLI") == "1":
             raise AgentError("本机 CLI 不可用，请在 Agent 中心重新接入。")
-        prompt = _build_local_cli_chat_prompt(context, request, feedback)
         try:
             return await asyncio.to_thread(_run_local_cli_sync, kind, exe_path, self.config.model_name, prompt)
         except (subprocess.SubprocessError, OSError) as exc:
@@ -581,13 +581,17 @@ async def check_connection(agent, api_key):
         if agent.provider == "local_cli":
             from .discovery import discover_local_agents
 
-            tools = await asyncio.to_thread(discover_local_agents)
-            installed = next((tool for tool in tools if tool["provider"] == "local_cli" and tool["can_connect"]
-                              and tool["endpoint_url"] == agent.endpoint_url), None)
-            if not installed or os.environ.get("MOTE_DISABLE_LOCAL_CLI") == "1":
+            kind, path = _parse_local_cli_endpoint(agent.endpoint_url)
+            if not path or os.environ.get("MOTE_DISABLE_LOCAL_CLI") == "1":
                 return ConnectionCheck(status="unavailable")
-            kind, path = _parse_local_cli_endpoint(installed["endpoint_url"])
-            if not path:
+            target = (kind, os.path.normcase(path))
+            tools = await asyncio.to_thread(discover_local_agents)
+            installed = next((
+                tool for tool in tools if tool["provider"] == "local_cli" and tool["can_connect"]
+                and (ep := _parse_local_cli_endpoint(tool.get("model_endpoints", {}).get(agent.model_name, tool["endpoint_url"])))[1]
+                and (ep[0], os.path.normcase(ep[1])) == target
+            ), None)
+            if not installed:
                 return ConnectionCheck(status="unavailable")
             if kind in {"agy", "agy-claude"} and agent.model_name not in installed.get("models", []):
                 return ConnectionCheck(status="model")

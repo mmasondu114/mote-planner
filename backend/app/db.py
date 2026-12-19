@@ -24,6 +24,10 @@ CREATE TABLE IF NOT EXISTS proposals (
 CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY, data TEXT NOT NULL, proposal_id TEXT REFERENCES proposals(id)
 );
+CREATE TABLE IF NOT EXISTS chat_outbox (
+    message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    attempt TEXT NOT NULL, error TEXT
+);
 CREATE TABLE IF NOT EXISTS snapshots (
     id INTEGER PRIMARY KEY AUTOINCREMENT, proposal_id TEXT NOT NULL REFERENCES proposals(id),
     tasks_json TEXT NOT NULL, preferences_json TEXT NOT NULL
@@ -182,20 +186,76 @@ def put_proposal(conn, proposal, baseline="", source="text"):
                  (proposal.id, json.dumps(document), baseline, source))
 
 
+def message_json(message):
+    # Older desktop builds read this document with extra fields forbidden.
+    return message.model_dump_json(exclude={"proposal", "reply_status", "reply_error"})
+
+
 def put_message(conn, message):
-    conn.execute("INSERT INTO messages VALUES (?,?,?)", (message.id, message.model_dump_json(exclude={"proposal"}),
+    conn.execute("INSERT INTO messages VALUES (?,?,?)", (message.id, message_json(message),
                  message.proposal.id if message.proposal else None))
 
 
+@contextmanager
+def outgoing_chat(database, message_id, content, mode, attachment=None):
+    """Commit the user's bubble before calling the provider, without holding a write lock."""
+    if not message_id:
+        yield None
+        return
+    message = ChatMessage(id=message_id, role="user", content=content, input_mode=mode,
+                          attachment_preview=attachment)
+    attempt = new_id("attempt")
+    with database.transaction(write=True) as conn:
+        row = conn.execute("""SELECT m.data, o.attempt FROM messages m
+                              LEFT JOIN chat_outbox o ON m.id=o.message_id WHERE m.id=?""", (message_id,)).fetchone()
+        if row:
+            old = ChatMessage.model_validate_json(row["data"])
+            if (not row["attempt"] or old.role != "user" or old.content != content
+                    or old.input_mode != mode or old.attachment_preview != attachment):
+                raise StateChanged("这条消息已经处理或内容已变化，请刷新聊天。")
+            # Move a retry to the end of the conversation, next to its eventual answer.
+            conn.execute("DELETE FROM messages WHERE id=?", (message_id,))
+        put_message(conn, message)
+        conn.execute("INSERT INTO chat_outbox (message_id,attempt) VALUES (?,?)", (message_id, attempt))
+    try:
+        yield message, attempt
+    except Exception as exc:
+        from .agent_framework.adapters import AgentError
+
+        error = str(exc) if isinstance(exc, (StateChanged, AgentError)) else "回复中断，请重试。"
+        with database.transaction(write=True) as conn:
+            conn.execute("UPDATE chat_outbox SET error=? WHERE message_id=? AND attempt=?",
+                         (error[:300], message_id, attempt))
+        raise
+
+
+def finish_chat(conn, outgoing, user):
+    if not outgoing:
+        put_message(conn, user)
+        return
+    pending, attempt = outgoing
+    # An earlier attempt or a cleared chat must never commit late calendar writes.
+    changed = conn.execute("DELETE FROM chat_outbox WHERE message_id=? AND attempt=?", (pending.id, attempt))
+    if not changed.rowcount:
+        raise StateChanged("这次发送已取消或已有新回复，请刷新聊天。")
+    user.id, user.created_at = pending.id, pending.created_at
+    conn.execute("UPDATE messages SET data=? WHERE id=?", (message_json(user), user.id))
+
+
 def messages(conn, limit=None):
-    query = """SELECT m.data, p.data, p.baseline FROM messages m
-               LEFT JOIN proposals p ON p.id=m.proposal_id ORDER BY m.rowid"""
-    rows = (conn.execute(query) if limit is None
-            else reversed(conn.execute(query + " DESC LIMIT ?", (limit,)).fetchall()))
+    query = """SELECT m.data, p.data, p.baseline, o.attempt, o.error FROM messages m
+               LEFT JOIN proposals p ON p.id=m.proposal_id
+               LEFT JOIN chat_outbox o ON m.id=o.message_id"""
+    # Only completed exchanges belong in the model's recent context.
+    rows = (conn.execute(query + " ORDER BY m.rowid") if limit is None
+            else reversed(conn.execute(query + " WHERE o.attempt IS NULL ORDER BY m.rowid DESC LIMIT ?", (limit,)).fetchall()))
     history = []
     signature = None
-    for message_json, proposal_json, baseline in rows:
-        message = ChatMessage.model_validate_json(message_json)
+    for document, proposal_json, baseline, attempt, error in rows:
+        message = ChatMessage.model_validate_json(document)
+        if attempt:
+            message.reply_status = "failed" if error is not None else "pending"
+            message.reply_error = error or ""
         if proposal_json:
             proposal = ScheduleProposal.model_validate_json(proposal_json)
             if proposal.status == "pending" and proposal.compliance is None:

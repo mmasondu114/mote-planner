@@ -249,6 +249,85 @@ async def connection_ok(agent, key):
     return ConnectionCheck(status="ok")
 
 
+@pytest.mark.parametrize("mode,first", [("normal", "deep"), ("low_energy", "easy")])
+def test_auto_schedule_preserves_other_slots_and_undo(client, monkeypatch, mode, first):
+    from backend.app import schemas
+
+    start = (datetime.now().astimezone() + timedelta(days=2)).replace(hour=18, minute=0, second=0, microsecond=0)
+    monkeypatch.setattr(schemas, "local_now", lambda: start)
+    assert client.patch("/api/preferences", json={"energy_mode": mode}).is_success
+    post(client, "tasks", {"title": "existing", "scheduled_start": start.isoformat(), "estimated_minutes": 45})
+    post(client, "tasks", {"title": "locked", "locked": True})
+    post(client, "tasks", {"title": "due", "deadline": (start + timedelta(minutes=100)).isoformat()})
+    post(client, "tasks", {"title": "impossible", "deadline": (start + timedelta(minutes=10)).isoformat()})
+    post(client, "tasks", {"title": "easy", "energy_required": "low"})
+    post(client, "tasks", {"title": "deep", "energy_required": "high"})
+    done = post(client, "tasks", {"title": "done"})
+    post(client, f"tasks/{done['id']}/complete")
+    before = state(client)
+    result = post(client, "schedule/auto")
+    assert result["scheduled"] == 3 and result["remaining"] == 1 and result["method"] == "local"
+    tasks = {t["title"]: t for t in result["state"]["tasks"]}
+    assert tasks["existing"]["scheduled_start"] == start.isoformat() and not tasks["existing"]["locked"]
+    assert not any(tasks[key]["scheduled_start"] for key in ("locked", "impossible", "done"))
+    assert stamp(tasks["due"]["scheduled_start"]) == start + timedelta(minutes=60)
+    assert stamp(tasks[first]["scheduled_start"]) == start + timedelta(minutes=105)
+    assert result["state"]["messages"] == before["messages"]
+    assert post(client, "schedule/auto")["scheduled"] == 0
+    assert post(client, "schedule/undo")["undone"]
+    assert state(client)["tasks"] == before["tasks"] and not state(client)["can_undo"]
+
+
+def test_auto_schedule_uses_only_valid_ai_times_and_rejects_stale_state(client, monkeypatch):
+    import json
+    from backend.app import schemas
+    from backend.app.agent_framework.adapters import AgentError, OpenAICompatibleAdapter
+
+    now = (datetime.now().astimezone() + timedelta(days=2)).replace(hour=18, minute=0, second=0, microsecond=0)
+    monkeypatch.setattr(schemas, "local_now", lambda: now)
+    monkeypatch.setattr("backend.app.main.check_connection", connection_ok)
+    agent = post(client, "agents", {"name": "Planner", "provider": "openai_compatible"})
+    post(client, f"agents/{agent['id']}/activate")
+    meeting = post(client, "tasks", {"title": "Meeting", "scheduled_start": now.isoformat()})
+    todo = post(client, "tasks", {"title": "Read", "notes": "Private", "estimated_minutes": 45})
+    suggested = now + timedelta(hours=2)
+
+    async def generate(self, context, request, feedback=None):
+        assert request["scope"] == "unscheduled" and all(not t.notes for t in context.tasks)
+        return json.dumps({"operations": [
+            {"op": "DELETE_TASK", "task_id": meeting["id"]},
+            {"op": "RESCHEDULE_TASK", "task_id": todo["id"], "title": "Changed", "estimated_minutes": 5,
+             "scheduled_start": suggested.isoformat()},
+        ]})
+
+    monkeypatch.setattr(OpenAICompatibleAdapter, "generate", generate)
+    result = post(client, "schedule/auto")
+    assert result["method"] == "ai" and result["scheduled"] == 1
+    by_id = {t["id"]: t for t in result["state"]["tasks"]}
+    assert by_id[meeting["id"]] == meeting
+    task = by_id[todo["id"]]
+    assert task["title"] == "Read" and task["notes"] == "Private"
+    assert stamp(task["scheduled_start"]) == suggested and stamp(task["scheduled_end"]) == suggested + timedelta(minutes=45)
+    post(client, "schedule/undo")
+
+    async def concurrent_change(*args):
+        from backend.app import db
+        with client.app.state.database.transaction(write=True) as conn:
+            db.put_task(conn, schemas.Task(title="Added during planning"))
+        return "{}"
+
+    monkeypatch.setattr(OpenAICompatibleAdapter, "generate", concurrent_change)
+    assert client.post("/api/schedule/auto").status_code == 409
+    assert not state(client)["can_undo"]
+
+    async def offline(*args):
+        raise AgentError("Offline")
+
+    monkeypatch.setattr(OpenAICompatibleAdapter, "generate", offline)
+    result = post(client, "schedule/auto")
+    assert result["method"] == "fallback" and result["scheduled"] == 2
+
+
 def test_chat_and_custom_agent_lifecycle(client, monkeypatch):
     monkeypatch.setattr("backend.app.main.check_connection", connection_ok)
     fresh(client)
@@ -371,6 +450,154 @@ def test_local_chat_calls_provider_for_plans_and_surfaces_failure(client, monkey
     assert changed.status_code == 409
     after = state(client)
     assert all(after[k] == before[k] for k in ("tasks", "messages", "agents", "preferences"))
+
+
+def test_codex_lists_visible_cache_models_and_connects_with_selected_sol(client, monkeypatch, tmp_path):
+    from backend.app.agent_framework import adapters, discovery
+    from types import SimpleNamespace
+    from pathlib import Path
+
+    monkeypatch.delenv("MOTE_DISABLE_LOCAL_CLI", raising=False)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    cli = tmp_path / "codex.exe"
+    cli.touch()
+    (tmp_path / "config.toml").write_text('model = "gpt-6.3-astra"')
+    cache = tmp_path / "models_cache.json"
+    cache.write_text('{"models":[{"slug":"gpt-6.2-sol","visibility":"list"},'
+                     '{"slug":"hidden","visibility":"hide"},{"slug":"gpt-6.3-astra","visibility":"list"}]}')
+    monkeypatch.setattr(discovery, "_find_cli", lambda name, *a, **kw: str(cli) if name == "codex" else None)
+    def run(args, **kwargs):
+        assert args[args.index("--model") + 1] == "gpt-6.2-sol"
+        assert "model_reasoning_effort=low" in args
+        Path(args[args.index("-o") + 1]).write_text("OK")
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(adapters.subprocess, "run", run)
+    models = client.get("/api/agents/models").json()["models"]
+    assert models["ai_chatgpt"] == ["gpt-6.3-astra", "gpt-6.2-sol"]
+    selected = post(client, "agents/quick-connect", {"tool_id": "codex", "model_name": "gpt-6.2-sol"})
+    assert selected["agent"]["model_name"] == "gpt-6.2-sol"
+    assert selected["agent"]["last_check"]["status"] == "ok"
+    cache.write_text("{")
+    assert discovery._codex_models() == ["gpt-6.3-astra"]
+
+
+def test_gemini_model_switch_routes_to_own_cli_and_preserves_working_agent_on_auth_error(client, monkeypatch, tmp_path):
+    from backend.app.agent_framework import adapters, discovery
+    from types import SimpleNamespace
+
+    monkeypatch.delenv("MOTE_DISABLE_LOCAL_CLI", raising=False)
+    paths = {name: tmp_path / (name + ".exe") for name in ("gemini", "agy")}
+    for path in paths.values():
+        path.touch()
+    monkeypatch.setattr(discovery, "_find_cli", lambda name, *a, **kw: str(paths[name]) if name in paths else None)
+    def catalog(cmd, **kwargs):
+        if cmd[0] == str(paths["agy"]):
+            return SimpleNamespace(returncode=0, stdout="gemini-4-neon-low\tNeon Low\ngemini-3.8-flash\tFlash")
+        assert "--list-models" in cmd
+        return SimpleNamespace(returncode=0, stdout='[{"modelId":"auto"},{"modelId":"gemini-3.8-flash"},'
+                                                   '{"id":"gemini-3.1-flash-lite"}]')
+    monkeypatch.setattr(discovery.subprocess, "run", catalog)
+    calls = []
+    def probe(kind, path, model, prompt):
+        calls.append((kind, path, model))
+        if kind == "gemini" and len(calls) == 2:
+            raise adapters.AgentError("Gemini CLI login required.")
+        return "OK"
+    monkeypatch.setattr(adapters, "_run_local_cli_sync", probe)
+    models = client.get("/api/agents/models").json()["models"]["ai_gemini"]
+    assert models == ["gemini-4-neon-low", "gemini-3.8-flash", "gemini-3.1-flash-lite"]
+    post(client, "agents/quick-connect", {"tool_id":"gemini", "model_name":"gemini-3.8-flash"})
+    before = state(client)
+    path = "/api/agents/agent_local_gemini?verify=true"
+    flash = {"model_name": "gemini-3.1-flash-lite"}
+    failed = client.patch(path, json=flash)
+    assert failed.status_code == 409 and "Gemini CLI" in failed.json()["detail"]
+    assert state(client)["agents"] == before["agents"]
+    assert client.patch(path, json=flash).json()["endpoint_url"].startswith("local://gemini?")
+    assert client.patch(path, json={"model_name": "gemini-4-neon-low"}).json()["endpoint_url"].startswith("local://agy?")
+    assert calls == [("agy", str(paths["agy"]), "gemini-3.8-flash"),
+                     ("gemini", str(paths["gemini"]), "gemini-3.1-flash-lite"),
+                     ("gemini", str(paths["gemini"]), "gemini-3.1-flash-lite"),
+                     ("agy", str(paths["agy"]), "gemini-4-neon-low")]
+
+
+def test_failed_chat_survives_reload_and_retry_adds_only_once(client, monkeypatch):
+    from backend.app import main
+    from backend.app.agent_framework.adapters import AgentError
+
+    body = {"message_id": "msg_" + "1" * 32, "content": "添加明天上午10点看牙"}
+    baseline = fresh(client)["messages"]
+
+    async def unavailable(agent, key, tasks, prefs, request, **kw):
+        assert request["history"] == [{"role": m["role"], "content": m["content"]} for m in baseline]
+        with client.app.state.database.transaction() as conn:
+            pending = main.db.messages(conn)[-1]
+            assert pending.id == body["message_id"] and pending.reply_status == "pending"
+        raise AgentError("CLI unavailable")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(main, "plan", unavailable)
+        for _ in range(2):
+            assert client.post("/api/chat/send", json=body).status_code == 502
+        assert client.post("/api/chat/send", json=dict(body, content="其他内容")).status_code == 409
+    failed = state(client)
+    assert failed["messages"][:-1] == baseline and not failed["tasks"]
+    assert failed["messages"][-1]["reply_status"] == "failed"
+    assert failed["messages"][-1]["reply_error"] == "CLI unavailable"
+    result = post(client, "chat/send", body)
+    assert result["user_message"]["id"] == body["message_id"]
+    assert result["user_message"]["reply_status"] == "complete"
+    assert client.post("/api/chat/send", json=body).status_code == 409
+    after = state(client)
+    assert [t["title"] for t in after["tasks"]] == ["看牙"]
+    assert after["messages"] == [*baseline, result["user_message"], result["assistant_message"]]
+
+
+def test_clearing_pending_chat_discards_late_calendar_writes(client, monkeypatch):
+    from backend.app import main
+
+    plan = main.plan
+
+    async def delayed(*args, **kwargs):
+        with client.app.state.database.transaction(write=True) as conn:
+            conn.execute("DELETE FROM messages")
+        return await plan(*args, **kwargs)
+
+    monkeypatch.setattr(main, "plan", delayed)
+    body = {"message_id": "msg_" + "a" * 32, "content": "添加明天上午10点看牙"}
+    assert client.post("/api/chat/send", json=body).status_code == 409
+    after = state(client)
+    assert not after["messages"] and not after["tasks"] and not after["can_undo"]
+
+
+def test_image_chat_retry_after_invalid_input(client):
+    body = {"filename": "tasks.png", "hint": "Review", "image_base64": "%%%", "from_chat": True,
+            "message_id": "msg_" + "2" * 32}
+    assert client.post("/api/intake/image", json=body).status_code == 422
+    failed = state(client)["messages"][-1]
+    assert failed["reply_status"] == "failed" and failed["attachment_preview"] == "tasks.png"
+    body["image_base64"] = base64.b64encode(png("Submit project tomorrow 45m")).decode()
+    response = post(client, "intake/image", body)
+    messages = state(client)["messages"]
+    assert [m["id"] for m in messages].count(body["message_id"]) == 1
+    assert messages[-2]["reply_status"] == "complete" and messages[-2]["content"] == response["extracted_text"]
+
+
+def test_chat_keeps_clarification_when_plan_repair_fails(client, monkeypatch):
+    from backend.app.agent_framework.adapters import AgentError, OpenAICompatibleAdapter
+
+    async def clarify(self, context, request, feedback=None):
+        if feedback:
+            raise AgentError("Repair unavailable")
+        return "你想先从听力还是阅读开始？"
+
+    monkeypatch.setattr("backend.app.main.check_connection", connection_ok)
+    monkeypatch.setattr(OpenAICompatibleAdapter, "generate", clarify)
+    agent = post(client, "agents?connect=true", {"provider": "openai_compatible", "name": "Test"})
+    result = post(client, "chat/send", {"agent_id": agent["id"], "content": "请制定一份学习计划"})
+    assert "你想先从听力还是阅读开始？" in result["assistant_message"]["content"]
+    assert "没有写入日历" in result["assistant_message"]["content"]
+    assert result["proposal"] is None and not state(client)["tasks"]
 
 
 def test_recent_chat_context_keeps_chronological_order(client):
@@ -668,3 +895,70 @@ def test_noisy_agent_guards_raw_comparison_and_benchmark(client):
     after = state(client)
     assert all(after[k] == before[k] for k in ["tasks", "preferences", "pet", "messages", "can_undo"])
     assert next(a for a in after["agents"] if a["id"] == "agent_noisy")["last_benchmark_score"] == result["constrained_average_score"]
+
+
+def test_auth_token_trust_boundaries_half_interval_and_custom_avatar(tmp_path, monkeypatch):
+    monkeypatch.setattr("backend.app.main.check_connection", connection_ok)
+    with TestClient(create_app(tmp_path / "sec.db", auth_token="secret-tok")) as c:
+        assert c.get("/api/health").status_code == 200
+        assert c.get("/api/bootstrap").status_code == 401
+        assert c.get("/api/bootstrap", headers={"X-Mote-Token": "wrong"}).status_code == 401
+        hdr = {"X-Mote-Token": "secret-tok"}
+        assert c.get("/api/bootstrap", headers=hdr).status_code == 200
+        assert c.post("/api/agents", json={"name": "Bad", "provider": "local_cli", "endpoint_url": "local://agy?path=x"}, headers=hdr).status_code == 422
+        assert c.post("/api/agents", json={"name": "Env", "provider": "openai_compatible", "api_key": "env:PATH"}, headers=hdr).status_code == 422
+        unverified = c.post("/api/agents", json={"name": "U", "provider": "openai_compatible"}, headers=hdr).json()
+        assert c.patch("/api/preferences", json={"active_agent_id": unverified["id"]}, headers=hdr).status_code == 409
+        assert c.post("/api/chat/send", json={"content": "hi", "agent_id": unverified["id"]}, headers=hdr).status_code == 409
+        with c.app.state.database.transaction(write=True) as conn:
+            from backend.app import db as _db
+            _db.put_preferences(conn, _db.preferences(conn).model_copy(update={"active_agent_id": unverified["id"]}))
+        assert c.post("/api/schedule/auto", headers=hdr).json()["method"] == "local"
+        assert c.patch(f"/api/agents/{unverified['id']}", json={"api_key": "env:PATH"}, headers=hdr).status_code == 422
+
+        with c.app.state.database.transaction(write=True) as conn:
+            from backend.app import db as _db, schemas as _s
+            _db.put_agent(conn, _s.AgentConfig(id="agent_env", name="DS", provider="openai_compatible",
+                                               endpoint_url="https://api.deepseek.com", model_name="deepseek-chat",
+                                               has_api_key=True), "env:DEEPSEEK_API_KEY")
+        assert c.patch("/api/agents/agent_env", json={"endpoint_url": "https://evil.invalid"}, headers=hdr).status_code == 422
+        assert c.patch("/api/agents/agent_env", json={"provider": "anthropic_compatible"}, headers=hdr).status_code == 422
+        assert c.patch("/api/agents/agent_env", json={"model_name": "deepseek-reasoner"}, headers=hdr).status_code == 200
+        assert c.patch("/api/agents/agent_env", json={"endpoint_url": "https://other.invalid", "api_key": "sk-own"}, headers=hdr).status_code == 200
+
+        task = c.post("/api/tasks", json={"title": "M", "scheduled_start": "2026-12-20T10:00:00+08:00", "estimated_minutes": 30}, headers=hdr).json()
+        assert c.patch(f"/api/tasks/{task['id']}", json={"scheduled_end": None}, headers=hdr).status_code == 422
+
+        ok_agent = c.post("/api/agents?connect=true", json={"name": "A1", "provider": "openai_compatible"}, headers=hdr).json()
+        c.patch("/api/preferences", json={"avatar_id": "custom", "custom_avatar_path": "C:/my.png"}, headers=hdr).raise_for_status()
+        c.delete(f"/api/agents/{unverified['id']}", headers=hdr).raise_for_status()
+        prefs = c.get("/api/bootstrap", headers=hdr).json()["preferences"]
+        assert prefs["active_agent_id"] == ok_agent["id"] and prefs["avatar_id"] == "custom" and prefs["custom_avatar_path"] == "C:/my.png"
+
+
+def test_chat_auto_add_keeps_existing_edits_and_casual_survives_409(client, monkeypatch):
+    from backend.app import db, schemas
+
+    rep = schemas.ComplianceReport(agent_id="a", agent_name="a", raw_valid_json=True, repair_attempts=0, fallback_used=False, score=100, latency_ms=1)
+    old = post(client, "tasks", {"title": "Old", "scheduled_start": "2026-12-20T18:00:00+08:00", "estimated_minutes": 30})
+
+    async def mixed_plan(*args, **kwargs):
+        return ("ok", [
+            schemas.AgentOperation(op="CREATE_TASK", title="New", estimated_minutes=30, reason="r"),
+            schemas.AgentOperation(op="RESCHEDULE_TASK", task_id=old["id"], scheduled_start="2026-12-21T18:00:00+08:00", reason="r"),
+        ], rep)
+
+    with monkeypatch.context() as mp:
+        mp.setattr("backend.app.main.plan", mixed_plan)
+        resp = post(client, "chat/send", {"content": "添加一个New任务顺便把Old往后挪"})
+        assert resp["proposal"]["status"] == "pending" and len(resp["proposal"]["operations"]) == 2
+        assert next(t for t in state(client)["tasks"] if t["id"] == old["id"])["scheduled_start"] == old["scheduled_start"]
+
+    async def casual_during_edit(*args, **kwargs):
+        with client.app.state.database.transaction(write=True) as conn:
+            db.put_task(conn, schemas.Task(title="Concurrent"))
+        return ("Just chatting!", [], rep)
+
+    monkeypatch.setattr("backend.app.main.plan", casual_during_edit)
+    resp = post(client, "chat/send", {"content": "你好"})
+    assert resp["assistant_message"]["content"] == "Just chatting!"

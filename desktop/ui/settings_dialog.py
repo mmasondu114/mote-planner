@@ -514,7 +514,7 @@ class SettingsDialog(QDialog):
         )
         self._break_row = _PillChoiceRow(
             [(5, "5m"), (10, "10m"), (15, "15m"), (20, "20m")],
-            int(self._prefs.get("break_minutes") or 15),
+            int(15 if self._prefs.get("break_minutes") is None else self._prefs["break_minutes"]),
             parent=sec3,
         )
         for lbl_key, row_w in (

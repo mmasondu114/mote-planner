@@ -24,9 +24,16 @@ class VoiceDictationWorker(QThread):
         self.lang = lang
         self.timeout_sec = timeout_sec
         self._cancel = False
+        self._proc: subprocess.Popen | None = None
 
     def stop_listening(self) -> None:
         self._cancel = True
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
 
     def run(self) -> None:
         start = time.monotonic()
@@ -53,22 +60,37 @@ if ($res -ne $null -and $res.Text) {{
 $rec.Dispose()
 """
         try:
-            proc = subprocess.run(
+            flags = 0x08000000 if sys.platform == "win32" else 0
+            proc = subprocess.Popen(
                 ["powershell", "-NoProfile", "-Command", ps_script],
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=self.timeout_sec + 4,
+                creationflags=flags,
             )
+            self._proc = proc
+            if self._cancel:
+                proc.terminate()
+            try:
+                stdout, stderr = proc.communicate(timeout=self.timeout_sec + 4)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                stdout, stderr = proc.communicate()
+                if not self._cancel:
+                    self.fallback_ready.emit("Speech recognition timed out.")
+                return
+            finally:
+                self._proc = None
             elapsed = max(1.0, round(time.monotonic() - start, 1))
             if self._cancel:
                 return
-            text = (proc.stdout or "").strip()
+            text = (stdout or "").strip()
             if proc.returncode == 0 and text:
                 self.transcribed.emit(text, elapsed)
             else:
-                reason = (proc.stderr or "").strip().splitlines()[-1] if proc.stderr else "No speech detected."
+                reason = (stderr or "").strip().splitlines()[-1] if stderr else "No speech detected."
                 self.fallback_ready.emit(reason)
         except Exception as exc:
             if not self._cancel:

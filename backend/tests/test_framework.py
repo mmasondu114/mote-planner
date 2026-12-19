@@ -273,4 +273,138 @@ def test_local_cli_adapter_uses_selected_subscription_model(monkeypatch, tmp_pat
     assert "--model" in seen_cmd["cmd"] and "gemini-4-neon-high" in seen_cmd["cmd"]
 
 
+def test_anthropic_roles_and_enforcer_edge_cases(monkeypatch):
+    from datetime import timedelta
+    from backend.app.schemas import Task
+
+    captured = {}
+    responder = [None]
+    capture_http(monkeypatch, lambda req: responder[0](req))
+
+    def handle(req):
+        body = json.loads(req.content)
+        captured["roles"] = [m["role"] for m in body["messages"]]
+        return httpx.Response(200, json={"content": [{"type": "text", "text": 'A dict is `{"a": 1}`.'}]})
+
+    responder[0] = handle
+    history = [
+        {"role": "assistant", "content": "welcome"},
+        {"role": "user", "content": "u1"},
+        {"role": "user", "content": "u2"},
+    ]
+    summary, ops, report = asyncio.run(plan(
+        agent("anthropic_compatible"), "k", [], UserPreferences(),
+        {"kind": "chat", "content": "Python 字典怎么写？", "history": history}, now=BASE_TIME,
+    ))
+    assert captured["roles"] == ["user"] and summary == 'A dict is `{"a": 1}`.' and ops == []
+
+    # Chat fixed_start allows the model to choose a meeting duration without matching intake's default.
+    tomorrow_3pm = (BASE_TIME + timedelta(days=1)).replace(hour=15, minute=0).isoformat()
+    meet = json.dumps({"assistant_message": "好", "pet_mood": "calm", "pet_whisper": "好", "operations": [
+        {"op": "CREATE_TASK", "title": "开会", "fixed_start": tomorrow_3pm, "estimated_minutes": 60, "reason": "r"}]})
+    responder[0] = lambda _: httpx.Response(200, json={"choices": [{"message": {"content": meet}}]})
+    _, ops, _ = asyncio.run(plan(agent("openai_compatible"), "k", [], UserPreferences(),
+                                 {"kind": "chat", "content": "明天下午3点开会"}, now=BASE_TIME))
+    assert len(ops) == 1 and ops[0].estimated_minutes == 60
+
+    # Clean retry preserves assistant_message even though attempt 0 recorded a violation.
+    r1 = '```json\n' + json.dumps({"assistant_message": "bad", "pet_mood": "calm", "pet_whisper": "ok", "operations": [
+        {"op": "CREATE_TASK", "title": "Read", "estimated_minutes": 30, "reason": "r"}]}) + '\n```'
+    slot = BASE_TIME.replace(hour=18, minute=0)
+    r2 = json.dumps({"assistant_message": "已为你安排好阅读！", "pet_mood": "calm", "pet_whisper": "好", "operations": [
+        {"op": "CREATE_TASK", "title": "Read", "estimated_minutes": 30, "reason": "r",
+         "scheduled_start": slot.isoformat(), "scheduled_end": (slot + timedelta(minutes=30)).isoformat()}]})
+    replies = iter([r1, r2])
+    responder[0] = lambda _: httpx.Response(200, json={"choices": [{"message": {"content": next(replies)}}]})
+    summary, ops, report = asyncio.run(plan(agent("openai_compatible"), "k", [], UserPreferences(),
+                                            {"kind": "chat", "content": "添加阅读30分钟"}, now=BASE_TIME))
+    assert summary == "已为你安排好阅读！" and report.violations
+
+    # Benchmark scores unusable C5 response as 0 instead of raising AgentError.
+    responder[0] = lambda _: httpx.Response(200, json={"choices": [{"message": {"content": '{"bad": 1}'}}]})
+    bench = asyncio.run(run_benchmark(agent("openai_compatible"), "k"))
+    c5 = next(c for c in bench.cases if c.case_id == "C5_OVERCAPACITY_CONFLICT")
+    assert not c5.passed and c5.raw_score == 0 and c5.constrained_score == 0
+
+    # Enforcer push_tomorrow repair matches scheduler.quick_operations (already tomorrow -> day after, keeps other task).
+    tom = (BASE_TIME + timedelta(days=1)).replace(hour=18, minute=0)
+    t_move = Task(id="m", title="Move", estimated_minutes=30, scheduled_start=tom, scheduled_end=tom + timedelta(minutes=30), created_at=BASE_TIME, updated_at=BASE_TIME)
+    t_stay = Task(id="s", title="Stay", estimated_minutes=30, scheduled_start=slot, scheduled_end=slot + timedelta(minutes=30), created_at=BASE_TIME, updated_at=BASE_TIME)
+    bad_push = json.dumps({"assistant_message": "ok", "pet_mood": "calm", "pet_whisper": "ok", "operations": [
+        {"op": "RESCHEDULE_TASK", "task_id": "m", "scheduled_start": slot.isoformat(), "reason": "r"}]})
+    responder[0] = lambda _: httpx.Response(200, json={"choices": [{"message": {"content": bad_push}}]})
+    _, ops, _ = asyncio.run(plan(agent("openai_compatible"), "k", [t_move, t_stay], UserPreferences(),
+                                 {"kind": "quick", "signal": "push_tomorrow", "task_id": "m"}, now=BASE_TIME))
+    assert len(ops) == 1 and ops[0].task_id == "m" and ops[0].scheduled_start.date() == (BASE_TIME + timedelta(days=2)).date()
+
+    # Global push_tomorrow (task_id=None) also repairs via quick_operations using base context preferences.
+    from backend.app import scheduler as _sched
+    seen_modes = []
+    orig_quick = _sched.quick_operations
+    with monkeypatch.context() as mp:
+        mp.setattr(_sched, "quick_operations", lambda t, p, r, n=None: (seen_modes.append(p.energy_mode), orig_quick(t, p, r, n))[1])
+        bad_global = json.dumps({"assistant_message": "ok", "pet_mood": "calm", "pet_whisper": "ok", "operations": [
+            {"op": "SET_ENERGY_MODE", "energy_mode": "low_energy", "reason": "r"},
+            {"op": "RESCHEDULE_TASK", "task_id": "m", "scheduled_start": slot.isoformat(), "reason": "r"},
+        ]})
+        responder[0] = lambda _: httpx.Response(200, json={"choices": [{"message": {"content": bad_global}}]})
+        _, ops, _ = asyncio.run(plan(agent("openai_compatible"), "k", [t_move, t_stay], UserPreferences(),
+                                     {"kind": "quick", "signal": "push_tomorrow"}, now=BASE_TIME))
+    assert seen_modes and all(m == "normal" for m in seen_modes)
+    assert len(ops) == 1 and ops[0].task_id == "s" and ops[0].scheduled_start.date() == tom.date()
+
+
+def test_local_cli_cmd_uses_stdin_handles_shims_ps1_and_url_encoding(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from backend.app.agent_framework import discovery
+
+    seen = []
+
+    def fake_run(cmd, **kwargs):
+        seen.append((list(cmd), kwargs.get("input")))
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(adapters.subprocess, "run", fake_run)
+    raw_cmd = tmp_path / "gemini.cmd"
+    raw_cmd.write_text("@echo off\r\n", encoding="utf-8")
+    adapters._run_local_cli_sync("gemini", str(raw_cmd), "gemini-2.5", 'Data:\n{"a":"b" & calc}')
+    assert seen[-1][0][:3] == ["cmd.exe", "/c", str(raw_cmd)] and 'calc' not in " ".join(seen[-1][0])
+    assert seen[-1][1] == 'Data:\n{"a":"b" & calc}'
+    with pytest.raises(adapters.AgentError):
+        adapters._run_local_cli_sync("gemini", str(raw_cmd), "bad&model", "hi")
+
+    js = tmp_path / "node_modules" / "pkg" / "cli.js"
+    js.parent.mkdir(parents=True)
+    js.write_text("", encoding="utf-8")
+    shim = tmp_path / "claude.cmd"
+    shim.write_text('"%_prog%" "%dp0%\\node_modules\\pkg\\cli.js" %*\r\n', encoding="utf-8")
+    assert adapters._cli_cmd(str(shim)) == ["node", str(js)]
+
+    ps1 = tmp_path / "codex.ps1"
+    ps1.write_text("", encoding="utf-8")
+    assert adapters._cli_cmd(str(ps1))[0] == "powershell.exe" and adapters._cli_cmd(str(ps1))[-1] == str(ps1)
+    for bad_agy in (raw_cmd, ps1):
+        with pytest.raises(adapters.AgentError):
+            adapters._run_local_cli_sync("agy", str(bad_agy), "gemini-1", "hi")
+
+    tricky = tmp_path / "a+b#c&d" / "agy.exe"
+    tricky.parent.mkdir()
+    tricky.touch()
+    monkeypatch.setattr(discovery, "_find_cli", lambda name, *a, **kw: str(tricky) if name == "agy" else None)
+    monkeypatch.setattr(discovery, "_discover_agy_models", lambda p: [{"id": "gemini-1"}])
+    tools = discovery.discover_local_agents()
+    ep = next(t["endpoint_url"] for t in tools if t["tool_id"] == "gemini")
+    assert adapters._parse_local_cli_endpoint(ep) == ("agy", str(tricky))
+
+    # Legacy unencoded Windows path matches newly percent-encoded discovery endpoint in check_connection.
+    plain = tmp_path / "agy.exe"
+    plain.touch()
+    monkeypatch.delenv("MOTE_DISABLE_LOCAL_CLI", raising=False)
+    monkeypatch.setattr(discovery, "_find_cli", lambda name, *a, **kw: str(plain) if name == "agy" else None)
+    monkeypatch.setattr(adapters, "_run_local_cli_sync", lambda *a, **kw: "OK")
+    legacy = AgentConfig(id="agent_local_gemini", name="Gemini", provider="local_cli",
+                         endpoint_url=f"local://agy?path={plain}", model_name="gemini-1")
+    assert asyncio.run(adapters.check_connection(legacy, None)).status == "ok"
+
+
 

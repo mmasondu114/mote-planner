@@ -38,9 +38,10 @@ class ApiWorker(QThread):
 class MoteApiClient:
     """Typed synchronous httpx wrapper (always invoke via ApiWorker from Qt UI)."""
 
-    def __init__(self, base_url: str = "http://127.0.0.1:8765", timeout: float = 30.0) -> None:
+    def __init__(self, base_url: str = "http://127.0.0.1:8765", timeout: float = 30.0, api_token: str | None = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self._headers = {"X-Mote-Token": api_token} if api_token else {}
 
     def _request(
         self,
@@ -59,6 +60,7 @@ class MoteApiClient:
             resp = client.request(
                 method,
                 url,
+                headers=self._headers,
                 json=json,
                 params=params,
                 files=files,
@@ -140,6 +142,7 @@ class MoteApiClient:
         *,
         hint: str = "",
         from_chat: bool = False,
+        message_id: str | None = None,
         language: str = "zh",
         auto_propose: bool = True,
         agent_id: str | None = None,
@@ -149,6 +152,7 @@ class MoteApiClient:
             "image_base64": base64.b64encode(raw_bytes).decode("ascii"),
             "hint": hint,
             "from_chat": from_chat,
+            "message_id": message_id,
             "language": language,
             "auto_propose": auto_propose,
         }
@@ -190,6 +194,9 @@ class MoteApiClient:
     def dismiss_proposal(self, proposal_id: str) -> dict[str, Any]:
         return self._request("POST", f"/api/proposals/{proposal_id}/dismiss")
 
+    def auto_schedule(self) -> dict[str, Any]:
+        return self._request("POST", "/api/schedule/auto", read_timeout=90)
+
     def undo_schedule(self) -> dict[str, Any]:
         return self._request("POST", "/api/schedule/undo")
 
@@ -202,12 +209,14 @@ class MoteApiClient:
         content: str,
         *,
         input_mode: str = "text",
+        message_id: str | None = None,
         agent_id: str | None = None,
         language: str = "zh",
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "content": content,
             "input_mode": input_mode,
+            "message_id": message_id,
             "language": language,
         }
         if agent_id:
@@ -234,8 +243,11 @@ class MoteApiClient:
     def get_agent_models(self) -> dict[str, Any]:
         return self._request("GET", "/api/agents/models")
 
-    def quick_connect_agent(self, tool_id: str) -> dict[str, Any]:
-        return self._request("POST", "/api/agents/quick-connect", json={"tool_id": tool_id}, read_timeout=100)
+    def quick_connect_agent(self, tool_id: str, model_name: str = "") -> dict[str, Any]:
+        payload = {"tool_id": tool_id}
+        if model_name:
+            payload["model_name"] = model_name
+        return self._request("POST", "/api/agents/quick-connect", json=payload, read_timeout=100)
 
     def launch_local_agent(self, tool_id: str) -> dict[str, Any]:
         return self._request("POST", "/api/agents/launch", json={"tool_id": tool_id})

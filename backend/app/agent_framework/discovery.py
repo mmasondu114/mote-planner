@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -11,59 +12,72 @@ import time
 import webbrowser
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 _CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
-_AGY_MODELS_CACHE: tuple[float, list[dict[str, str]]] = (0.0, [])
+_CLI_CATALOGS: dict[tuple[str, ...], tuple[float, str]] = {}
 
 
-def _read_codex_default_model() -> str:
-    cfg = Path.home() / ".codex" / "config.toml"
-    if not cfg.is_file():
-        return "default"
+def _codex_models() -> list[str]:
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    default = "default"
     try:
-        text = cfg.read_text(encoding="utf-8", errors="ignore")
-        m = re.search(r'^\s*model\s*=\s*"([^"]+)"', text, re.M)
-        if m and m.group(1).strip():
-            return m.group(1).strip()
+        config = (home / "config.toml").read_text(encoding="utf-8", errors="replace")
+        match = re.search(r'^\s*model\s*=\s*"([^"]+)"', config, re.M)
+        if match and match[1].strip():
+            default = match[1].strip()
     except OSError:
         pass
-    return "default"
+    try:
+        cache = json.loads((home / "models_cache.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return [default]
+    items = cache.get("models") if isinstance(cache, dict) else None
+    if not isinstance(items, list):
+        return [default]
+    visible = [m["slug"] for m in items if isinstance(m, dict) and m.get("visibility") == "list"
+               and isinstance(m.get("slug"), str) and re.fullmatch(r"[\w.:-]+", m["slug"])]
+    return list(dict.fromkeys([default, *visible]))
+
+
+def _cli_catalog(cli: str | None, *args: str) -> str:
+    if not cli or os.environ.get("MOTE_DISABLE_LOCAL_CLI") == "1":
+        return ""
+    command = (cli, *args)
+    now = time.monotonic()
+    fetched, output = _CLI_CATALOGS.get(command, (0, ""))
+    if output and now - fetched < 300:
+        return output
+    try:
+        proc = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              stdin=subprocess.DEVNULL, timeout=8, creationflags=_CREATE_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode or not proc.stdout:
+        return ""
+    _CLI_CATALOGS[command] = (now, proc.stdout)
+    return proc.stdout
 
 
 def _discover_agy_models(agy_cli: str | None) -> list[dict[str, str]]:
-    """Fetch real available models from the user's local agy subscription (cached 5 min, 8s timeout)."""
-    global _AGY_MODELS_CACHE
-    if not agy_cli or os.environ.get("MOTE_DISABLE_LOCAL_CLI") == "1":
-        return []
-    now = time.monotonic()
-    if _AGY_MODELS_CACHE[1] and (now - _AGY_MODELS_CACHE[0]) < 300.0:
-        return list(_AGY_MODELS_CACHE[1])
+    found = []
+    for line in _cli_catalog(agy_cli, "models").splitlines():
+        mid, _, label = line.strip().partition("\t")
+        if re.fullmatch(r"(?:gemini|claude)-[\w.:-]+", mid):
+            found.append({"id": mid, "label": label or mid})
+    return found
+
+
+def _native_gemini_models(cli: str | None) -> list[str]:
+    output = _cli_catalog(cli, "--list-models", "--output-format", "json")
     try:
-        proc = subprocess.run(
-            [agy_cli, "models"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            stdin=subprocess.DEVNULL,
-            timeout=8.0,
-            creationflags=_CREATE_NO_WINDOW,
-        )
-        if proc.returncode:
-            return []
-        found: list[dict[str, str]] = []
-        for line in (proc.stdout or "").splitlines():
-            parts = line.strip().split("\t")
-            if len(parts) >= 1 and parts[0] and not parts[0].lower().startswith("fetching"):
-                mid = parts[0].strip()
-                label = parts[1].strip() if len(parts) > 1 else mid
-                if re.match(r"^[a-zA-Z0-9._:-]+$", mid):
-                    found.append({"id": mid, "label": label})
-        if found:
-            _AGY_MODELS_CACHE = (now, found)
-        return found
-    except (OSError, subprocess.SubprocessError):
+        items = json.loads(output)
+    except ValueError:
         return []
+    if not isinstance(items, list):
+        return []
+    ids = [m.get("modelId") or m.get("id") for m in items if isinstance(m, dict)]
+    return [mid for mid in ids if isinstance(mid, str) and re.fullmatch(r"gemini-[\w.:-]+", mid)]
 
 
 def list_model_catalog(tools=None) -> dict[str, list[str]]:
@@ -157,10 +171,16 @@ def discover_local_agents() -> list[dict[str, Any]]:
         kind = "codex" if tool_id == "codex" else brand
         if via_agy:
             cli, kind = agy_cli, ("agy" if brand == "gemini" else "agy-claude")
+        endpoints = {}
         if cli:
-            models = subscription if via_agy else [_read_codex_default_model() if kind == "codex" else "default"]
-            provider, endpoint = "local_cli", f"local://{kind}?path={cli}"
+            models = subscription if via_agy else (_codex_models() if kind == "codex" else ["default"])
+            provider, endpoint = "local_cli", f"local://{kind}?path={quote(cli, safe='')}"
             detail, badge, badge_en = Path(cli).name, "本机 CLI", "Local CLI"
+            if brand == "gemini":
+                endpoints = dict.fromkeys(models, endpoint)
+                for mid in _native_gemini_models(gemini_cli):
+                    endpoints.setdefault(mid, f"local://gemini?path={quote(gemini_cli, safe='')}")
+                models = list(endpoints)
             key = None
         elif os.environ.get(key, "").strip():
             provider = "anthropic_compatible" if brand == "claude" else "openai_compatible"
@@ -174,6 +194,7 @@ def discover_local_agents() -> list[dict[str, Any]]:
         tools.append(dict(tool_id=tool_id, name=name, name_en=name, brand_avatar_id="ai_" + brand,
                           detected=True, can_connect=bool(provider), provider=provider, endpoint_url=endpoint,
                           models=models, model_name=models[0] if models else "", env_key_var=key,
+                          model_endpoints=endpoints,
                           badge_zh=badge, badge_en=badge_en, detail=detail,
                           launch_kind="app" if app else "url", launch_target=app or website))
 

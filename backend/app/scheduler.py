@@ -206,7 +206,7 @@ def _first_gap(intervals, cursor, right, pause, minimum=MINUTE):
     return None
 
 
-def _first_block(intervals, prefs, start, wanted, deadline, selected_start=None):
+def _first_block(intervals, prefs, start, wanted, deadline, selected_start=None, *, whole_blocks=False):
     """Find the earliest usable portion, including gaps before a locked slot."""
     pause = prefs.break_minutes * MINUTE
     day = start.date()
@@ -215,6 +215,10 @@ def _first_block(intervals, prefs, start, wanted, deadline, selected_start=None)
         if selected_start and day == selected_start.date():
             left = selected_start
             right = datetime.combine(day + timedelta(days=1), time.min, start.tzinfo)
+        minimum = MINUTE
+        if whole_blocks:
+            # Don't turn a short gap at the end of the day into a second to-do.
+            minimum = min(right - left, min(wanted, prefs.max_block_minutes, prefs.daily_focus_minutes) * MINUTE)
         cursor = max(start, left)
         if deadline and cursor >= deadline:
             return None
@@ -222,14 +226,14 @@ def _first_block(intervals, prefs, start, wanted, deadline, selected_start=None)
             right = min(right, deadline)
         available = prefs.daily_focus_minutes * MINUTE - _day_usage(intervals, day, start.tzinfo)
         block = min(wanted * MINUTE, prefs.max_block_minutes * MINUTE, available)
-        if block >= MINUTE:
-            slot = _first_gap(intervals, cursor, right, pause)
+        if block >= minimum:
+            slot = _first_gap(intervals, cursor, right, pause, minimum)
             if slot:
                 return slot[0], int(min(block, slot[1]) // MINUTE)
         day += timedelta(days=1)
 
 
-def schedule_tasks(tasks, prefs, now=None, *, earliest=None, order=None, selected_start=None):
+def schedule_tasks(tasks, prefs, now=None, *, earliest=None, order=None, selected_start=None, whole_blocks=False):
     """Pack open work by urgency. Each split preserves its remaining minutes as a task."""
     now = _now(now)
     earliest = earliest or {}
@@ -245,7 +249,8 @@ def schedule_tasks(tasks, prefs, now=None, *, earliest=None, order=None, selecte
     for task in sorted(movable, key=lambda t: (ranks.get(t.id, len(ranks)), _priority(t))):
         cursor = max(now, earliest.get(task.id, now), selected_start or now).astimezone(now.tzinfo)
         while True:
-            slot = _first_block(intervals, prefs, cursor, task.estimated_minutes, task.deadline, selected_start)
+            slot = _first_block(intervals, prefs, cursor, task.estimated_minutes, task.deadline, selected_start,
+                                whole_blocks=whole_blocks)
             if slot is None:
                 if task.scheduled_start or task.scheduled_end:
                     operations.append(AgentOperation(op="RESCHEDULE_TASK", task_id=task.id,
@@ -268,6 +273,31 @@ def schedule_tasks(tasks, prefs, now=None, *, earliest=None, order=None, selecte
             existing.add(task.id)
             cursor = end + prefs.break_minutes * MINUTE
     return operations
+
+
+def schedule_backlog(tasks, prefs, now, suggested):
+    """Fit suggestions into free time. Never give up a feasible deadline for a model suggestion."""
+    energy = ["low", "medium", "high"] if prefs.energy_mode == "low_energy" else ["high", "medium", "low"]
+    pending = [t for t in tasks if not t.locked and t.status in OPEN]
+    pending.sort(key=lambda t: (t.deadline is None, t.deadline, t.priority,
+                                energy.index(t.energy_required), t.created_at, t.id))
+    order = [t.id for t in pending]
+    local = schedule_tasks(tasks, prefs, now, order=order, whole_blocks=True)
+    # Only use suggestions that fit the task's first available day and focus window.
+    starts = {}
+    for op in local:
+        hint = suggested.get(op.task_id)
+        if hint and op.scheduled_start:
+            left, right = _window(op.scheduled_start.date(), prefs.preferred_window, now.tzinfo)
+            if left <= hint <= right - (op.scheduled_end - op.scheduled_start):
+                starts[op.task_id] = hint
+    if not starts:
+        return local, False
+    fitted = schedule_tasks(tasks, prefs, now, order=order, earliest=starts, whole_blocks=True)
+    blocked = {op.task_id for op in local if op.op == "FLAG_CONFLICT"}
+    if any(op.op == "FLAG_CONFLICT" and op.task_id not in blocked for op in fitted):
+        return local, False
+    return fitted, True
 
 
 def schedule_violations(tasks, prefs, now=None):

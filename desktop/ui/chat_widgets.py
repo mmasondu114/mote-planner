@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 from .animations import install_motion
+from .model_picker import ModelPicker
 from .pet_widget import MoteOrbAvatar, MotePetWidget, detect_agent_persona
 from .task_widgets import UrgentDropInDialog
 from .theme import (
@@ -163,7 +164,7 @@ _T: dict[str, tuple[str, str]] = {
     "empty_title": ("随时可以聊点什么", "What's on your mind?"),
     "empty_body": ("平时正常聊天就行；需要记任务、发截图或临时改计划时直接说。",
                    "Chat naturally anytime—or drop tasks, screenshots, and schedule changes whenever needed."),
-    "model_tip": ("选择或输入该套餐要使用的模型，回车生效", "Pick or type a model ID for this plan (Enter to apply)"),
+    "model_tip": ("闪电标记为轻量或低推理选项。选择或输入模型 ID，验证成功后切换。", "The bolt marks lightweight or low-effort models. Changes are tested before saving."),
 }
 
 _CHANGE_TONES = {
@@ -437,7 +438,7 @@ class ProposalDiffCard(QFrame):
             self._trial_timer.start(250)
 
     def show_trial(self, edits: dict, proposal: dict | None) -> None:
-        if edits != self.edits():
+        if not edits or edits != self.edits():
             return
         self._update_preview.setEnabled(True)
         if not proposal:
@@ -743,6 +744,7 @@ class ProposalDiffCard(QFrame):
 # Chat bubble
 # ---------------------------------------------------------------------------
 class ChatBubbleWidget(QFrame):
+    retry_requested = Signal(str)
     calendar_requested = Signal(str)
     proposal_apply_clicked = Signal(str)
     proposal_dismiss_clicked = Signal(str)
@@ -785,6 +787,7 @@ class ChatBubbleWidget(QFrame):
         edits = self._card.edits() if self._card and proposal and proposal["id"] == self._card.proposal_id else {}
         clear_layout(self._root)
         self._content = self._bubble = self._card = None
+        self.retry_btn = None
         msg, lang = self._message, self._lang
         role = msg.get("role") or "assistant"
         content = str(msg.get("content") or "")
@@ -876,9 +879,26 @@ class ChatBubbleWidget(QFrame):
             bl.addWidget(card)
             self._card = card
         self._bubble = bubble
-        col.addWidget(bubble)
+        col.addWidget(bubble, 0, Qt.AlignmentFlag.AlignRight if user else Qt.AlignmentFlag.AlignLeft)
 
         if user:
+            if msg.get("reply_status") in {"failed", "pending"}:
+                row = QHBoxLayout()
+                row.addStretch(1)
+                detail = msg.get("reply_error") or ("Reply interrupted" if lang == "en" else "上次回复中断")
+                error = QLabel()
+                error.setTextFormat(Qt.TextFormat.PlainText)
+                error.setText(detail)
+                error.setWordWrap(True)
+                error.setStyleSheet(f"color: {COLORS['danger']}; font-size: 12px;")
+                error.ensurePolished()
+                error.setFixedWidth(min(310, error.fontMetrics().horizontalAdvance(detail) + 4))
+                error.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                row.addWidget(error)
+                self.retry_btn = make_button("Retry" if lang == "en" else "重试", "ChipButton")
+                self.retry_btn.clicked.connect(lambda: self.retry_requested.emit(msg["id"]))
+                row.addWidget(self.retry_btn)
+                col.addLayout(row)
             self._root.addStretch(1)
             self._root.addLayout(col)
         else:
@@ -1245,6 +1265,8 @@ class MultimodalInputBar(QFrame):
             self._edit.setPlaceholderText(_t("ph", lang))
         for btn, _key in self._signal_btns.values():
             btn.setEnabled(not self._busy)
+        for btn in (self._mic_btn, self._sample_btn, self._rec_sample, self._photo_btn):
+            btn.setEnabled(not self._busy)
         self._sync_send()
 
     def _sync_send(self) -> None:
@@ -1345,6 +1367,7 @@ class MultimodalInputBar(QFrame):
 # Chat page
 # ---------------------------------------------------------------------------
 class AIChatPage(QWidget):
+    retry_requested = Signal(str)
     calendar_requested = Signal(str)
     send_text = Signal(str)
     voice_record_toggled = Signal(bool)
@@ -1369,6 +1392,7 @@ class AIChatPage(QWidget):
         self._pet: dict = {}
         self._agent: dict | None = None
         self._model_catalog: dict[str, list[str]] = {}
+        self._model_endpoints: dict[str, str] = {}
         self._persona_zh = "Mote"
         self._persona_en = "Mote"
         self._busy = False
@@ -1393,10 +1417,10 @@ class AIChatPage(QWidget):
         self._agent_btn = make_button("", "SecondaryButton", icon="nodes", icon_color=COLORS["brand"])
         self._agent_btn.clicked.connect(self.open_agents_requested)
         install_motion(self._agent_btn, rest_y=1.2, hover_y=4.2, press_y=0.0)
-        self._model_combo = QComboBox(self)
+        self._model_combo = ModelPicker(self)
         self._model_combo.setEditable(True)
         self._model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self._model_combo.setFixedWidth(186)
+        self._model_combo.setFixedWidth(260)
         self._model_combo.setFixedHeight(34)
         self._model_combo.activated.connect(self._on_model_picked)
         if self._model_combo.lineEdit() is not None:
@@ -1521,6 +1545,12 @@ class AIChatPage(QWidget):
         else:
             self._messages, self._signatures = new, sigs
             self._rebuild()
+        if self._busy:
+            for bubble in self._bubbles:
+                if bubble.retry_btn:
+                    bubble.retry_btn.setEnabled(False)
+                if bubble.proposal_card():
+                    bubble.proposal_card().setEnabled(False)
         scroll_to_bottom_later(self._scroll)
 
     def set_pet(self, pet: dict) -> None:
@@ -1535,7 +1565,8 @@ class AIChatPage(QWidget):
         self._agent = dict(agent) if agent else None
         self._update_agent()
 
-    def set_model_catalog(self, catalog: dict[str, list[str]]) -> None:
+    def set_model_catalog(self, catalog: dict[str, list[str]], endpoints: dict[str, str] | None = None) -> None:
+        self._model_endpoints = endpoints or {}
         self._model_catalog = {str(k): list(v) for k, v in (catalog or {}).items()}
         self._update_agent()
 
@@ -1547,10 +1578,6 @@ class AIChatPage(QWidget):
     def scroll_to_bottom(self) -> None:
         """Scroll message list cleanly to the very bottom (handles deferred layout heights on page switch)."""
         scroll_to_bottom_later(self._scroll)
-        QTimer.singleShot(
-            60,
-            lambda: self._scroll.verticalScrollBar().setValue(self._scroll.verticalScrollBar().maximum()),
-        )
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
@@ -1570,10 +1597,13 @@ class AIChatPage(QWidget):
         self._busy = bool(busy)
         self._busy_bar.set_running(self._busy)
         for bubble in self._bubbles:
+            if bubble.retry_btn:
+                bubble.retry_btn.setEnabled(not self._busy)
             card = bubble.proposal_card()
             if card:
-                card.setEnabled(not busy)
+                card.setEnabled(not self._busy)
         self.input_bar.set_busy(self._busy)
+        self._model_combo.setEnabled(not self._busy)
         self._clear_btn.setEnabled(not self._busy)
         self.pet.set_mood("thinking" if self._busy else (self._pet.get("mood") or "calm"))
         if self._busy:
@@ -1591,11 +1621,13 @@ class AIChatPage(QWidget):
     @staticmethod
     def _signature(m: dict) -> tuple:
         prop = m.get("proposal") or {}
-        return (m.get("id"), len(str(m.get("content") or "")), prop.get("status"), prop.get("stale"),
+        return (m.get("id"), m.get("content"), m.get("reply_status"), m.get("reply_error"),
+                prop.get("status"), prop.get("stale"),
                 prop.get("replaced_by"))
 
     def _make_bubble(self, m: dict) -> ChatBubbleWidget:
         b = ChatBubbleWidget(m, self._lang)
+        b.retry_requested.connect(self.retry_requested)
         b.calendar_requested.connect(self.calendar_requested)
         b.proposal_apply_clicked.connect(self.proposal_apply_clicked)
         b.proposal_dismiss_clicked.connect(self.proposal_dismiss_clicked)
@@ -1657,10 +1689,10 @@ class AIChatPage(QWidget):
         self._whisper.set_full_text(str(whisper or pet.get("whisper") or _t("page_sub", lang)))
 
     def _on_model_picked(self, *_args) -> None:
-        if not self._agent:
+        if not self._agent or not self._model_combo.isEnabled():
             return
         aid = str(self._agent.get("id") or "")
-        model = self._model_combo.currentText().strip()
+        model = self._model_combo.model_id()
         if aid and model and model != str(self._agent.get("model_name") or "").strip():
             self.model_changed.emit(aid, model)
 
@@ -1685,15 +1717,7 @@ class AIChatPage(QWidget):
             brand_aid, _, _ = detect_agent_persona(agent, fallback_avatar_id=None)
             cur_model = str(agent.get("model_name") or "").strip()
             choices = list(self._model_catalog.get(brand_aid or "", [])) if agent.get("provider") == "local_cli" else []
-            if cur_model and cur_model not in choices:
-                choices.insert(0, cur_model)
-            self._model_combo.blockSignals(True)
-            self._model_combo.clear()
-            for m in choices:
-                self._model_combo.addItem(m)
-            if cur_model:
-                self._model_combo.setCurrentText(cur_model)
-            self._model_combo.blockSignals(False)
+            self._model_combo.set_models(choices, cur_model, self._model_endpoints if choices else {})
             self._model_combo.show()
         else:
             self._model_combo.hide()

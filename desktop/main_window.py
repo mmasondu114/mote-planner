@@ -5,17 +5,22 @@ from __future__ import annotations
 import os
 from datetime import datetime
 from typing import Any, Callable
+from uuid import uuid4
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QInputDialog,
+    QLineEdit,
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -63,6 +68,13 @@ _NAV_T: dict[str, tuple[str, str]] = {
     "toast_no_undo": ("没有可撤销的排期调整。", "No schedule changes left to undo."),
     "toast_undone": ("已撤销上一次排期调整，任务已恢复。", "Reverted last schedule change."),
     "toast_task_created": ("已添加到日历！", "Task added to calendar!"),
+    "toast_todo_created": ("已加入待办，可点「AI 排期」安排时间。", "To-do saved. Use AI Schedule to find a time."),
+    "schedule_empty": ("没有需要排期的待办。", "No tasks need scheduling."),
+    "schedule_ai": ("AI 已安排 {n} 个时段，可撤销。", "AI scheduled {n} blocks. You can undo this."),
+    "schedule_local": ("本地排期已安排 {n} 个时段，可撤销。", "Scheduled {n} blocks locally. You can undo this."),
+    "schedule_fallback": ("AI 未给出可用时段，已在本地安排 {n} 个时段，可撤销。",
+                          "AI returned no usable times. Scheduled {n} blocks locally. You can undo this."),
+    "schedule_conflicts": ("{n} 项待办在截止前没有合适的空档。", "No time before the deadline for {n} tasks."),
     "toast_task_updated": ("任务已更新。", "Task updated."),
     "toast_task_deleted": ("已删除任务。", "Task deleted."),
     "toast_early_done": ("太棒了！提前完成这项任务，AI 娘给你点个赞！", "Awesome! Finished early — high five from AI-chan!"),
@@ -99,9 +111,10 @@ def _tr(key: str, lang: str, **kwargs: Any) -> str:
 class MoteMainWindow(QMainWindow):
     """Top-level pure PySide6 application shell with 2 primary pages + Settings / Onboarding / Agent Hub."""
 
-    def __init__(self, base_url: str = "http://127.0.0.1:8765", parent: QWidget | None = None) -> None:
+    def __init__(self, base_url: str = "http://127.0.0.1:8765", parent: QWidget | None = None,
+                 *, api_token: str | None = None) -> None:
         super().__init__(parent)
-        self.api = MoteApiClient(base_url=base_url)
+        self.api = MoteApiClient(base_url=base_url, api_token=api_token)
         self._lang = "zh"
         self._sort_by = "scheduled"
         self._status_filter = "all"
@@ -112,11 +125,13 @@ class MoteMainWindow(QMainWindow):
         self._messages: list[dict[str, Any]] = []
         self._agents: list[dict[str, Any]] = []
         self._model_catalog: dict[str, list[str]] = {}
+        self._model_endpoints: dict[str, str] = {}
         self._protocol_spec: dict[str, Any] = {}
         self._can_undo = False
         self._persona_zh = "Mote"
         self._persona_en = "Mote"
         self._pending_chat: dict | None = None
+        self._failed_chat: dict[str, dict] = {}
         self._welcome_shown = False
 
         self._workers: list[ApiWorker] = []
@@ -137,7 +152,7 @@ class MoteMainWindow(QMainWindow):
 
         QShortcut(QKeySequence("Ctrl+1"), self, activated=lambda: self.switch_page(0))
         QShortcut(QKeySequence("Ctrl+2"), self, activated=lambda: self.switch_page(1))
-        QShortcut(QKeySequence("Ctrl+Z"), self, activated=self._on_undo)
+        QShortcut(QKeySequence("Ctrl+Z"), self, activated=self._on_undo_shortcut)
 
         QTimer.singleShot(30, self.load_bootstrap)
 
@@ -317,6 +332,7 @@ class MoteMainWindow(QMainWindow):
         self.task_page.task_push_later_clicked.connect(self._on_task_push_later)
         self.task_page.task_lock_clicked.connect(self._on_task_lock_toggle)
         self.task_page.task_create_requested.connect(self._on_task_create)
+        self.task_page.auto_schedule_requested.connect(self._on_auto_schedule)
         self.task_page.task_quick_batch_requested.connect(self._on_task_quick_batch)
         self.task_page.task_edit_requested.connect(self._on_task_edit)
         self.task_page.task_delete_requested.connect(self._on_task_delete)
@@ -330,6 +346,7 @@ class MoteMainWindow(QMainWindow):
 
         # Page 2: AI Chat signals
         self.chat_page.send_text.connect(self._on_chat_send)
+        self.chat_page.retry_requested.connect(self._retry_chat)
         self.chat_page.voice_record_toggled.connect(self._on_voice_toggled)
         self.chat_page.voice_sample_requested.connect(self._on_voice_sample)
         self.chat_page.image_attached.connect(self._on_chat_image)
@@ -395,6 +412,9 @@ class MoteMainWindow(QMainWindow):
 
     def _set_busy(self, busy: bool) -> None:
         self._undo_btn.setEnabled(self._can_undo and not busy)
+        self._demo_btn.setEnabled(not busy)
+        self._agents_btn.setEnabled(not busy)
+        self._settings_btn.setEnabled(not busy)
         self.task_page.set_busy(busy)
         self.chat_page.set_busy(busy)
         if self._onboarding_dlg and self._onboarding_dlg.isVisible():
@@ -514,7 +534,15 @@ class MoteMainWindow(QMainWindow):
         self._tasks = list(data.get("tasks") or [])
         self._preferences = dict(data.get("preferences") or {})
         self._pet = dict(data.get("pet") or {})
-        self._messages = list(data.get("messages") or [])
+        # Keep failed requests that never reached the local server, including image bytes for retry.
+        pending_id = (self._pending_chat or {}).get("id")
+        messages = {m["id"]: m for m in data.get("messages") or [] if m["id"] != pending_id}
+        for mid, failed in list(self._failed_chat.items()):
+            if mid in messages and messages[mid].get("reply_status", "complete") == "complete":
+                del self._failed_chat[mid]
+            elif mid != pending_id:
+                messages[mid] = failed
+        self._messages = list(messages.values())
         self._agents = list(data.get("agents") or [])
         self._can_undo = bool(data.get("can_undo", False))
 
@@ -522,7 +550,7 @@ class MoteMainWindow(QMainWindow):
         set_active_click_effect(self._preferences.get("click_effect") or "sparkle")
         set_active_click_intensity(self._preferences.get("click_effect_intensity") or "medium")
 
-        self._undo_btn.setEnabled(self._can_undo)
+        self._undo_btn.setEnabled(self._can_undo and not self._busy_requests)
         self.task_page.set_energy_mode(str(self._preferences.get("energy_mode") or "normal"))
         self.task_page.set_tasks(self._tasks)
         self._sync_pet(self._pet)
@@ -531,7 +559,7 @@ class MoteMainWindow(QMainWindow):
             self._agent_dlg.set_agents(self._agents)
         self._apply_nav_texts()
         if not self._model_catalog and self._active_agent():
-            self._run_api(self.api.get_agent_models, self._on_model_catalog_loaded, set_busy=False)
+            self._run_api(self.api.discover_agents, self._on_agents_discovered, set_busy=False)
 
         # Ultra-minimal 3-second preference picker on very first launch only
         if (
@@ -588,6 +616,9 @@ class MoteMainWindow(QMainWindow):
             return
 
         def _done(data: dict[str, Any]) -> None:
+            self._pending_chat = None
+            self._failed_chat.clear()
+            self.chat_page.set_replying(False)
             self._apply_bootstrap_payload(data)
             self.switch_page(0)
             self.show_toast(_tr("toast_demo_reset", self._lang))
@@ -652,11 +683,40 @@ class MoteMainWindow(QMainWindow):
             "source": "manual",
         }
 
-        def _done(_task: dict[str, Any]) -> None:
-            self.show_toast(_tr("toast_task_created", self._lang))
-            self._refresh_all_state()
+        def _done(task: dict[str, Any]) -> None:
+            def show_created(data):
+                self._apply_bootstrap_payload(data)
+                self.task_page.reveal_task(task)
+                self.show_toast(_tr("toast_task_created" if task.get("scheduled_start") else "toast_todo_created",
+                                    self._lang))
+
+            self._run_api(self.api.bootstrap, show_created, set_busy=False)
 
         self._run_api(lambda: self.api.create_task(clean), _done)
+
+    def _on_auto_schedule(self) -> None:
+        if self._busy_requests:
+            return
+        self.task_page.set_scheduling(True)
+
+        def done(result):
+            self.task_page.set_scheduling(False)
+            self._apply_bootstrap_payload(result["state"])
+            messages = []
+            if result["scheduled"]:
+                first = next(t for t in self._tasks if t["id"] == result["first_task_id"])
+                self.task_page.reveal_task(first)
+                messages.append(_tr("schedule_" + result["method"], self._lang, n=result["scheduled"]))
+            if result["remaining"]:
+                messages.append(_tr("schedule_conflicts", self._lang, n=result["remaining"]))
+            self.show_toast(" ".join(messages) or _tr("schedule_empty", self._lang))
+
+        def failed(message):
+            self.task_page.set_scheduling(False)
+            self.show_toast(message, tone="danger")
+            self._refresh_all_state()
+
+        self._run_api(self.api.auto_schedule, done, on_error=failed, thinking_pet=True)
 
     def _on_task_quick_batch(self, payload: dict[str, Any]) -> None:
         language = self._lang
@@ -694,7 +754,7 @@ class MoteMainWindow(QMainWindow):
                         self._mark_batch_previews_stale()
                     break
             self._can_undo = result["can_undo"]
-            self._undo_btn.setEnabled(self._can_undo)
+            self._undo_btn.setEnabled(self._can_undo and not self._busy_requests)
             self._sync_pet(result["pet"])
             self.show_toast(_tr("toast_task_updated", self._lang))
 
@@ -897,7 +957,7 @@ class MoteMainWindow(QMainWindow):
         def _done(res: dict[str, Any]) -> None:
             self._tasks = list(res.get("tasks") or [])
             self._can_undo = bool(res.get("can_undo", False))
-            self._undo_btn.setEnabled(self._can_undo)
+            self._undo_btn.setEnabled(self._can_undo and not self._busy_requests)
             updated_prop = res.get("proposal")
             if updated_prop:
                 for msg in self._messages:
@@ -926,6 +986,13 @@ class MoteMainWindow(QMainWindow):
 
         self._run_api(lambda: self.api.dismiss_proposal(proposal_id), _done, on_error=self._on_proposal_error)
 
+    def _on_undo_shortcut(self) -> None:
+        focus = QApplication.focusWidget()
+        if isinstance(focus, (QLineEdit, QPlainTextEdit, QTextEdit)):
+            focus.undo()
+            return
+        self._on_undo()
+
     def _on_undo(self) -> None:
         if not self._can_undo or self._busy_requests:
             return
@@ -933,7 +1000,7 @@ class MoteMainWindow(QMainWindow):
         def _done(res: dict[str, Any]) -> None:
             self._tasks = list(res.get("tasks") or [])
             self._can_undo = bool(res.get("can_undo", False))
-            self._undo_btn.setEnabled(self._can_undo)
+            self._undo_btn.setEnabled(self._can_undo and not self._busy_requests)
             self.task_page.set_tasks(self._tasks)
             if res.get("pet"):
                 self._sync_pet(res["pet"])
@@ -952,43 +1019,70 @@ class MoteMainWindow(QMainWindow):
     def _on_chat_send(self, text: str) -> None:
         self._send_chat_message(text, "text")
 
-    def _send_chat_message(self, text: str, mode: str, attachment: tuple[str, bytes] | None = None) -> None:
+    def _retry_chat(self, message_id: str) -> None:
+        if self._busy_requests or self._pending_chat:
+            return
+        msg = next((m for m in self._messages if m["id"] == message_id), None)
+        if not msg or msg.get("reply_status") not in {"failed", "pending"}:
+            return
+        attachment = msg.get("_attachment")
+        if msg["input_mode"] == "image" and not attachment:
+            bar = self.chat_page.input_bar
+            if not bar.text() and not bar.attachment():
+                bar.prefill_text(msg["content"])
+            self.show_toast("Please reattach the image to send it." if self._lang == "en" else "请重新附上图片后发送。")
+            return
+        self._send_chat_message(msg["content"], msg["input_mode"], attachment, message_id=message_id)
+
+    def _send_chat_message(self, text: str, mode: str, attachment: tuple[str, bytes] | None = None,
+                           *, message_id: str | None = None) -> None:
         if self._pending_chat:
             return
         agent_id = (self._active_agent() or {}).get("id", "agent_builtin")
-        self._pending_chat = {"id": "sending", "role": "user", "input_mode": mode, "content": text,
-                              "attachment_preview": attachment[0] if attachment else None,
-                              "created_at": datetime.now().astimezone().isoformat()}
-        self.chat_page.set_messages([*self._messages, self._pending_chat])
+        mid = message_id or f"msg_{uuid4().hex}"
+        self._messages = [m for m in self._messages if m.get("id") != mid]
+        pending = {"id": mid, "role": "user", "input_mode": mode, "content": text,
+                   "attachment_preview": attachment[0] if attachment else None,
+                   "created_at": datetime.now().astimezone().isoformat()}
+        self._pending_chat = pending
+        self.chat_page.set_messages([*self._messages, pending])
         self.chat_page.set_replying(True)
 
         def send():
             if attachment:
                 return self.api.intake_image(*attachment, hint=text, language=self._lang,
-                                             agent_id=agent_id, from_chat=True)
-            return self.api.send_chat(text, input_mode=mode, language=self._lang, agent_id=agent_id)
+                                             agent_id=agent_id, from_chat=True, message_id=mid)
+            return self.api.send_chat(text, input_mode=mode, language=self._lang, agent_id=agent_id,
+                                      message_id=mid)
 
         def sent(result):
+            if self._pending_chat is not pending:
+                return
             self._pending_chat = None
+            self._failed_chat.pop(mid, None)
             self.chat_page.set_replying(False)
-            if result.get("user_message"):
+            if attachment:
+                self._messages.extend([dict(pending, content=result["extracted_text"]), result["message"]])
+            else:
                 self._messages.extend([result["user_message"], result["assistant_message"]])
-                self.chat_page.set_messages(self._messages)
-                self._sync_pet(result["pet"])
-                self._apply_nav_texts()
+            self.chat_page.set_messages(self._messages)
+            self._sync_pet(result["pet"])
+            self._apply_nav_texts()
             if attachment or (result.get("proposal") or {}).get("status") == "applied":
                 self._refresh_all_state()
 
         def failed(message):
+            if self._pending_chat is not pending:
+                return
             self._pending_chat = None
             self.chat_page.set_replying(False)
+            detail = message.partition(": ")[2] if message.startswith("HTTP ") else message
+            failure = dict(pending, reply_status="failed", reply_error=detail[:300], _attachment=attachment)
+            self._failed_chat[mid] = failure
+            self._messages.append(failure)
             self.chat_page.set_messages(self._messages)
-            bar = self.chat_page.input_bar
-            if text:
-                bar.prefill_text((text + "\n" + bar.text()).strip())
-            if attachment:
-                bar.attach_image(*attachment)
-            self.show_toast(message, tone="danger")
+            if message.startswith("HTTP 409"):
+                self._refresh_all_state()
 
         self._run_api(send, sent, on_error=failed, thinking_pet=True)
 
@@ -999,6 +1093,8 @@ class MoteMainWindow(QMainWindow):
             self.chat_page.set_recording(False, "")
             return
 
+        if self._voice_worker and self._voice_worker.isRunning():
+            self._voice_worker.stop_listening()
         self.chat_page.set_recording(True, _tr("voice_listening", self._lang))
         worker = VoiceDictationWorker(lang=self._lang, timeout_sec=7, parent=self)
         self._voice_worker = worker
@@ -1021,6 +1117,7 @@ class MoteMainWindow(QMainWindow):
 
         worker.transcribed.connect(_on_text)
         worker.fallback_ready.connect(_on_fallback)
+        worker.finished.connect(lambda w=worker: setattr(self, "_voice_worker", None) if self._voice_worker is w else None)
         worker.finished.connect(worker.deleteLater)
         worker.start()
 
@@ -1049,6 +1146,8 @@ class MoteMainWindow(QMainWindow):
             return
 
         def _done(_res: dict[str, Any]) -> None:
+            self._pending_chat = None
+            self._failed_chat.clear()
             self._messages = []
             self.chat_page.set_messages([])
             self._apply_nav_texts()
@@ -1100,7 +1199,7 @@ class MoteMainWindow(QMainWindow):
         rhythm = {key: payload[key] for key in ("daily_focus_minutes", "preferred_window",
                                                 "max_block_minutes", "break_minutes", "elapsed_seconds")}
         def ready(message):
-            if dialog:
+            if self._onboarding_dlg is dialog and dialog:
                 dialog.accept()
             self._show_batch_preview(message)
 
@@ -1112,10 +1211,13 @@ class MoteMainWindow(QMainWindow):
         dlg = AgentHubDialog(lang=self._lang, parent=self)
         self._agent_dlg = dlg
         if self._model_catalog:
-            dlg.set_model_catalog(self._model_catalog)
+            dlg.set_model_catalog(self._model_catalog, self._model_endpoints)
         dlg.set_agents(self._agents)
-        self._run_api(self.api.discover_agents, self._on_agents_discovered, set_busy=False,
-                      on_error=lambda msg: (dlg.set_discovered_tools([]), dlg.show_notice(msg)))
+        self._run_api(
+            self.api.discover_agents, self._on_agents_discovered, set_busy=False,
+            on_error=lambda msg: (self._agent_dlg.set_discovered_tools([]), self._agent_dlg.show_notice(msg))
+            if self._agent_dlg is dlg else None,
+        )
         if self._protocol_spec:
             dlg.set_protocol_spec(self._protocol_spec)
         else:
@@ -1136,17 +1238,14 @@ class MoteMainWindow(QMainWindow):
         dlg.exec()
         self._agent_dlg = None
 
-    def _on_model_catalog_loaded(self, data: dict[str, Any]) -> None:
-        models = dict(data.get("models") or {})
-        self._model_catalog = models
-        self.chat_page.set_model_catalog(models)
-        if self._agent_dlg:
-            self._agent_dlg.set_model_catalog(models)
-
     def _on_agents_discovered(self, data: dict[str, Any]) -> None:
-        self._on_model_catalog_loaded(data)
+        tools = data.get("tools") or []
+        self._model_catalog = dict(data.get("models") or {})
+        self._model_endpoints = {mid: url for tool in tools for mid, url in tool.get("model_endpoints", {}).items()}
+        self.chat_page.set_model_catalog(self._model_catalog, self._model_endpoints)
         if self._agent_dlg:
-            self._agent_dlg.set_discovered_tools(list(data.get("tools") or []))
+            self._agent_dlg.set_model_catalog(self._model_catalog, self._model_endpoints)
+            self._agent_dlg.set_discovered_tools(tools)
 
     def _on_agent_model_change(self, agent_id: str, model_name: str) -> None:
         clean = str(model_name or "").strip()
@@ -1154,6 +1253,8 @@ class MoteMainWindow(QMainWindow):
             return
         def _done(updated: dict[str, Any]) -> None:
             self._on_agent_config_saved(updated)
+            if self._agent_dlg:
+                self._agent_dlg.show_notice("")
             self.show_toast(
                 f"Model switched to {clean}" if self._lang == "en" else f"已切换模型：{clean}",
                 duration_ms=2800,
@@ -1175,7 +1276,7 @@ class MoteMainWindow(QMainWindow):
             self._agent_dlg.show_notice("Connection failed. Reconnect to retry." if self._lang == "en"
                                         else "连接测试未通过，请重新接入。")
 
-    def _on_agent_quick_connect(self, tool_id: str) -> None:
+    def _on_agent_quick_connect(self, tool_id: str, model_name: str = "") -> None:
         def _done(res: dict[str, Any]) -> None:
             self._sync_agents(res.get("agents") or [], auto_switch_avatar=True)
             if self._agent_dlg:
@@ -1186,7 +1287,7 @@ class MoteMainWindow(QMainWindow):
 
         if self._agent_dlg:
             self._agent_dlg.show_notice("Testing connection…" if self._lang == "en" else "正在发送测试消息，等待模型回复…")
-        self._run_api(lambda: self.api.quick_connect_agent(tool_id), _done)
+        self._run_api(lambda: self.api.quick_connect_agent(tool_id, model_name), _done)
 
     def _on_agent_launch(self, tool_id: str) -> None:
         def _done(res: dict[str, Any]) -> None:
@@ -1262,12 +1363,22 @@ class MoteMainWindow(QMainWindow):
         self._sync_persona_from_agent(auto_switch_avatar=auto_switch_avatar)
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        for w in list(self._workers):
+        workers = list(self._workers)
+        if self._voice_worker is not None:
             try:
-                w.succeeded.disconnect()
-                w.failed.disconnect()
-            except Exception:
+                self._voice_worker.stop_listening()
+            except RuntimeError:
                 pass
+            workers.append(self._voice_worker)
+            self._voice_worker = None
+        for w in workers:
+            for sig_name in ("succeeded", "failed", "transcribed", "fallback_ready"):
+                sig = getattr(w, sig_name, None)
+                if sig is not None:
+                    try:
+                        sig.disconnect()
+                    except Exception:
+                        pass
             try:
                 if w.isRunning() and not w.wait(400):
                     # Detach & retain reference so Qt never aborts on parent destruction

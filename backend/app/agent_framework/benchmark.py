@@ -3,7 +3,8 @@
 from datetime import datetime, timedelta, timezone
 
 from .. import scheduler
-from ..schemas import BenchmarkCaseResult, BenchmarkResult, Task, UserPreferences
+from ..schemas import BenchmarkCaseResult, BenchmarkResult, ComplianceReport, Task, UserPreferences
+from .adapters import AgentError
 from .enforcer import plan
 
 
@@ -83,8 +84,14 @@ def _goal(case, before, after, prefs, request, ops):
 
 async def _run_case(agent, api_key, case, strict):
     tasks, prefs, request = _fixture(case)
-    _, ops, report = await plan(agent.model_copy(update={"strict_constraints": strict}), api_key,
-                                tasks, prefs, request, now=BASE_TIME)
+    try:
+        _, ops, report = await plan(agent.model_copy(update={"strict_constraints": strict}), api_key,
+                                    tasks, prefs, request, now=BASE_TIME)
+    except AgentError:
+        return 0, ["usable response"], ComplianceReport(
+            agent_id=agent.id, agent_name=agent.name, raw_valid_json=False,
+            repair_attempts=0, fallback_used=False, score=0, latency_ms=0,
+        )
     after, prefs_after = scheduler.project_operations(tasks, prefs, ops, BASE_TIME)
     by_id = {t.id: t for t in after}
     checks = [

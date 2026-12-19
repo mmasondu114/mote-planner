@@ -73,7 +73,9 @@ class Task(TaskCreate):
 
     @model_validator(mode="after")
     def valid_interval(self):
-        if self.scheduled_end and (not self.scheduled_start or self.scheduled_end <= self.scheduled_start):
+        if bool(self.scheduled_start) != bool(self.scheduled_end):
+            raise ValueError("scheduled_start and scheduled_end must both be set or both be null")
+        if self.scheduled_end and self.scheduled_end <= self.scheduled_start:
             raise ValueError("scheduled_end must follow scheduled_start")
         return self
 
@@ -176,6 +178,10 @@ class ToolActionRequest(Model):
     tool_id: Nonblank
 
 
+class QuickConnectRequest(ToolActionRequest):
+    model_name: Nonblank | None = None
+
+
 class SuggestedAction(Model):
     label: str
     label_en: str
@@ -267,6 +273,8 @@ class ChatMessage(Model):
     id: str = Field(default_factory=lambda: new_id("msg"))
     role: Literal["user", "assistant", "system"]
     content: str
+    reply_status: Literal["pending", "failed", "complete"] = "complete"
+    reply_error: str = ""
     input_mode: InputMode = "text"
     attachment_preview: str | None = None
     proposal: ScheduleProposal | None = None
@@ -349,6 +357,7 @@ class VoiceRequest(AgentRequest):
 
 class ImageRequest(AgentRequest):
     from_chat: bool = False
+    message_id: str | None = Field(default=None, pattern=r"^msg_[0-9a-f]{32}$")
     filename: Nonblank
     image_base64: str | None = None
     hint: str | None = None
@@ -367,6 +376,7 @@ class QuickRequest(AgentRequest):
 class ChatRequest(AgentRequest):
     content: Nonblank
     input_mode: InputMode = "text"
+    message_id: str | None = Field(default=None, pattern=r"^msg_[0-9a-f]{32}$")
 
 
 class PetRequest(Model):
@@ -390,6 +400,14 @@ class Bootstrap(PetPreferences, TaskList):
     messages: list[ChatMessage]
     agents: list[AgentConfig]
     can_undo: bool
+
+
+class AutoScheduleResponse(Model):
+    state: Bootstrap
+    method: Literal["ai", "local", "fallback"]
+    scheduled: int
+    remaining: int
+    first_task_id: str | None = None
 
 
 class IntakeResponse(Model):

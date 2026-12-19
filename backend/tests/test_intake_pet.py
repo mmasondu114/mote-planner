@@ -228,3 +228,16 @@ def test_local_agent_discovery_quick_connect_and_v5_prefs(monkeypatch):
         assert prefs["layout_preset"] == "companion_left"
     finally:
         client.close()
+
+
+def test_intake_zh_date_and_quantifier_edge_cases():
+    dec = datetime.fromisoformat("2026-12-19T09:47:00+08:00")
+    assert intake.parse_tasks("1月5号交论文", "zh", dec)[0].deadline.strftime("%Y-%m-%d") == "2027-01-05"
+    assert intake.parse_tasks("明早9点开会", "zh", dec)[0].deadline.strftime("%Y-%m-%d %H:%M") == "2026-12-20 09:00"
+    assert intake.parse_tasks("后晚8点跑步", "zh", dec)[0].deadline.strftime("%Y-%m-%d %H:%M") == "2026-12-21 20:00"
+    late = intake.parse_tasks("明天晚上10点到12点复习", "zh", dec)[0]
+    assert late.fixed_start.strftime("%Y-%m-%d %H:%M") == "2026-12-20 22:00" and late.estimated_minutes == 120
+    for text in ("买一点点奶茶", "做一点作业", "第一点复盘", "一点点奶茶", "一点作业", "做一点"):
+        assert intake.parse_tasks(text, "zh", dec)[0].deadline is None
+    assert intake.parse_tasks("下午一点开会", "zh", dec)[0].deadline.hour == 13
+    assert intake.parse_tasks("一点半开会", "zh", dec)[0].deadline.strftime("%H:%M") == "01:30"

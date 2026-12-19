@@ -1,6 +1,8 @@
 """Agent Hub: connected agents + parity benchmark, custom agent registration, MACP v1.0 protocol spec."""
 from __future__ import annotations
 
+from urllib.parse import unquote
+
 from PySide6.QtCore import QEasingCurve, QRectF, QSize, Qt, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QLinearGradient, QPainter
 from PySide6.QtWidgets import (
@@ -24,6 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from .animations import ClickSparkleOverlay, install_motion
+from .model_picker import ModelPicker
 from .pet_widget import MoteOrbAvatar, detect_agent_persona, is_connected
 from .theme import (
     COLORS,
@@ -91,7 +94,7 @@ _T: dict[str, tuple[str, str]] = {
     "b_fail": ("未通过", "Failed"),
     # connect form
     "c_title": ("本机 AI 一键识别与接入", "Auto-Detected Local AI Tools"),
-    "c_sub": ("可直接使用已有的 CLI 登录或环境变量中的 API Key。", "Use a signed-in CLI or an API key from your environment."),
+    "c_sub": ("闪电标记为轻量或低推理选项。选择模型后，接入时会自动验证。", "The bolt marks lightweight or low-effort models. We test the selected model when you connect."),
     "auto_connect": ("一键接入", "1-Click Connect"),
     "auto_open": ("打开 / 跳转", "Open App"),
     "auto_manual_show": ("高级：手动填写 API / Webhook ▾", "Advanced: Manual API / Webhook ▾"),
@@ -248,12 +251,13 @@ class _AgentCard(QFrame):
     update_key = Signal(str, str)
     delete = Signal(str)
 
-    def __init__(self, agent: dict, lang: str, model_choices: list[str] | None = None, parent: QWidget | None = None):
+    def __init__(self, agent: dict, lang: str, model_choices: list[str] | None = None, parent: QWidget | None = None,
+                 *, endpoints: dict[str, str] | None = None):
         super().__init__(parent)
         self.setObjectName("Card")
         self._agent = dict(agent)
         aid = str(agent.get("id") or "")
-        active = bool(agent.get("is_active"))
+        active = bool(agent.get("is_active")) and is_connected(agent)
         provider = str(agent.get("provider") or "")
         if active:
             self.setStyleSheet(f"QFrame#Card {{ border: 1.5px solid {COLORS['brand']}; }}")
@@ -269,6 +273,8 @@ class _AgentCard(QFrame):
         top.addWidget(prov)
         if active:
             top.addWidget(make_badge(_t("active", lang), "solid"))
+        elif provider in _DELETABLE_PROVIDERS and not is_connected(agent):
+            top.addWidget(make_badge("Reconnect" if lang == "en" else "需重连", "warning"))
         top.addStretch(1)
         score = agent.get("last_benchmark_score")
         if provider != "local_cli":
@@ -282,22 +288,16 @@ class _AgentCard(QFrame):
         self.model_combo: QComboBox | None = None
         if provider in _DELETABLE_PROVIDERS:
             cur_m = str(agent.get("model_name") or "").strip()
-            combo = QComboBox(self)
+            combo = ModelPicker(self)
             combo.setEditable(True)
             combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-            combo.setMinimumWidth(165)
-            combo.setMaximumWidth(220)
-            choices = list(model_choices or [])
-            if cur_m and cur_m not in choices:
-                choices.insert(0, cur_m)
-            for m in choices:
-                combo.addItem(m)
-            if cur_m:
-                combo.setCurrentText(cur_m)
+            combo.setMinimumWidth(210)
+            combo.setMaximumWidth(280)
+            combo.set_models(model_choices or [], cur_m, endpoints or {})
             combo.setToolTip("选择或输入模型 ID，回车生效" if lang != "en" else "Pick or type model ID (Enter to apply)")
 
             def _emit_model(*_a, _aid=aid, _cb=combo) -> None:
-                val = _cb.currentText().strip()
+                val = _cb.model_id()
                 if val and val != str(self._agent.get("model_name") or "").strip():
                     self._agent["model_name"] = val
                     self.model_changed.emit(_aid, val)
@@ -310,7 +310,7 @@ class _AgentCard(QFrame):
         else:
             meta.addWidget(make_label(str(agent.get("model_name") or "—"), "Mono"))
         if agent.get("endpoint_url"):
-            meta.addWidget(ElidedLabel(str(agent["endpoint_url"]), "Subtle"), 1)
+            meta.addWidget(ElidedLabel(unquote(str(agent["endpoint_url"])), "Subtle"), 1)
         else:
             meta.addStretch(1)
         if agent.get("has_api_key"):
@@ -368,14 +368,14 @@ class _AgentCard(QFrame):
                 stamp = format_datetime(check["checked_at"], lang)
                 zh, en = labels[check["status"]]
                 lay.addWidget(make_label(f"{stamp} · {en if lang == 'en' else zh}", "Body", wrap=True))
-                if provider != "local_cli" and not aid.startswith("agent_local_"):
-                    key_btn = make_button("Update API key" if lang == "en" else "更新密钥", "SecondaryButton")
-                    def change_key():
-                        key, ok = QInputDialog.getText(self, str(agent["name"]), "API Key", QLineEdit.EchoMode.Password)
-                        if ok and key.strip():
-                            self.update_key.emit(aid, key.strip())
-                    key_btn.clicked.connect(change_key)
-                    actions.addWidget(key_btn)
+            if provider != "local_cli" and not aid.startswith("agent_local_"):
+                self.key_btn = make_button("Update API key" if lang == "en" else "更新密钥", "SecondaryButton")
+                def change_key():
+                    key, ok = QInputDialog.getText(self, str(agent["name"]), "API Key", QLineEdit.EchoMode.Password)
+                    if ok and key.strip():
+                        self.update_key.emit(aid, key.strip())
+                self.key_btn.clicked.connect(change_key)
+                actions.addWidget(self.key_btn)
             self.delete_btn = make_icon_button("trash", _t("delete", lang), size=16)
             self.delete_btn.setProperty("tone", "danger")
             self.delete_btn.clicked.connect(lambda: self.delete.emit(aid))
@@ -384,9 +384,13 @@ class _AgentCard(QFrame):
 
     def set_busy(self, busy: bool) -> None:
         self.bench_btn.setEnabled(not busy)
-        if hasattr(self, "check_btn"):
-            self.check_btn.setEnabled(not busy)
-        self.activate_btn.setEnabled(not busy and not self._agent.get("is_active"))
+        self.toggle.setEnabled(not busy)
+        if self.model_combo:
+            self.model_combo.setEnabled(not busy)
+        for attr in ("check_btn", "key_btn", "delete_btn"):
+            if hasattr(self, attr):
+                getattr(self, attr).setEnabled(not busy)
+        self.activate_btn.setEnabled(not busy and not (self._agent.get("is_active") and is_connected(self._agent)))
 
 
 class AgentHubDialog(QDialog):
@@ -398,7 +402,7 @@ class AgentHubDialog(QDialog):
     agent_benchmark_requested = Signal(str)
     agent_create_requested = Signal(dict)
     agent_delete_requested = Signal(str)
-    agent_quick_connect_requested = Signal(str)
+    agent_quick_connect_requested = Signal(str, str)
     agent_launch_requested = Signal(str)
 
     def __init__(self, lang: str = "zh", parent: QWidget | None = None):
@@ -408,6 +412,7 @@ class AgentHubDialog(QDialog):
         self._agents: list[dict] = []
         self._discovered: list[dict] | None = None
         self._model_catalog: dict[str, list[str]] = {}
+        self._model_endpoints: dict[str, str] = {}
         self._cards: list[_AgentCard] = []
         self._result: dict | None = None
         self._spec: dict = {}
@@ -646,7 +651,12 @@ class AgentHubDialog(QDialog):
 
     # ============================================================== public
     def set_agents(self, agents: list[dict]) -> None:
-        self._agents = [dict(a) for a in agents if is_connected(a)]
+        # Keep checked/failed and manual external agents visible so users can inspect errors, update keys, or delete them.
+        self._agents = [
+            dict(a) for a in agents
+            if a.get("id") not in {"agent_builtin", "agent_noisy"}
+            and (a.get("last_check") is not None or not str(a.get("id") or "").startswith("agent_local_"))
+        ]
         if any(a["id"] == "agent_local_codex" for a in self._agents):
             self._agents = [a for a in self._agents if a["id"] != "agent_local_chatgpt"]
         self._render_cards()
@@ -665,7 +675,8 @@ class AgentHubDialog(QDialog):
         self._discovered = [dict(t) for t in tools if t.get("detected")]
         self._render_discovered()
 
-    def set_model_catalog(self, catalog: dict[str, list[str]]) -> None:
+    def set_model_catalog(self, catalog: dict[str, list[str]], endpoints: dict[str, str] | None = None) -> None:
+        self._model_endpoints = endpoints or {}
         self._model_catalog = {str(k): list(v) for k, v in (catalog or {}).items()}
         self._render_cards()
 
@@ -700,24 +711,39 @@ class AgentHubDialog(QDialog):
             nm = str(tool.get("name_en") if lang == "en" else tool.get("name"))
             tcol.addWidget(make_label(nm, "H3"))
             badge_txt = str(tool.get("badge_en") if lang == "en" else tool.get("badge_zh"))
+            if len(set(tool.get("model_endpoints", {}).values())) > 1:
+                badge_txt = "Separate logins for agy and Gemini CLI" if lang == "en" else "agy 和 Gemini CLI 需要分别登录"
             tcol.addWidget(make_badge(badge_txt, "brand"))
             top.addLayout(tcol, 1)
             cl.addLayout(top)
 
-            det = " · ".join(v for v in (tool.get("detail"), tool.get("model_name")) if v and v != "default")
-            if det:
-                cl.addWidget(make_label(det, "Subtle"))
+            tid = tool["tool_id"]
+            models = tool.get("models") or []
+            endpoints = tool.get("model_endpoints") or {}
+            connected = next((a for a in self._agents if is_connected(a) and a["id"] == f"agent_local_{tid}"
+                              and a.get("model_name") in models
+                              and unquote(a.get("endpoint_url") or "") == unquote(endpoints.get(a["model_name"], tool["endpoint_url"]) or "")), None)
+            picker = None
+            if len(models) > 1:
+                picker = ModelPicker(card)
+                picker.set_models(models, connected["model_name"] if connected else tool["model_name"], endpoints)
+                cl.addWidget(picker)
+            elif tool.get("detail"):
+                cl.addWidget(make_label(tool["detail"], "Subtle"))
 
             brow = QHBoxLayout()
             brow.setSpacing(6)
-            tid = str(tool.get("tool_id") or "")
             c_btn = make_button(_t("auto_connect", lang), "PrimaryButton", icon="bolt", icon_size=13)
-            c_btn.clicked.connect(lambda _=False, t=tid: self._on_quick_connect(t))
-            if any(a["id"] == f"agent_local_{tid}" and a.get("endpoint_url") == tool["endpoint_url"]
-                   and a.get("model_name") in tool.get("models", []) for a in self._agents):
+            if connected:
                 c_btn.setText("Connected" if lang == "en" else "已接入")
                 c_btn.setEnabled(False)
-            elif not tool.get("can_connect"):
+                if picker:
+                    picker.activated.connect(
+                        lambda _i, a=connected, p=picker: self._switch_discovered_model(a, p.model_id()))
+            elif tool.get("can_connect"):
+                c_btn.clicked.connect(lambda _=False, t=tid, p=picker:
+                                      self.agent_quick_connect_requested.emit(t, p.model_id() if p else ""))
+            else:
                 c_btn.setEnabled(False)
                 c_btn.setToolTip("Set up a CLI or API key to connect." if lang == "en" else "接入需要先配置 CLI 或 API Key。")
             install_motion(c_btn, rest_y=1.2, hover_y=4.2, press_y=0.0)
@@ -730,8 +756,9 @@ class AgentHubDialog(QDialog):
 
             self._discover_grid.addWidget(card, idx // 2, idx % 2)
 
-    def _on_quick_connect(self, tool_id: str) -> None:
-        self.agent_quick_connect_requested.emit(tool_id)
+    def _switch_discovered_model(self, agent: dict, model: str) -> None:
+        if model and agent["model_name"] != model:
+            self.agent_model_changed.emit(agent["id"], model)
 
     def set_benchmark_result(self, result: dict) -> None:
         self._result = dict(result or {}) or None
@@ -805,7 +832,8 @@ class AgentHubDialog(QDialog):
         for agent in self._agents:
             brand_aid, _, _ = detect_agent_persona(agent, fallback_avatar_id=None)
             choices = list(self._model_catalog.get(brand_aid or "", [])) if agent.get("provider") == "local_cli" else []
-            card = _AgentCard(agent, self._lang, model_choices=choices)
+            card = _AgentCard(agent, self._lang, model_choices=choices,
+                              endpoints=self._model_endpoints if choices else {})
             card.activate.connect(self.agent_activate_requested)
             card.strict_toggled.connect(self.agent_toggle_strict_requested)
             card.model_changed.connect(self.agent_model_changed)

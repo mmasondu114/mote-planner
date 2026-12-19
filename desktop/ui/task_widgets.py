@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 from datetime import date, datetime, time, timedelta
 
-from PySide6.QtCore import QDateTime, QPoint, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QDateTime, QPoint, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
     QComboBox,
@@ -79,13 +79,17 @@ _T: dict[str, tuple[str, str]] = {
     # Dialogs
     "dlg_new": ("新建任务", "New Task"),
     "dlg_edit": ("编辑任务", "Edit Task"),
-    "dlg_sub_new": ("填个标题就行，时间段已按点击位置自动预填～", "Just enter a title — the clicked time slot is prefilled!"),
+    "dlg_sub_new": ("先记下待办，稍后点「AI 排期」安排时间。", "Save a task now and use AI Schedule later."),
     "dlg_sub_edit": ("微调一下，AI 娘会重新帮你检查时间冲突。", "Adjust details; AI-chan will recheck deadline risks."),
     "f_title": ("任务名称", "Task Title"),
     "f_title_ph": ("例如：写完统计实验报告 / 复习英语单词", "e.g. Finish statistics lab / Review vocab"),
     "f_priority": ("优先级", "Priority"),
-    "f_schedule": ("安排时段（日历显示位置）", "Scheduled Slot"),
-    "f_deadline": ("截止 DDL", "Hard Deadline"),
+    "f_schedule": ("指定时间段", "Set a time"),
+    "f_deadline": ("截止时间（DDL）", "Deadline"),
+    "pick_dl": ("选择日期和时间", "Choose date and time"),
+    "more": ("更多选项 · 耗时、优先级、分类、备注", "More options · Duration, priority, category, notes"),
+    "less": ("收起更多选项", "Hide options"),
+    "add_todo": ("加入待办", "Add to to-do list"),
     "p_today": ("今天", "Today"),
     "p_tomorrow": ("明天", "Tomorrow"),
     "p_plus3": ("+3 天", "+3 days"),
@@ -124,6 +128,10 @@ _T: dict[str, tuple[str, str]] = {
     "next_week_h": ("下周 ▶", "Next ▶"),
     "week_fmt": ("{m}月 第{w}周", "{mon} · W{w}"),
     "add_task": ("新建任务", "New Task"),
+    "auto_schedule": ("AI 排期", "AI Schedule"),
+    "scheduling": ("排期中…", "Scheduling…"),
+    "schedule_hint": ("为所有未指定时间的待办安排空档，保留已有日程。排期后可撤销。",
+                      "Schedule all open tasks without a time. Existing appointments stay put. You can undo this."),
     "quick_import": ("1-3m 速建", "Quick Import"),
     "tt_vertical": ("竖排时间表", "Vertical"),
     "tt_horizontal": ("横排时间表", "Horizontal"),
@@ -133,8 +141,8 @@ _T: dict[str, tuple[str, str]] = {
     "slot_morning": ("上午", "Morning"),
     "slot_afternoon": ("下午", "Afternoon"),
     "slot_evening": ("晚上", "Evening"),
-    "slot_flex": ("待定时间", "Anytime"),
-    "click_add_slot": ("＋ 点击空白处，在 {slot} 新建任务", "+ Click blank area to add a {slot} task"),
+    "slot_flex": ("待定时间", "Unscheduled"),
+    "click_add_slot": ("＋ 点击空白处新建任务", "+ Click to add a task"),
     "empty_day_tip": ("这一天很清爽～ 直接点击上方任意空白时段新建任务，或在「新建任务」里用文字 / 语音 / 拍照速建！",
                       "Clean day! Click any blank time slot above to add a task, or use Quick-Add inside New Task."),
     "dlg_tab_single": ("单个新建", "Single Task"),
@@ -264,7 +272,8 @@ class TaskDialog(QDialog):
         self._quick_img_name = ""
         self._quick_img_bytes: bytes | None = None
         self.setModal(True)
-        self.resize(540, 600)
+        self.setMinimumWidth(540)
+        self.resize(540, 420)
         self.setStyleSheet(f"QDialog {{ background: {COLORS['paper']}; }}")
 
         root = QVBoxLayout(self)
@@ -296,47 +305,6 @@ class TaskDialog(QDialog):
         form_lay.addWidget(self._cap_title)
         form_lay.addWidget(self._title_edit)
 
-        # Priority
-        self._cap_prio = make_label("", "Caption")
-        form_lay.addWidget(self._cap_prio)
-        prio_row = QHBoxLayout()
-        prio_row.setSpacing(6)
-        self._prio_btns: dict[str, QPushButton] = {}
-        cur_p = str(self._task.get("priority") or "P2")
-        for key in ("P0", "P1", "P2", "P3"):
-            btn = QPushButton(key, self)
-            btn.setCheckable(True)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda _=False, k=key: self._select_prio(k))
-            self._prio_btns[key] = btn
-            prio_row.addWidget(btn)
-        prio_row.addStretch(1)
-        form_lay.addLayout(prio_row)
-
-        # Scheduled Start Slot
-        self._cap_sched = make_label("", "Caption")
-        form_lay.addWidget(self._cap_sched)
-        sched_row = QHBoxLayout()
-        sched_row.setSpacing(8)
-        self._has_sched = False
-        self._sched_toggle = ToggleSwitch(False, self)
-        self._sched_edit = QDateTimeEdit(self)
-        self._sched_edit.setCalendarPopup(True)
-        self._sched_edit.setDisplayFormat("yyyy-MM-dd HH:mm")
-        existing_start = parse_iso(self._task.get("scheduled_start")) or default_start
-        if existing_start is not None:
-            self._has_sched = True
-            self._sched_toggle.set_checked_silent(True)
-            self._sched_edit.setDateTime(QDateTime(existing_start.astimezone(local_tz()).replace(tzinfo=None)))
-        else:
-            now_dt = now_local().replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
-            self._sched_edit.setDateTime(QDateTime(now_dt.replace(tzinfo=None)))
-        self._sched_edit.setEnabled(self._has_sched)
-        self._sched_toggle.toggled.connect(self._on_sched_toggled)
-        sched_row.addWidget(self._sched_toggle)
-        sched_row.addWidget(self._sched_edit, 1)
-        form_lay.addLayout(sched_row)
-
         # Deadline
         self._cap_dl = make_label("", "Caption")
         form_lay.addWidget(self._cap_dl)
@@ -354,7 +322,11 @@ class TaskDialog(QDialog):
             self._deadline_edit.setDateTime(QDateTime(end_of_day.replace(tzinfo=None)))
         else:
             self._deadline_edit.setDateTime(QDateTime(preset_deadline("tomorrow").replace(tzinfo=None)))
-        self._deadline_edit.setEnabled(self._has_deadline)
+        self._pick_dl = make_button("", "SecondaryButton", icon="calendar", icon_size=14)
+        self._pick_dl.clicked.connect(lambda: self._apply_dl_preset("custom"))
+        self._pick_dl.setVisible(not self._has_deadline)
+        self._deadline_edit.setVisible(self._has_deadline)
+        dl_row.addWidget(self._pick_dl, 1)
         dl_row.addWidget(self._deadline_edit, 1)
 
         self._preset_btns: dict[str, QPushButton] = {}
@@ -365,7 +337,71 @@ class TaskDialog(QDialog):
             dl_row.addWidget(b)
         form_lay.addLayout(dl_row)
 
-        # Duration / Energy / Category
+        self._cap_energy = make_label("", "Caption")
+        e_row = QHBoxLayout()
+        e_row.setSpacing(6)
+        self._energy_btns: dict[str, QPushButton] = {}
+        cur_e = str(self._task.get("energy_required") or "medium")
+        for ek in ("low", "medium", "high"):
+            eb = QPushButton(ek, self)
+            eb.setCheckable(True)
+            eb.setCursor(Qt.CursorShape.PointingHandCursor)
+            eb.clicked.connect(lambda _=False, k=ek: self._select_energy(k))
+            self._energy_btns[ek] = eb
+            e_row.addWidget(eb)
+
+        form_lay.addWidget(self._cap_energy)
+        form_lay.addLayout(e_row)
+
+        # A calendar click only suggests a time if the user opts in.
+        existing_start = parse_iso(self._task.get("scheduled_start"))
+        self._has_sched = existing_start is not None
+        self._cap_sched = make_label("", "Caption")
+        self._sched_toggle = ToggleSwitch(self._has_sched, self)
+        self._sched_edit = QDateTimeEdit(self)
+        self._sched_edit.setCalendarPopup(True)
+        self._sched_edit.setDisplayFormat("yyyy-MM-dd HH:mm")
+        suggested = existing_start or default_start or (now_local().replace(minute=0, second=0, microsecond=0)
+                                                       + timedelta(hours=1))
+        self._sched_edit.setDateTime(QDateTime(suggested.astimezone(local_tz()).replace(tzinfo=None)))
+        self._sched_edit.setVisible(self._has_sched)
+        self._sched_toggle.toggled.connect(self._on_sched_toggled)
+        sched_row = QHBoxLayout()
+        sched_row.addWidget(self._sched_toggle)
+        sched_row.addWidget(self._cap_sched)
+        sched_row.addStretch(1)
+        sched_row.addWidget(self._sched_edit)
+        form_lay.addLayout(sched_row)
+
+        lock_box = QFrame(self)
+        lock_box.setObjectName("SoftCard")
+        ll = QHBoxLayout(lock_box)
+        ll.setContentsMargins(12, 8, 12, 8)
+        self._lock_title = make_label("", "H3")
+        self._lock_hint = make_label("", "Subtle")
+        lt = QVBoxLayout()
+        lt.setSpacing(1)
+        lt.addWidget(self._lock_title)
+        lt.addWidget(self._lock_hint)
+        self._locked = ToggleSwitch(bool(self._task.get("locked", False)), lock_box)
+        ll.addLayout(lt, 1)
+        ll.addWidget(self._locked)
+        self._lock_box = lock_box
+        lock_box.setVisible(self._has_sched)
+        form_lay.addWidget(lock_box)
+
+        self._more_btn = make_button("", "GhostButton")
+        self._more_btn.setCheckable(True)
+        self._more_btn.setChecked(self._editing)
+        form_lay.addWidget(self._more_btn)
+        self._details = QWidget(self)
+        self._details.setVisible(self._editing)
+        form_lay.addWidget(self._details)
+        self._more_btn.toggled.connect(self._toggle_details)
+        details = QVBoxLayout(self._details)
+        details.setContentsMargins(0, 0, 0, 0)
+
+        # Duration / Category
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(6)
@@ -385,49 +421,36 @@ class TaskDialog(QDialog):
             self._category.addItem(cur_cat, cur_cat)
         self._category.setCurrentIndex(self._category.findData(cur_cat))
 
-        self._cap_energy = make_label("", "Caption")
-        e_row = QHBoxLayout()
-        e_row.setSpacing(6)
-        self._energy_btns: dict[str, QPushButton] = {}
-        cur_e = str(self._task.get("energy_required") or "medium")
-        for ek in ("low", "medium", "high"):
-            eb = QPushButton(ek, self)
-            eb.setCheckable(True)
-            eb.setCursor(Qt.CursorShape.PointingHandCursor)
-            eb.clicked.connect(lambda _=False, k=ek: self._select_energy(k))
-            self._energy_btns[ek] = eb
-            e_row.addWidget(eb)
-
         grid.addWidget(self._cap_dur, 0, 0)
         grid.addWidget(self._cap_cat, 0, 1)
         grid.addWidget(self._minutes, 1, 0)
         grid.addWidget(self._category, 1, 1)
-        grid.addWidget(self._cap_energy, 2, 0, 1, 2)
-        grid.addLayout(e_row, 3, 0, 1, 2)
-        form_lay.addLayout(grid)
+        details.addLayout(grid)
 
-        # Notes & Lock
+        # Priority
+        self._cap_prio = make_label("", "Caption")
+        details.addWidget(self._cap_prio)
+        prio_row = QHBoxLayout()
+        prio_row.setSpacing(6)
+        self._prio_btns: dict[str, QPushButton] = {}
+        cur_p = str(self._task.get("priority") or "P2")
+        for key in ("P0", "P1", "P2", "P3"):
+            btn = QPushButton(key, self)
+            btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _=False, k=key: self._select_prio(k))
+            self._prio_btns[key] = btn
+            prio_row.addWidget(btn)
+        prio_row.addStretch(1)
+        details.addLayout(prio_row)
+
+        # Notes
         self._cap_notes = make_label("", "Caption")
         self._notes = QPlainTextEdit(self)
         self._notes.setFixedHeight(56)
         self._notes.setPlainText(str(self._task.get("notes") or ""))
-        form_lay.addWidget(self._cap_notes)
-        form_lay.addWidget(self._notes)
-
-        lock_box = QFrame(self)
-        lock_box.setObjectName("SoftCard")
-        ll = QHBoxLayout(lock_box)
-        ll.setContentsMargins(12, 8, 12, 8)
-        self._lock_title = make_label("", "H3")
-        self._lock_hint = make_label("", "Subtle")
-        lt = QVBoxLayout()
-        lt.setSpacing(1)
-        lt.addWidget(self._lock_title)
-        lt.addWidget(self._lock_hint)
-        self._locked = ToggleSwitch(bool(self._task.get("locked", False)), lock_box)
-        ll.addLayout(lt, 1)
-        ll.addWidget(self._locked)
-        form_lay.addWidget(lock_box)
+        details.addWidget(self._cap_notes)
+        details.addWidget(self._notes)
 
         # Integrated Tab 1: Quick-Add (Text / Voice / Photo) as normal tasks!
         self._quick_edit: QPlainTextEdit | None = None
@@ -474,6 +497,7 @@ class TaskDialog(QDialog):
         self._cancel_btn = make_button("", "GhostButton")
         self._cancel_btn.clicked.connect(self.reject)
         self._ok_btn = make_button("", "PrimaryButton", icon="check", icon_size=15)
+        self._ok_btn.setDefault(True)
         self._ok_btn.clicked.connect(self._on_accept)
         foot.addWidget(self._cancel_btn)
         foot.addWidget(self._ok_btn)
@@ -518,7 +542,15 @@ class TaskDialog(QDialog):
 
     def _on_sched_toggled(self, checked: bool) -> None:
         self._has_sched = checked
-        self._sched_edit.setEnabled(checked)
+        self._sched_edit.setVisible(checked)
+        self._lock_box.setVisible(checked)
+        self._update_submit_label()
+        self.adjustSize()
+
+    def _toggle_details(self, checked: bool) -> None:
+        self._details.setVisible(checked)
+        self._more_btn.setText(_t("less" if checked else "more", self._lang))
+        self.adjustSize()
 
     def _select_prio(self, key: str) -> None:
         for k, btn in self._prio_btns.items():
@@ -552,12 +584,15 @@ class TaskDialog(QDialog):
                 )
 
     def _apply_dl_preset(self, key: str) -> None:
+        self._has_deadline = key != "none"
+        self._pick_dl.setVisible(not self._has_deadline)
+        self._deadline_edit.setVisible(self._has_deadline)
         if key == "none":
-            self._has_deadline = False
-            self._deadline_edit.setEnabled(False)
             return
-        self._has_deadline = True
-        self._deadline_edit.setEnabled(True)
+        if key == "custom":
+            self._deadline_edit.setFocus()
+            self._deadline_edit.setCurrentSection(QDateTimeEdit.Section.DaySection)
+            return
         dt = preset_deadline(key)
         self._deadline_edit.setDateTime(QDateTime(dt.astimezone(local_tz()).replace(tzinfo=None)))
 
@@ -605,7 +640,7 @@ class TaskDialog(QDialog):
             "deadline": deadline,
             "estimated_minutes": int(self._minutes.value()),
             "energy_required": energy,
-            "locked": bool(self._locked.isChecked()),
+            "locked": self._has_sched and self._locked.isChecked(),
         }
 
     def set_language(self, lang: str) -> None:
@@ -620,6 +655,8 @@ class TaskDialog(QDialog):
             btn.setText(PRIORITY_STYLES[k]["label_en" if self._lang == "en" else "label_zh"])
         self._cap_sched.setText(_t("f_schedule", self._lang))
         self._cap_dl.setText(_t("f_deadline", self._lang))
+        self._pick_dl.setText(_t("pick_dl", self._lang))
+        self._more_btn.setText(_t("less" if self._more_btn.isChecked() else "more", self._lang))
         for k, btn in self._preset_btns.items():
             btn.setText(_t({"today": "p_today", "tomorrow": "p_tomorrow", "plus3": "p_plus3", "none": "p_none"}[k], self._lang))
         self._cap_dur.setText(_t("f_duration", self._lang))
@@ -653,7 +690,8 @@ class TaskDialog(QDialog):
         if self._tabs is not None and self._tabs.currentIndex() == 1:
             self._ok_btn.setText("Preview schedule" if self._lang == "en" else "预览排期")
         else:
-            self._ok_btn.setText(_t("save" if self._editing else "create", self._lang))
+            action = "save" if self._editing else ("create" if self._has_sched else "add_todo")
+            self._ok_btn.setText(_t(action, self._lang))
 
 
 class UrgentDropInDialog(QDialog):
@@ -867,6 +905,7 @@ class TaskCardWidget(QFrame):
             14,
             self,
         )
+        lock_btn.setVisible(locked or bool(task.get("scheduled_start")))
         lock_btn.clicked.connect(lambda: self.lock_clicked.emit(self.task_id()))
         install_motion(lock_btn, rest_y=0.5, hover_y=3.0, press_y=0.0)
         edit_btn = make_icon_button("edit", _t("dlg_edit", lang), COLORS["muted"], 14, self)
@@ -880,6 +919,9 @@ class TaskCardWidget(QFrame):
             top.addWidget(edit_btn)
             top.addWidget(del_btn)
         outer.addLayout(top)
+
+        energy_chip = QLabel(_t(f"e_{task.get('energy_required') or 'medium'}", lang), self)
+        style_pill(energy_chip, COLORS["brand_text"], COLORS["brand_soft"], bold=False)
 
         # Row 2: Metadata chips (deterministic rows in compact 3-column horizontal timetable; FlowLayout in vertical)
         if self._compact:
@@ -896,6 +938,7 @@ class TaskCardWidget(QFrame):
                 dchip = QLabel(format_minutes(dur, lang), self)
                 style_pill(dchip, COLORS["muted"], COLORS["soft"], bold=False)
                 r1.addWidget(dchip)
+            r1.addWidget(energy_chip)
             r1.addStretch(1)
             if r1.count() > 1:
                 outer.addLayout(r1)
@@ -974,6 +1017,7 @@ class TaskCardWidget(QFrame):
                 dchip = QLabel(format_minutes(dur, lang), meta_wrap)
                 style_pill(dchip, COLORS["muted"], COLORS["soft"], bold=False)
                 meta_row.addWidget(dchip)
+            meta_row.addWidget(energy_chip)
 
             dl = task.get("deadline")
             if dl:
@@ -998,6 +1042,10 @@ class TaskCardWidget(QFrame):
                 meta_row.addWidget(l_chip)
 
             outer.addWidget(meta_wrap)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        # Keep clicks on card text/chips from bubbling into the blank slot zone behind it.
+        event.accept()
 
     def _confirm_delete(self) -> None:
         box = QMessageBox(self)
@@ -1407,6 +1455,7 @@ class _DdlRadarCard(QFrame):
 # Main Page 1: TaskListPage (Week Calendar + Giant Center Timetable + Dual Right Rails)
 # ---------------------------------------------------------------------------
 class TaskListPage(PaperCanvas):
+    auto_schedule_requested = Signal()
     pet_patted = Signal()
     pet_action_clicked = Signal(dict)
     quick_signal_triggered = Signal(str, dict)
@@ -1434,6 +1483,8 @@ class TaskListPage(PaperCanvas):
         self._tasks: list[dict] = []
         self._pet: dict = {}
         self._energy_mode = "normal"
+        self._is_busy = False
+        self._scheduling = False
         self._late_minutes = 45
         self._status_filter = "all"
         self._persona_zh = "Mote"
@@ -1487,6 +1538,15 @@ class TaskListPage(PaperCanvas):
         self._render_week_strip()
         self._render_center_timetable()
         self._render_right_rail2()
+
+    def reveal_task(self, task: dict) -> None:
+        if self._status_filter == "done":
+            self._set_status_filter("all")
+        self.select_date(_task_day(task, now_local().date()))
+        for card in self._tt_body.findChildren(TaskCardWidget):
+            if card.task_id() == task["id"]:
+                QTimer.singleShot(0, card, lambda: self._tt_scroll.ensureWidgetVisible(card, 0, 16))
+                break
 
     def _task_card(self, task: dict, zone: QWidget) -> TaskCardWidget:
         card = TaskCardWidget(task, lang=self._lang, compact=self._tt_orient == "horizontal", parent=zone)
@@ -1601,7 +1661,15 @@ class TaskListPage(PaperCanvas):
         self._refresh_all()
 
     def set_busy(self, busy: bool) -> None:
-        self._busy.set_running(busy)
+        self._is_busy = bool(busy)
+        self._busy.set_running(self._is_busy)
+        for w in (self._schedule_btn, self._add_btn, self._late_btn, self._late_menu_btn,
+                  self._tired_btn, self._urgent_btn, self._pet_cta_btn, self._tt_body):
+            w.setEnabled(not self._is_busy)
+
+    def set_scheduling(self, scheduling: bool) -> None:
+        self._scheduling = scheduling
+        self._schedule_btn.setText(_t("scheduling" if scheduling else "auto_schedule", self._lang))
 
     # ------------------------------------------------------------------ Adaptive Shell
     def _build_layout_shell(self) -> None:
@@ -1692,6 +1760,10 @@ class TaskListPage(PaperCanvas):
         ch1.addWidget(self._center_today_pill)
         ch1.addStretch(1)
 
+        self._schedule_btn = make_button("", "SecondaryButton", icon="sparkle", icon_color=COLORS["brand"], icon_size=15)
+        self._schedule_btn.clicked.connect(lambda: self.auto_schedule_requested.emit())
+        install_motion(self._schedule_btn, rest_y=1.5, hover_y=4.8, press_y=0.0, shadow_color=COLORS["line"])
+        ch1.addWidget(self._schedule_btn)
         self._add_btn = make_button("", "PrimaryButton", icon="plus", icon_size=14)
         self._add_btn.clicked.connect(lambda: self._open_create_dialog(None))
         install_motion(self._add_btn, rest_y=1.5, hover_y=4.8, press_y=0.0, shadow_color=COLORS["line"])
@@ -2031,6 +2103,8 @@ class TaskListPage(PaperCanvas):
                 main_row.addWidget(self._right_col)
                 main_row.addWidget(self._right_rail2)
             self._shell_lay.addLayout(main_row, 1)
+        if self._is_busy:
+            self.set_busy(True)
 
     # ------------------------------------------------------------------ Rendering
     def _refresh_all(self) -> None:
@@ -2112,6 +2186,8 @@ class TaskListPage(PaperCanvas):
 
         self._tt_toggle_btn.setText(_t("tt_horizontal" if self._tt_orient == "vertical" else "tt_vertical", lang))
         self._add_btn.setText(_t("add_task", lang))
+        self.set_scheduling(self._scheduling)
+        self._schedule_btn.setToolTip(_t("schedule_hint", lang))
 
         for fk, fb in self._filter_btns.items():
             on = fk == self._status_filter
@@ -2157,7 +2233,7 @@ class TaskListPage(PaperCanvas):
             ("evening", _t("slot_evening", lang), "18:00 – 23:00", COLORS["lavender"], COLORS["lavender_soft"], 19),
         ]
         if buckets["flex"]:
-            slots_meta.append(("flex", _t("slot_flex", lang), "Flexible", COLORS["sky"], COLORS["sky_soft"], 15))
+            slots_meta.append(("flex", _t("slot_flex", lang), "", COLORS["sky"], COLORS["sky_soft"], 15))
 
         horiz_tt = self._tt_orient == "horizontal"
         container = QWidget(self._tt_body)

@@ -14,11 +14,11 @@ from .schemas import AgentConfig, TaskDraft, local_now
 
 
 _WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
-_DAY_WORDS = {"今天": 0, "今晚": 0, "今早": 0, "明天": 1, "明晚": 1, "后天": 2,
+_DAY_WORDS = {"今天": 0, "今晚": 0, "今早": 0, "明天": 1, "明早": 1, "明晚": 1, "后天": 2, "后晚": 2,
               "today": 0, "tonight": 0, "tomorrow": 1, "day after tomorrow": 2}
 _DAY = re.compile(
     r"\d{4}-\d{1,2}-\d{1,2}|\d{1,2}月\d{1,2}[日号]|(?:下|本|这)?(?:周|星期|礼拜)[一二三四五六日天]"
-    r"|今天|今晚|今早|明天|明晚|后天|\d{1,3}天后"
+    r"|今天|今晚|今早|明天|明早|明晚|后天|后晚|\d{1,3}天后"
     r"|\b(day after tomorrow|tomorrow|today|tonight|in\s+\d{1,3}\s+days?"
     r"|(?:next\s+)?(?:" + "|".join(_WEEKDAYS) + r"))\b", re.I)
 _CLOCK = re.compile(
@@ -49,7 +49,7 @@ def _deadline(text: str, now: datetime) -> tuple[datetime | None, str]:
         return None, text
     day = now.date()
     word = day_match[0].lower() if day_match else ""
-    default_time = {"tonight": (22, 0), "今晚": (22, 0), "明晚": (22, 0), "今早": (9, 0)}
+    default_time = {"tonight": (22, 0), "今晚": (22, 0), "明晚": (22, 0), "后晚": (22, 0), "今早": (9, 0), "明早": (9, 0)}
     hour, minute = default_time.get(word, (23, 59))
     try:
         if word in _DAY_WORDS:
@@ -59,6 +59,8 @@ def _deadline(text: str, now: datetime) -> tuple[datetime | None, str]:
         elif "月" in word:
             month, number = map(int, re.findall(r"\d+", word))
             day = date(day.year, month, number)
+            if day < now.date():
+                day = date(day.year + 1, month, number)
         elif word.startswith("in ") or word.endswith("天后"):
             day += timedelta(days=int(re.search(r"\d+", word)[0]))
         elif word:
@@ -80,7 +82,7 @@ def _deadline(text: str, now: datetime) -> tuple[datetime | None, str]:
                 return None, text
             if ampm:
                 hour = hour % 12 + (12 if ampm == "pm" else 0)
-            elif hour < 12 and (period in ("下午", "晚上") or word in ("今晚", "明晚", "tonight")):
+            elif hour < 12 and (period in ("下午", "晚上") or word in ("今晚", "明晚", "后晚", "tonight")):
                 hour += 12
             elif hour < 8 and period == "中午":
                 hour += 12
@@ -114,7 +116,9 @@ def _time_range(text: str, now: datetime):
     if not start or not end:
         return None
     end = datetime.combine(start.date(), end.time(), now.tzinfo)
-    if start.hour >= 18 and end.hour <= 6:
+    if start.hour >= 18 and end.hour == 12 and not any(second[k] for k in ("period", "ampm1", "ampm2")):
+        end = datetime.combine(start.date() + timedelta(days=1), time(0, end.minute), now.tzinfo)
+    elif start.hour >= 18 and end.hour <= 6:
         end += timedelta(days=1)
     elif start.hour >= 12 and 1 <= end.hour < 12 and not any(second[k] for k in ("period", "ampm1", "ampm2")):
         end += timedelta(hours=12)
@@ -173,6 +177,15 @@ def _fields(text: str, now: datetime):
 
 
 def _spoken_number(match: re.Match) -> str:
+    src = match.string
+    # Keep quantifier "一点" (e.g. "买一点点奶茶", "做一点作业") from turning into 01:00.
+    if match[0] == "一" and src[match.end():match.end() + 1] == "点":
+        prev = src[match.start() - 1:match.start()]
+        after = src[match.end() + 1:match.end() + 2]
+        if (not prev or prev not in "早上中下晚晨午天周日号到至-–—~") and (
+            not after or after not in "半钟整分前到至-–—~0123456789零一二三四五六七八九十"
+        ):
+            return match[0]
     number = match[0].replace("两", "二")
     digits = "零一二三四五六七八九"
     if "十" in number:
@@ -198,7 +211,7 @@ def parse_tasks(text: str, language: str | None = None, now: datetime | None = N
                 *, chat: bool = False) -> list[TaskDraft]:
     now = now or local_now()
     text = unicodedata.normalize("NFKC", text)
-    text = re.sub(r"(?<![零一二两三四五六七八九十])(?:[一二两三四五六七八九]?十[一二三四五六七八九]?|[零一二两三四五六七八九]+)"
+    text = re.sub(r"(?<![第零一二两三四五六七八九十])(?:[一二两三四五六七八九]?十[一二三四五六七八九]?|[零一二两三四五六七八九]+)"
                   r"(?=个?小时|个半小时|分钟?|点|天后)", _spoken_number, text)
     # Normalize before splitting so a comma-separated duration stays attached to its task.
     text = re.sub(r"(?<![\d.])(\d{1,5})(?:个半小时|个?小时半)", r"\1.5小时", text)

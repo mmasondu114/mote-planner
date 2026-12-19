@@ -142,6 +142,38 @@ def test_agent_center_empty_then_one_avatar_per_connection(connected_window):
     assert not window._preferences["pinned_avatars"] and window._preferences["avatar_id"] == "none"
 
 
+def test_light_models_are_first_and_cli_labels_stay_out_of_requests(connected_window):
+    from desktop.ui.agent_drawer import AgentHubDialog
+    from desktop.ui.model_picker import ModelPicker
+
+    window = connected_window
+    hub = AgentHubDialog(parent=window)
+    active = "gemini-4-neon-high"
+    light = "gemini-3.1-flash-lite"
+    models = [active, "gemini-4-neon-low", light]
+    endpoints = {active: "local://agy?path=a", light: "local://gemini?path=b"}
+    tool = {"tool_id": "gemini", "name": "Gemini", "detected": True, "can_connect": True,
+            "models": models, "model_name": active, "model_endpoints": endpoints, "endpoint_url": endpoints[active]}
+    hub.set_discovered_tools([tool])
+    picker = hub._discover_host.findChild(ModelPicker)
+    assert picker.model_id() == active and picker.itemData(0) == "gemini-4-neon-low"
+    picker.setCurrentIndex(picker.findData(light))
+    assert "Gemini CLI" in picker.currentText()
+    selected = []
+    hub.agent_quick_connect_requested.connect(lambda *args: selected.append(args))
+    next(b for b in hub._discover_host.findChildren(QPushButton) if b.text() == "一键接入").click()
+    assert selected == [("gemini", light)]
+    page = window.chat_page
+    page.set_model_catalog({"ai_gemini": models}, endpoints)
+    page.set_active_agent({"id": "agent_local_gemini", "provider": "local_cli", "model_name": active})
+    page.model_changed.disconnect()
+    page.model_changed.connect(lambda *args: selected.append(args))
+    combo = page._model_combo
+    combo.setCurrentIndex(combo.findData(light))
+    combo.activated.emit(combo.currentIndex())
+    assert selected[-1] == ("agent_local_gemini", light)
+
+
 def test_chat_optimistic_bubble_failure_and_calendar_refresh(connected_window, monkeypatch):
     window = connected_window
     page = window.chat_page
@@ -154,10 +186,19 @@ def test_chat_optimistic_bubble_failure_and_calendar_refresh(connected_window, m
         assert not page._typing.isHidden() and page._messages[-1]["role"] == "user"
         assert page._messages[-1]["content"] == "添加明天上午10点看牙"
         assert page._list.indexOf(page._bubbles[-1]) < page._list.indexOf(page._typing)
+        mid = page._messages[-1]["id"]
+        window._apply_bootstrap_payload({"messages": [dict(page._messages[-1], reply_status="pending")]})
+        assert [m["id"] for m in page._messages].count(mid) == 1
+        assert page._bubbles[-1].retry_btn is None
+        page.input_bar.prefill_text("新草稿")
         waiting.pop()["on_error"]("Offline")
-        assert page._typing.isHidden() and page._messages == before
-        assert page.input_bar.text() == "添加明天上午10点看牙"
-    page.input_bar._on_send()
+        assert page._typing.isHidden() and page._messages[-1]["reply_status"] == "failed"
+        assert page._messages[-1]["reply_error"] == "Offline"
+    window._apply_bootstrap_payload(window.api.bootstrap())
+    assert page._messages[-1]["id"] == mid and page.input_bar.text() == "新草稿"
+    page._bubbles[-1].retry_btn.click()
+    assert page.input_bar.text() == "新草稿" and page._messages[-2]["id"] == mid
+    assert page._bubbles[-2].retry_btn is None
     assert page._typing.isHidden() and len(page._messages) == len(before) + 2
     assert window._can_undo and window._tasks[0]["scheduled_start"][11:16] == "10:00"
     assert window._tasks[0]["title"] == "看牙"
@@ -167,6 +208,37 @@ def test_chat_optimistic_bubble_failure_and_calendar_refresh(connected_window, m
     window._set_busy(True)
     assert page._typing.isHidden()
     window._set_busy(False)
+
+
+def test_create_without_time_then_schedule_and_undo(connected_window, monkeypatch):
+    window = connected_window
+    page = window.task_page
+
+    def create(dialog):
+        assert not dialog._sched_toggle.isChecked() and dialog._sched_edit.isHidden()
+        assert dialog._lock_box.isHidden() and dialog._details.isHidden()
+        assert dialog.get_payload()["deadline"] is None
+        dialog._title_edit.setText("写实验报告")
+        dialog._preset_btns["plus3"].click()
+        dialog._energy_btns["high"].click()
+        dialog._sched_toggle.click()
+        assert dialog.get_payload()["scheduled_start"][11:16] == "09:00"
+        dialog._locked.click()
+        dialog._sched_toggle.click()
+        assert dialog._ok_btn.text() == "加入待办"
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(TaskDialog, "exec", create)
+    page._open_create_dialog(9)
+    task, = window._tasks
+    assert not task["scheduled_start"] and not task["locked"] and task["energy_required"] == "high"
+    assert page.selected_date().isoformat() == task["deadline"][:10]
+    page._schedule_btn.click()
+    scheduled, = window._tasks
+    assert scheduled["id"] == task["id"] and scheduled["scheduled_start"]
+    assert page.selected_date().isoformat() == scheduled["scheduled_start"][:10]
+    window._undo_btn.click()
+    assert window._tasks == [task]
 
 
 def test_quick_batch_and_onboarding_use_preview(connected_window):
@@ -244,12 +316,17 @@ def test_inline_edit_live_feedback_cancel_and_apply(connected_window):
     def actions():
         return {button.text(): button for button in card().findChildren(QPushButton)}
 
+    def wait_for_preview():
+        deadline = time.monotonic() + 2
+        while not actions()["更新预览"].isEnabled() and time.monotonic() < deadline:
+            QTest.qWait(20)
+        assert actions()["更新预览"].isEnabled()
+
     actions()["处理冲突"].click()
     assert "应用方案" not in actions() and not actions()["更新预览"].isEnabled()
     card().findChild(QCheckBox).click()
-    QTest.qWait(320)
+    wait_for_preview()
     assert card().edits()[second]["deadline"] is None
-    assert actions()["更新预览"].isEnabled()
     actions()["取消修改"].click()
     assert window.api.bootstrap()["messages"][-1]["proposal"] == old
     actions()["处理冲突"].click()
@@ -258,7 +335,7 @@ def test_inline_edit_live_feedback_cancel_and_apply(connected_window):
     card().findChild(QSpinBox).setValue(45)
     window.chat_page.show_trial(old["id"], earlier, old)
     assert not actions()["更新预览"].isEnabled()
-    QTest.qWait(320)
+    wait_for_preview()
     assert len(window.api.bootstrap()["messages"]) == len(window._messages)
     assert card().edits()[second]["deadline"] == deadline
     assert "无法" not in card()._trial_labels[second].text()
@@ -271,8 +348,8 @@ def test_inline_edit_live_feedback_cancel_and_apply(connected_window):
     assert card().edits()[second]["estimated_minutes"] == 45
     window.api.delete_task(window._tasks[0]["id"])
     window._refresh_all_state()
-    QTest.qWait(320)
-    assert not window.api.bootstrap()["tasks"] and actions()["更新预览"].isEnabled()
+    wait_for_preview()
+    assert not window.api.bootstrap()["tasks"]
     actions()["更新预览"].click()
     assert window._messages[-1]["proposal"]["id"] != old["id"]
     assert not window.api.bootstrap()["tasks"] and "处理冲突" not in actions()
@@ -299,3 +376,94 @@ def test_single_edit_preserves_calendar_and_chat(connected_window, monkeypatch):
     assert unchanged in cards and any(c.task()["title"] == "Read chapter 2" for c in cards)
     assert window.task_page.selected_date() == date and scroll.value() == scroll_position
     assert window.chat_page.input_bar.text() == "unsent draft"
+
+
+def test_show_trial_card_click_failed_agent_settings_zero_and_undo_shortcut(window, app, monkeypatch):
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QLabel, QLineEdit
+    from desktop.ui.agent_drawer import AgentHubDialog
+    from desktop.ui.settings_dialog import SettingsDialog
+    from desktop.ui.task_widgets import _ClickableSlotZone
+
+    window.chat_page.set_messages([
+        {"id": "msg_1", "role": "user", "content": "hi", "reply_status": "failed", "reply_error": "err"},
+        {"id": "msg_2", "role": "assistant", "content": "ok", "proposal": {
+            "id": "prop_1", "summary": "s", "status": "pending",
+            "operations": [{"op": "CREATE_TASK", "task_id": "t1", "title": "A", "priority": "P2", "estimated_minutes": 30, "reason": "r"}],
+            "diffs": [{"task_id": "t1", "title": "A", "change_type": "added", "before_summary": "", "after_summary": "10:00", "risk_flag": "none"}],
+        }},
+    ])
+    window.chat_page.show_trial("prop_1", {}, None)
+    window._busy_requests = 1
+    window._can_undo = True
+    window._set_busy(True)
+    assert not window.chat_page._bubbles[0].retry_btn.isEnabled()
+    assert not window._demo_btn.isEnabled() and not window.task_page._add_btn.isEnabled()
+    assert not window.chat_page.input_bar._mic_btn.isEnabled() and not window._undo_btn.isEnabled()
+    window.chat_page.set_messages([
+        {"id": "msg_3", "role": "user", "content": "again", "reply_status": "failed", "reply_error": "err"},
+        {"id": "msg_4", "role": "assistant", "content": "ok", "proposal": {
+            "id": "prop_2", "summary": "s", "status": "pending",
+            "operations": [{"op": "CREATE_TASK", "task_id": "t2", "title": "B", "priority": "P2", "estimated_minutes": 30, "reason": "r"}],
+            "diffs": [{"task_id": "t2", "title": "B", "change_type": "added", "before_summary": "", "after_summary": "11:00", "risk_flag": "none"}],
+        }},
+    ])
+    assert not window.chat_page._bubbles[0].retry_btn.isEnabled()
+    assert not window.chat_page._bubbles[1].proposal_card().isEnabled()
+    window._busy_requests = 0
+    window._set_busy(False)
+
+    zone = _ClickableSlotZone(title="M", time_range="8-12", accent="#000", soft_bg="#fff", default_hour=9, empty_hint="h", horizontal=False)
+    card = TaskCardWidget({"id": "t1", "title": "Hello", "priority": "P2", "estimated_minutes": 30}, parent=zone)
+    zone.add_card(card)
+    zone.resize(500, 200)
+    zone.show()
+    app.processEvents()
+    hits = []
+    zone.blank_clicked.connect(hits.append)
+    lbl = next(l for l in card.findChildren(QLabel) if l.text() == "P2")
+    pos = QPointF(lbl.width() / 2, lbl.height() / 2)
+    QApplication.sendEvent(lbl, QMouseEvent(QMouseEvent.Type.MouseButtonRelease, pos, lbl.mapToGlobal(pos),
+                                            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+    assert hits == []
+    zone.close()
+    zone.deleteLater()
+
+    hub = AgentHubDialog(parent=window)
+    failed_local = {"id": "agent_local_gemini", "name": "Gemini", "provider": "local_cli", "model_name": "g1",
+                    "endpoint_url": "local://agy?path=a", "last_check": {"status": "auth", "checked_at": "2026-12-12T10:00:00+08:00"}}
+    failed_custom = {"id": "agent_c", "name": "MyGPT", "provider": "openai_compatible",
+                     "last_check": {"status": "auth", "checked_at": "2026-12-12T10:00:00+08:00"}}
+    legacy_local_api = {"id": "agent_local_deepseek", "name": "DeepSeek", "provider": "openai_compatible", "last_check": None}
+    hub.set_agents([failed_local, failed_custom, legacy_local_api])
+    assert len(hub._cards) == 2 and hasattr(hub._cards[1], "key_btn")
+    hub.set_discovered_tools([{"tool_id": "gemini", "name": "Gemini", "detected": True, "can_connect": True,
+                               "models": ["g1"], "model_name": "g1", "endpoint_url": "local://agy?path=a"}])
+    assert any(b.text() == "一键接入" and b.isEnabled() for b in hub._discover_host.findChildren(QPushButton))
+    ok_legacy = {**failed_local, "endpoint_url": r"local://agy?path=C:\bin\agy.exe",
+                 "last_check": {"status": "ok", "checked_at": "2026-12-12T10:00:00+08:00"}}
+    hub.set_agents([ok_legacy])
+    hub.set_discovered_tools([{"tool_id": "gemini", "name": "Gemini", "detected": True, "can_connect": True,
+                               "models": ["g1"], "model_name": "g1", "endpoint_url": "local://agy?path=C%3A%5Cbin%5Cagy.exe"}])
+    assert any(b.text() == "已接入" and not b.isEnabled() for b in hub._discover_host.findChildren(QPushButton))
+
+    assert SettingsDialog({"break_minutes": 0}, parent=window)._break_row.value() == 0
+
+    edit = QLineEdit(window)
+    edit.insert("abc")
+    called = []
+    window._on_undo = lambda: called.append(True)
+    with monkeypatch.context() as mp:
+        mp.setattr(QApplication, "focusWidget", staticmethod(lambda: edit))
+        window._on_undo_shortcut()
+        assert edit.text() == "" and not called
+        mp.setattr(QApplication, "focusWidget", staticmethod(lambda: None))
+        window._on_undo_shortcut()
+        assert called == [True]
+
+    authed = MoteMainWindow(api_token="tok-123")
+    assert authed.api._headers == {"X-Mote-Token": "tok-123"}
+    authed.close()
+    authed.deleteLater()
+    app.processEvents()

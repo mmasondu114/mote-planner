@@ -1303,8 +1303,8 @@ def scroll_to_bottom_later(scroll_area) -> None:
         bar = scroll_area.verticalScrollBar()
         bar.setValue(bar.maximum())
 
-    QTimer.singleShot(0, _go)
-    QTimer.singleShot(60, _go)
+    QTimer.singleShot(0, scroll_area, _go)
+    QTimer.singleShot(60, scroll_area, _go)
 
 
 def device_pixel_ratio() -> float:

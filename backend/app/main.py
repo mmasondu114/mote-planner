@@ -1,6 +1,8 @@
 """REST entry point for Uvicorn and the embedded desktop backend."""
 
 import asyncio
+import os
+import secrets
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Literal
@@ -15,8 +17,11 @@ from . import db, intake, pet_engine, scheduler
 from . import schemas as s
 from .agent_framework.adapters import AgentError, chat_wants_tasks, check_connection
 from .agent_framework.benchmark import run_benchmark
-from .agent_framework.enforcer import plan
+from .agent_framework.enforcer import plan, suggested_starts
 from .agent_framework.protocol import get_protocol_spec
+
+
+_BUILTIN_PROVIDERS = {"builtin_reference", "mock_noisy_agent"}
 
 
 def visible_tasks(conn):
@@ -30,9 +35,17 @@ def bootstrap(conn):
                        agents=db.agents(conn), can_undo=db.can_undo(conn))
 
 
+def _require_verified(agent):
+    if agent.provider not in _BUILTIN_PROVIDERS and not (agent.last_check and agent.last_check.status == "ok"):
+        raise db.StateChanged("Agent must pass a connection check before use.")
+
+
 def update_prefs(conn, changes):
-    prefs = s.UserPreferences.model_validate({**db.preferences(conn).model_dump(), **changes})
-    db.agent_with_key(conn, prefs.active_agent_id)
+    old = db.preferences(conn)
+    prefs = s.UserPreferences.model_validate({**old.model_dump(), **changes})
+    target, _ = db.agent_with_key(conn, prefs.active_agent_id)
+    if prefs.active_agent_id != old.active_agent_id:
+        _require_verified(target)
     db.put_preferences(conn, prefs)
     return s.PetPreferences(preferences=prefs, pet=pet_engine.get_pet_state(conn))
 
@@ -45,8 +58,12 @@ def sync_agent_preferences(conn, active_id: str):
     pins = [pin for pin in prefs.pinned_avatars if pin in unlocked.values()]
     if avatar != "none" and avatar not in pins:
         pins.append(avatar)
-    update_prefs(conn, {"active_agent_id": active_id, "avatar_id": avatar,
-                        "custom_avatar_path": None, "pinned_avatars": pins})
+    keep_custom = (prefs.active_agent_id == active_id and prefs.avatar_id == "custom"
+                   and bool(prefs.custom_avatar_path) and active_id in unlocked)
+    update_prefs(conn, {"active_agent_id": active_id,
+                        "avatar_id": "custom" if keep_custom else avatar,
+                        "custom_avatar_path": prefs.custom_avatar_path if keep_custom else None,
+                        "pinned_avatars": pins})
 
 
 def save_manual_edit(conn, task):
@@ -74,8 +91,9 @@ def apply_task_patch(conn, existing, changes):
     return task
 
 
-def create_app(db_path=None):
+def create_app(db_path=None, *, auth_token: str | None = None):
     database = db.Database(db_path)
+    expected_token = auth_token if auth_token is not None else os.environ.get("MOTE_API_TOKEN")
 
     @asynccontextmanager
     async def lifespan(_):
@@ -87,6 +105,14 @@ def create_app(db_path=None):
 
     app = FastAPI(title="Mote Planner", version="1.0.0", lifespan=lifespan)
     app.state.database = database
+
+    @app.middleware("http")
+    async def check_token(request: Request, call_next):
+        if expected_token and request.url.path.startswith("/api/") and request.url.path != "/api/health" and request.method != "OPTIONS":
+            if not secrets.compare_digest(request.headers.get("x-mote-token", ""), expected_token):
+                return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+        return await call_next(request)
+
     app.add_middleware(CORSMiddleware, allow_origin_regex=r"https?://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?",
                        allow_methods=["*"], allow_headers=["*"])
 
@@ -296,9 +322,14 @@ def create_app(db_path=None):
     def read_planner_context(agent_id):
         with database.transaction() as conn:
             agent, key = db.agent_with_key(conn, agent_id)
+            if agent_id is not None:
+                _require_verified(agent)
+            elif agent.provider not in _BUILTIN_PROVIDERS and not (agent.last_check and agent.last_check.status == "ok"):
+                # Match the desktop UI: treat a legacy unverified default agent as inactive rather than failing with 409.
+                agent, key = db.agent_with_key(conn, "agent_builtin")
             return db.tasks(conn), db.preferences(conn), agent, key
 
-    async def conversation(context, request, content, mode, *, propose=True, attachment=None):
+    async def conversation(context, request, content, mode, *, propose=True, attachment=None, outgoing=None):
         tasks, prefs, agent, key = context
         baseline = db.planning_signature(tasks, prefs)
         now = s.local_now()
@@ -309,9 +340,11 @@ def create_app(db_path=None):
             if operations or request["kind"] == "quick":
                 operations = scheduler.ensure_operation_ids(operations)
                 creates = [op for op in operations if op.op == "CREATE_TASK"]
+                existing_ids = {task.id for task in tasks}
                 auto_add = bool(creates) and (request.get("from_chat") or (
                     request["kind"] == "chat" and chat_wants_tasks(content))) and all(
-                    op.op in {"CREATE_TASK", "RESCHEDULE_TASK", "SPLIT_TASK", "FLAG_CONFLICT"} for op in operations)
+                    op.op in {"CREATE_TASK", "RESCHEDULE_TASK", "SPLIT_TASK", "FLAG_CONFLICT"}
+                    and op.task_id not in existing_ids for op in operations)
                 if auto_add:
                     # Refit just the additions. Already scheduled items stay put, including flexible ones.
                     occupied = [task.model_copy(update={"locked": True}) for task in tasks]
@@ -338,8 +371,7 @@ def create_app(db_path=None):
             summary = f"整理出了 {len(request['drafts'])} 项任务，可以逐项修改。"
         # No database transaction spans a provider call.
         with database.transaction(write=True) as conn:
-            current = db.planning_signature(db.tasks(conn), db.preferences(conn))
-            if current != baseline:
+            if proposal and db.planning_signature(db.tasks(conn), db.preferences(conn)) != baseline:
                 raise db.StateChanged("Tasks or scheduling preferences changed. Please request a new plan.")
             if proposal:
                 db.put_proposal(conn, proposal, baseline, mode)
@@ -350,15 +382,17 @@ def create_app(db_path=None):
                                  pet_mood=pet.mood)
             answer = s.ChatMessage(role="assistant", content=summary, input_mode=mode, proposal=proposal,
                                    pet_mood=pet.mood)
-            db.put_message(conn, user)
+            db.finish_chat(conn, outgoing, user)
             db.put_message(conn, answer)
             return s.ChatResponse(user_message=user, assistant_message=answer, proposal=proposal, pet=pet)
 
-    async def intake_response(context, drafts, content, mode, language, *, propose=True, attachment=None, from_chat=False):
+    async def intake_response(context, drafts, content, mode, language, *, propose=True, attachment=None,
+                              from_chat=False, outgoing=None):
         if not drafts:
             raise ValueError("No tasks could be extracted from the input.")
         result = await conversation(context, {"kind": "intake", "drafts": drafts, "source": mode, "from_chat": from_chat,
-                                    "language": language}, content, mode, propose=propose, attachment=attachment)
+                                    "language": language}, content, mode, propose=propose, attachment=attachment,
+                                    outgoing=outgoing)
         return s.IntakeResponse(extracted_tasks=drafts, message=result.assistant_message,
                                 proposal=result.proposal, pet=result.pet)
 
@@ -391,33 +425,36 @@ def create_app(db_path=None):
                 data = await file.read()
         elif media == "application/json":
             body = s.ImageRequest.model_validate(await request.json())
-            data = intake.decode_image_base64(body.image_base64) if body.image_base64 is not None else None
+            data = None
         else:
             raise HTTPException(415, "Send application/json or multipart/form-data.")
-        context = read_planner_context(body.agent_id)
-        extracted, drafts = await intake.extract_tasks_from_image(body.filename, data, body.hint, body.language,
-                                                                 agent=context[2], api_key=context[3])
-        result = await intake_response(context, drafts, extracted, "image", body.language,
-                                       propose=body.auto_propose, attachment=body.filename,
-                                       from_chat=body.from_chat and all(d.confidence > .45 for d in drafts))
-        return s.ImageResponse(**{name: getattr(result, name) for name in s.IntakeResponse.model_fields},
-                               extracted_text=extracted)
+        with db.outgoing_chat(database, body.message_id if body.from_chat else None, body.hint or "",
+                              "image", body.filename) as outgoing:
+            if body.image_base64 is not None:
+                data = intake.decode_image_base64(body.image_base64)
+            context = read_planner_context(body.agent_id)
+            extracted, drafts = await intake.extract_tasks_from_image(body.filename, data, body.hint, body.language,
+                                                                     agent=context[2], api_key=context[3])
+            result = await intake_response(context, drafts, extracted, "image", body.language,
+                                           propose=body.auto_propose, attachment=body.filename, outgoing=outgoing,
+                                           from_chat=body.from_chat and all(d.confidence > .45 for d in drafts))
+            return s.ImageResponse(**{name: getattr(result, name) for name in s.IntakeResponse.model_fields},
+                                   extracted_text=extracted)
 
     @app.post("/api/chat/send")
     async def send(body: s.ChatRequest) -> s.ChatResponse:
-        with database.transaction() as conn:
-            recent = db.messages(conn, limit=8)
-            history = [
-                {"role": m.role, "content": m.content}
-                for m in recent
-                if m.role in ("user", "assistant") and (m.content or "").strip()
-            ]
-        return await conversation(
-            read_planner_context(body.agent_id),
-            {"kind": "chat", **body.model_dump(), "history": history},
-            body.content,
-            body.input_mode,
-        )
+        with db.outgoing_chat(database, body.message_id, body.content, body.input_mode) as outgoing:
+            with database.transaction() as conn:
+                history = [
+                    {"role": m.role, "content": m.content}
+                    for m in db.messages(conn, limit=8)
+                    if m.role in ("user", "assistant") and m.content.strip()
+                ]
+            return await conversation(
+                read_planner_context(body.agent_id),
+                {"kind": "chat", **body.model_dump(exclude={"message_id"}), "history": history},
+                body.content, body.input_mode, outgoing=outgoing,
+            )
 
     @app.get("/api/chat/messages")
     def chat_history() -> s.MessagesResponse:
@@ -464,6 +501,35 @@ def create_app(db_path=None):
             db.put_proposal(conn, proposal)
             return s.ProposalResponse(proposal=proposal)
 
+    @app.post("/api/schedule/auto")
+    async def auto_schedule() -> s.AutoScheduleResponse:
+        tasks, prefs, agent, key = read_planner_context(None)
+        baseline = db.planning_signature(tasks, prefs)
+        pending = {t.id for t in tasks if t.status in scheduler.OPEN and not t.scheduled_start and not t.locked}
+        # Treat even unlocked appointments as occupied without changing their actual lock flags.
+        calendar = [t.model_copy(update={"locked": t.id not in pending, "notes": ""}) for t in tasks
+                    if t.id in pending or (t.scheduled_start and t.status != "deferred")]
+        external = agent.provider not in _BUILTIN_PROVIDERS
+        hints = {}
+        if pending and external:
+            hints = await suggested_starts(agent, key, calendar, prefs, s.local_now())
+        now = s.local_now()
+        operations, used_ai = scheduler.schedule_backlog(calendar, prefs, now, hints)
+        placed = [op for op in operations if op.scheduled_start]
+        first = min(placed, key=lambda op: op.scheduled_start, default=None)
+        with database.transaction(write=True) as conn:
+            if baseline != db.planning_signature(db.tasks(conn), db.preferences(conn)):
+                raise db.StateChanged("排期期间任务或偏好有变化，请重新点击 AI 排期。")
+            if placed:
+                proposal = s.ScheduleProposal(summary="Schedule pending tasks", operations=operations,
+                                              diffs=scheduler.compute_proposal_diffs(tasks, prefs, operations, now))
+                db.put_proposal(conn, proposal, baseline)
+                scheduler.apply_operations_with_snapshot(conn, proposal, now)
+            return s.AutoScheduleResponse(
+                state=bootstrap(conn), method="ai" if used_ai else ("fallback" if pending and external else "local"),
+                scheduled=len(placed), remaining=sum(op.op == "FLAG_CONFLICT" for op in operations),
+                first_task_id=first.task_id if first else None)
+
     @app.post("/api/schedule/undo")
     def undo() -> s.UndoResponse:
         with database.transaction(write=True) as conn:
@@ -499,7 +565,9 @@ def create_app(db_path=None):
 
         return {"models": list_model_catalog()}
 
-    def require_connected(result):
+    def require_connected(result, agent):
+        if result.status == "auth" and (agent.endpoint_url or "").startswith("local://gemini?"):
+            raise db.StateChanged("请在终端运行 gemini 完成 Gemini CLI 登录，再选择这个模型。")
         if result.status != "ok":
             raise db.StateChanged({
                 "auth": "登录已失效，请先登录本机工具或检查 API Key。",
@@ -508,7 +576,7 @@ def create_app(db_path=None):
             }.get(result.status, "Agent 未返回有效响应，请检查连接后重试。"))
 
     @app.post("/api/agents/quick-connect")
-    async def quick_connect(body: s.ToolActionRequest) -> dict:
+    async def quick_connect(body: s.QuickConnectRequest) -> dict:
         from .agent_framework.discovery import find_discovered_tool
 
         tool = await asyncio.to_thread(find_discovered_tool, body.tool_id)
@@ -516,6 +584,9 @@ def create_app(db_path=None):
             raise db.MissingRecord("Local AI tool not found")
         if not tool["can_connect"]:
             raise db.StateChanged("未找到可接入的 CLI 或 API Key。请先配置接口，或直接打开该工具。")
+        model = body.model_name or tool["model_name"]
+        if model not in tool["models"]:
+            raise db.StateChanged("当前工具没有列出这个模型，请刷新后重新选择。")
         agent_id = f"agent_local_{tool['tool_id']}"
         env_var = tool.get("env_key_var")
         secret_ref = f"env:{env_var}" if env_var else None
@@ -523,14 +594,14 @@ def create_app(db_path=None):
             id=agent_id,
             name=tool["name"],
             provider=tool["provider"],
-            description=f"{tool['badge_zh']} · {tool['detail']}",
-            endpoint_url=tool["endpoint_url"],
-            model_name=tool["model_name"],
+            description=tool["badge_zh"] if tool.get("model_endpoints") else f"{tool['badge_zh']} · {tool['detail']}",
+            endpoint_url=tool.get("model_endpoints", {}).get(model, tool["endpoint_url"]),
+            model_name=model,
             strict_constraints=True,
             has_api_key=bool(secret_ref),
         )
         result = await check_connection(agent, secret_ref)
-        require_connected(result)
+        require_connected(result, agent)
         agent = agent.model_copy(update={"last_check": result})
         with database.transaction(write=True) as conn:
             db.put_agent(conn, agent, secret_ref)
@@ -551,13 +622,29 @@ def create_app(db_path=None):
     def protocol() -> s.ProtocolResponse:
         return s.ProtocolResponse(**get_protocol_spec())
 
+    def _check_manual_agent(changes: dict, existing=None, existing_key: str | None = None):
+        if changes.get("provider") == "local_cli" and (not existing or existing.provider != "local_cli"):
+            raise ValueError("Local CLI agents must be added via quick-connect.")
+        if existing and existing.provider == "local_cli" and "endpoint_url" in changes and changes["endpoint_url"] != existing.endpoint_url:
+            raise ValueError("Local CLI endpoint cannot be edited manually.")
+        new_key = changes.get("api_key")
+        if isinstance(new_key, str) and new_key.startswith("env:"):
+            raise ValueError("Environment variable key references are reserved for discovered tools.")
+        # Prevent redirecting a discovered env-backed secret to a different provider or host.
+        if (existing and isinstance(existing_key, str) and existing_key.startswith("env:")
+                and "api_key" not in changes and (
+                    ("endpoint_url" in changes and changes["endpoint_url"] != existing.endpoint_url)
+                    or ("provider" in changes and changes["provider"] != existing.provider))):
+            raise ValueError("Provide an explicit API key when changing the endpoint of an env-backed agent.")
+
     @app.post("/api/agents")
     async def add_agent(body: s.AgentCreate, connect: bool = False) -> s.AgentConfig:
+        _check_manual_agent(body.model_dump())
         agent = s.AgentConfig(**body.model_dump(exclude={"api_key"}), id=s.new_id("agent"),
                               has_api_key=bool(body.api_key))
         if connect:
             result = await check_connection(agent, body.api_key)
-            require_connected(result)
+            require_connected(result, agent)
             agent = agent.model_copy(update={"last_check": result, "is_active": True})
         with database.transaction(write=True) as conn:
             db.put_agent(conn, agent, body.api_key)
@@ -570,6 +657,7 @@ def create_app(db_path=None):
         with database.transaction() as conn:
             agent, key = db.agent_with_key(conn, agent_id)
             changes = body.model_dump(exclude_unset=True)
+            _check_manual_agent(changes, agent, key)
             previous, previous_key = agent, key
             key = changes.pop("api_key", key)
             if previous_key != key or any(k in changes and changes[k] != getattr(agent, k)
@@ -577,8 +665,15 @@ def create_app(db_path=None):
                 changes["last_check"] = None
             agent = s.AgentConfig.model_validate({**agent.model_dump(), **changes, "has_api_key": bool(key)})
         if verify:
+            if agent.id == "agent_local_gemini" and agent.provider == "local_cli" and "model_name" in changes:
+                from .agent_framework.discovery import find_discovered_tool
+
+                tool = await asyncio.to_thread(find_discovered_tool, "gemini")
+                endpoint = (tool or {}).get("model_endpoints", {}).get(agent.model_name)
+                if endpoint:
+                    agent = agent.model_copy(update={"endpoint_url": endpoint, "description": tool["badge_zh"]})
             result = await check_connection(agent, key)
-            require_connected(result)
+            require_connected(result, agent)
             agent = agent.model_copy(update={"last_check": result})
         with database.transaction(write=True) as conn:
             if db.agent_with_key(conn, agent_id) != (previous, previous_key):
@@ -592,13 +687,13 @@ def create_app(db_path=None):
     async def activate(agent_id: str) -> s.ActivatedResponse:
         with database.transaction() as conn:
             agent, _ = db.agent_with_key(conn, agent_id)
-        if agent.provider not in {"builtin_reference", "mock_noisy_agent"}:
+        if agent.provider not in _BUILTIN_PROVIDERS:
             if not agent.last_check or agent.last_check.status != "ok":
-                require_connected((await check_agent(agent_id)).last_check)
+                require_connected((await check_agent(agent_id)).last_check, agent)
         with database.transaction(write=True) as conn:
             current, _ = db.agent_with_key(conn, agent_id)
-            if current.provider not in {"builtin_reference", "mock_noisy_agent"}:
-                require_connected(current.last_check or s.ConnectionCheck(status="unavailable"))
+            if current.provider not in _BUILTIN_PROVIDERS:
+                require_connected(current.last_check or s.ConnectionCheck(status="unavailable"), current)
             sync_agent_preferences(conn, agent_id)
             return s.ActivatedResponse(active_agent_id=agent_id, agents=db.agents(conn))
 
@@ -616,7 +711,7 @@ def create_app(db_path=None):
     async def check_agent(agent_id: str) -> s.AgentConfig:
         with database.transaction() as conn:
             agent, key = db.agent_with_key(conn, agent_id)
-        if agent.provider in {"builtin_reference", "mock_noisy_agent"}:
+        if agent.provider in _BUILTIN_PROVIDERS:
             raise ValueError("This agent runs inside Mote.")
         result = await check_connection(agent, key)
         with database.transaction(write=True) as conn:

@@ -99,8 +99,13 @@ class ConstraintEnforcer:
                 drafts = [TaskDraft.model_validate(d) for d in self.request.get("drafts", [])]
                 if self.request["kind"] == "chat":
                     drafts = parse_tasks(self.request["content"], now=now, chat=True)
-                requested = Counter((d.fixed_start, d.estimated_minutes) for d in drafts if d.fixed_start)
-                supplied = Counter((op.fixed_start, op.estimated_minutes) for op in proposed if op.fixed_start)
+                    # shortcut: chat fixed_start checks start time only so models may estimate unstated durations;
+                    # enforce exact duration too if explicit ranges later carry an explicit-length flag.
+                    requested = Counter(d.fixed_start for d in drafts if d.fixed_start)
+                    supplied = Counter(op.fixed_start for op in proposed if op.fixed_start)
+                else:
+                    requested = Counter((d.fixed_start, d.estimated_minutes) for d in drafts if d.fixed_start)
+                    supplied = Counter((op.fixed_start, op.estimated_minutes) for op in proposed if op.fixed_start)
                 if supplied - requested:
                     raise ValueError("Only user-specified time ranges may be fixed.")
             proposed = scheduler.reserve_fixed(proposed, tasks, now)
@@ -159,20 +164,17 @@ class ConstraintEnforcer:
             self.record("CAPACITY_GUARD", "repaired", f"{task_id}: {problem}",
                         "Repacked flexible work within focus and break limits.")
         if late or capacity or (reroute_locked and self.request.get("kind") in ("quick", "schedule")):
-            earliest = {}
             sig = self.request.get("signal")
-            tid = self.request.get("task_id")
+            if sig in ("push_tomorrow", "push_later"):
+                base_prefs = self.context.preferences
+                placement = scheduler.quick_operations(self.context.tasks, base_prefs, self.request, now)
+                tasks, prefs = scheduler.project_operations(self.context.tasks, base_prefs, placement, now)
+                return placement, tasks, prefs
+            earliest = {}
             if sig == "running_late":
                 delta = timedelta(minutes=self.request.get("minutes_delta") or 45)
                 earliest = {t.id: max(now, t.scheduled_start or now) + delta
                             for t in self.context.tasks if not t.locked}
-            elif sig == "push_tomorrow" and tid:
-                tomorrow = now.date() + timedelta(days=1)
-                earliest[tid] = scheduler._window(tomorrow, prefs.preferred_window, now.tzinfo)[0]
-            elif sig == "push_later" and tid:
-                orig = next((t for t in self.context.tasks if t.id == tid), None)
-                base = (orig.scheduled_end or orig.scheduled_start or now) if orig else now
-                earliest[tid] = max(now, base) + timedelta(minutes=max(self.request.get("minutes_delta") or 60, 60))
             unavailable = {op.task_id for op in ops if op.fixed_start and not op.scheduled_start}
             placement = scheduler.schedule_tasks([t for t in tasks if t.id not in unavailable], prefs, now, earliest=earliest)
             tasks, prefs = scheduler.project_operations(tasks, prefs, placement, now)
@@ -248,27 +250,30 @@ class ConstraintEnforcer:
                          and adapter.config.provider not in {"builtin_reference", "mock_noisy_agent"})
         content = self.request.get("content", "")
         needs_plan = external_chat and asks_for_new_plan(content) and chat_wants_tasks(content)
+        readable_reply = ""
         summary, operations = "", []
         for attempt in range(2 if self.strict else 1):
             retries = attempt
+            prior_violations = len(self.violations)
             try:
                 raw = await adapter.generate(self.context, self.request, feedback)
                 data, exact_json = _read_object(raw)
-                # Relaxed conversational chat: if the user is just chatting (no schedule ops required)
-                # and the model replied in natural plain prose (no JSON/brace payload), accept it directly!
-                if (
-                    self.request.get("kind") == "chat"
-                    and not needs_plan
-                    and data is None
-                    and isinstance(raw, str)
-                    and raw.strip()
-                    and "{" not in raw
-                    and not reference_plan(self.context, self.request).operations
-                ):
-                    if not attempt:
-                        raw_valid_json = True
-                    summary, operations, accepted = raw.strip(), [], True
-                    break
+                is_action = isinstance(data, dict) and isinstance(data.get("operations"), list)
+                if external_chat and isinstance(raw, str) and raw.strip():
+                    # Prose, clarifying questions and code/LaTeX answers are valid chat; keep action payloads strict.
+                    text = data.strip() if isinstance(data, str) else raw.strip()
+                    casual = not needs_plan and not chat_wants_tasks(content) and not reference_plan(self.context, self.request).operations
+                    if casual and text and text != "null" and not is_action and not (exact_json and isinstance(data, (dict, list))):
+                        raw_valid_json = not attempt
+                        summary, operations, accepted = text, [], True
+                        break
+                    if (text and text != "null" and "{" not in text and not text.startswith(("[", "```json"))
+                            and not isinstance(data, (dict, list))):
+                        readable_reply = text
+                    elif isinstance(data, dict):
+                        reply = data.get("assistant_message") or data.get("summary")
+                        if isinstance(reply, str) and reply.strip():
+                            readable_reply = reply.strip()
                 if not attempt:
                     raw_valid_json = exact_json
                 candidate, repaired = _normalize(data)
@@ -290,7 +295,7 @@ class ConstraintEnforcer:
                         break
                     continue
                 summary = candidate.assistant_message
-                if self.strict and self.violations and operations:
+                if self.strict and self.violations[prior_violations:] and operations:
                     # The original prose may claim that a now-blocked action was performed.
                     summary = ("Review the corrected schedule proposal." if self.request.get("language") == "en"
                                else "请确认已校正的计划草案。")
@@ -298,12 +303,18 @@ class ConstraintEnforcer:
                 break
             except (AgentError, ValueError, RecursionError, OverflowError) as exc:
                 if isinstance(exc, AgentError) and self.request.get("kind") == "chat":
+                    if readable_reply:
+                        break
                     raise
                 feedback = str(exc)
                 self.record("PROVIDER_ERROR" if isinstance(exc, AgentError) else "SCHEMA_REPAIR",
                             "warning", feedback, "Requested a corrected action plan." if self.strict
                             else "No usable raw proposal was returned.")
                 summary, operations = feedback, []
+        if not accepted and external_chat and readable_reply:
+            notice = ("No calendar changes were made." if self.request.get("language") == "en"
+                      else "这次没有写入日历。")
+            summary, operations, accepted = f"{notice}\n\n{readable_reply}", [], True
         if not accepted and external_chat:
             raise AgentError("The agent returned an unusable response. No tasks were added." if self.request.get("language") == "en"
                              else "模型没有返回可用的结果，日历未改动。请重试或补充任务和时间。")
@@ -325,6 +336,25 @@ class ConstraintEnforcer:
                                   latency_ms=round((perf_counter() - started) * 1000),
                                   violations=self.violations)
         return summary, operations, report
+
+
+async def suggested_starts(agent, api_key, tasks, prefs, now):
+    """Only start times for the unlocked backlog can influence one-click scheduling."""
+    request = {"kind": "schedule", "scope": "unscheduled", "instructions": (
+        "Suggest the earliest suitable start for each unscheduled, unlocked task. Use RESCHEDULE_TASK only. "
+        "Respect deadlines, priority, busy intervals, breaks, focus limits and the preferred window. "
+        "Match demanding work to high energy and favor lighter work in low energy mode.")}
+    context = build_context_snapshot(tasks, prefs, now, request=request)
+    adapter = ADAPTERS[agent.provider](agent, api_key)
+    try:
+        data, _ = _read_object(await adapter.generate(context, request))
+        candidate, _ = _normalize(data)
+        eligible = {t.id for t in tasks if not t.locked}
+        return {op.task_id: op.scheduled_start for op in candidate.operations
+                if op.op == "RESCHEDULE_TASK" and op.task_id in eligible
+                and op.scheduled_start and op.scheduled_start >= now}
+    except (AgentError, ValueError, RecursionError, OverflowError):
+        return {}
 
 
 async def plan(agent, api_key, tasks, prefs, request, *, now=None):

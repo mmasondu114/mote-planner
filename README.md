@@ -16,7 +16,7 @@ Mote Planner is an interactive scheduling and deadline-management desktop applic
 
 - **Page 1 — 2D Calendar & Dual-Rail Workspace (`日历任务`)**:
   - **Left Rail (10% / 80% / 10%)**: Middle 80% displays the 7 week mini-cells (`Sun → Sat` or `Mon → Sun`); clicking the clean 10% top blank zone smoothly slides to **Previous Week**, and clicking the 10% bottom blank zone slides to **Next Week**.
-  - **Giant Center Timetable**: Dot-grid 2D notebook showing `上午` / `下午` / `晚上` time segments (animated vertical ↔ horizontal toggle), blank-slot click to create a task pre-filled with that date & hour, and inline `提前完成` / `推到明天` / `推到后面` at the back of every task card.
+  - **Day timetable** shows morning, afternoon, evening and unscheduled tasks. New tasks start without a time. Turn on `指定时间段` to use the clicked slot, or choose `AI 排期` to schedule open tasks.
   - **Right Rail 1**: Large crisp HiDPI (`224px` on 1K / `248px` on 2K) **ZipZipPipe 2D AI-chan** companion stage supporting BOTH **Full-HD Standard Art (`目前立绘`)** and **Full-HD Q-Chibi (`Q版萌系`)**, with **120 hand-drawn pixel-locked anime facial expression variants** (`neutral`, `blink`, `happy`, `shy`, `sleepy`, `surprised`, `wink` across all 10 characters × both Standard & Chibi), smooth cross-fade transitions, natural periodic blinking, poised vertical breathing (zero cardboard sideways wobbling), a 1-line `开心 / 害羞 / 俏皮 / 犯困 / 惊慌` expression switcher strip, **community-lore persona voice lines**, and prominent **`一键告诉 {品牌}`** buttons (`晚了 45 分钟`, `有点累了`, `紧急插入`) that auto-switch when you connect an Agent.
   - **Right Rail 2**: User-customizable front-layer **ZipZipPipe AI-chan** quick-switch wall (pick which characters appear in Settings), **Upcoming DDL Radar**, and active Agent quick-switcher.
   - **4 Workspace Layout Presets**: Switch freely in Settings between **`经典四栏` (`balanced`)**, **`三栏精简` (`compact`)**, **`AI 娘在左侧` (`companion_left`)**, and **`顶栏周历宽屏` (`focus_wide`)**.
@@ -69,10 +69,13 @@ flowchart LR
     Scheduler -->|任务与撤销快照同时提交| DB
 ```
 
+- **新建任务**默认不指定时段。填好名称、截止时间和所需精力后点“加入待办”。耗时默认 45 分钟，可在“更多选项”里调整。未排期的待办显示在截止日的“待定时间”下，没有截止时间的显示在今天。
+- **AI 排期**会在主日历上为所有未锁定、未指定时间的待办寻找空档，保留已有日程。接入了模型时，应用会请求它建议开始时间，再按截止时间、精力、专注时段和休息间隔校验。没有接入模型或建议不可用时，应用会提示使用本地排期。结果直接写入日历，点“撤销”可恢复。
 - **手动编辑**只提交用户改过的字段。后端重新计算受影响的时间与风险。手动修改会清除旧排期快照，防止撤销旧提案时覆盖新编辑。
 - **Agent 排期**先基于当前任务和偏好生成提案。应用时后端再次核对状态，在同一笔 SQLite 事务里保存快照、写入任务并标记提案已应用。同一提案重复应用只生效一次。任务卡上的快捷顺延可以自动应用提案。
 - **Agent 接入**时，中心只列出本机识别的工具和验证通过的连接。ChatGPT 与 Codex 共用一个入口。仅检测到桌面应用时可以直接打开，CLI、环境变量里的 API Key 和手动填写的 API 或 MACP Webhook 会先发送测试请求。接入成功后解锁对应形象。旧版未验证的配置需在本机发现页重新接入。
-- **Gemini** 优先使用本机 `agy models` 实际返回的 Gemini 型号，列表缓存 5 分钟。也支持原生 Gemini CLI 或已配置的 API。切换型号前会验证新模型，失败时保留原来的可用配置。
+- **选择轻量模型**可以在 Agent 中心首次接入时选，也可以在聊天页右上角切换。闪电图标标记 Sol、Flash、Mini 和低推理档。Codex 从本机 `models_cache.json` 读取可见型号，Sol 在本应用内使用低推理档。已有默认模型保持不变。
+- **Gemini** 合并 `agy models` 和 `gemini --list-models` 返回的选项，列表缓存 5 分钟。下拉框注明调用来源，两套 CLI 需要分别登录。切换时先验证所选模型，失败会保留原来的模型和调用来源。
 - **聊天计划**由接入的模型输出任务，MACP 校验后由本地排程器安排时段。新增待办、聊天记录和撤销快照一起保存。遇到时间冲突时保留待办，已有日程保持原位。点“查看日历”可跳到第一个已安排的时段。修改或删除已有任务仍需确认。未接入时，内置规则支持明确的新增指令，例如“添加明天上午九点到十点开会”。
 - **批量速建与首次引导**共用本地排期预览。已有日程和指定的固定时段优先保留。其余任务从所选开始时间之后找空档，优先排 P0，优先级相同的按录入顺序排。当天排满后按专注偏好继续跨日安排。引导中的节奏设置随任务一起提交，撤销时保留之后另行修改的设置。
 - **连接测试**只发送固定的测试文本，不携带任务和聊天历史。切换模型或密钥时先验证再保存。本地 CLI 用于聊天和生成计划，快捷信号与批量预览由本地排程器处理。

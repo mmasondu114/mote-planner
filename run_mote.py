@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import secrets
 import socket
 import sys
 import threading
@@ -14,7 +15,6 @@ ROOT_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-import httpx
 import uvicorn
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
@@ -37,43 +37,28 @@ def _resolve_db_path() -> str | None:
     return None
 
 
-def _pick_free_port(preferred: int = 8765) -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+def _start_backend_server(port: int, db_path: str | None, auth_token: str | None = None) -> tuple[uvicorn.Server, int]:
+    config = uvicorn.Config(create_app(db_path=db_path, auth_token=auth_token), log_level="warning", access_log=False, log_config=None)
+    server = uvicorn.Server(config)
+    sock = socket.socket()
+    try:
         try:
-            sock.bind(("127.0.0.1", preferred))
-            return preferred
+            sock.bind(("127.0.0.1", port))
         except OSError:
             sock.bind(("127.0.0.1", 0))
-            return int(sock.getsockname()[1])
-
-
-def _start_backend_server(port: int, db_path: str | None) -> tuple[uvicorn.Server, threading.Thread]:
-    app = create_app(db_path=db_path)
-    config = uvicorn.Config(
-        app,
-        host="127.0.0.1",
-        port=port,
-        log_level="warning",
-        access_log=False,
-        log_config=None,
-    )
-    server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, daemon=True, name="mote-backend")
-    thread.start()
-
-    deadline = time.monotonic() + 15.0
-    health_url = f"http://127.0.0.1:{port}/api/health"
-    while time.monotonic() < deadline:
-        try:
-            resp = httpx.get(health_url, timeout=0.5)
-            if resp.status_code == 200:
-                return server, thread
-        except Exception:
-            pass
-        time.sleep(0.1)
-
-    raise RuntimeError(f"Mote local backend failed to start on {health_url}")
+        port = sock.getsockname()[1]
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True, name="mote-backend")
+        thread.start()
+        deadline = time.monotonic() + 15
+        while thread.is_alive() and time.monotonic() < deadline:
+            if server.started:
+                return server, port
+            time.sleep(0.05)
+        raise RuntimeError(f"Mote local backend failed to start on port {port}")
+    except BaseException:
+        server.should_exit = True
+        sock.close()
+        raise
 
 
 def main() -> int:
@@ -95,14 +80,14 @@ def main() -> int:
     try:
         db_path = _resolve_db_path()
         preferred_port = int(os.environ.get("MOTE_PORT", "8765"))
-        port = _pick_free_port(preferred_port)
-        server, _thread = _start_backend_server(port, db_path)
+        api_token = os.environ.get("MOTE_API_TOKEN") or secrets.token_urlsafe(32)
+        server, port = _start_backend_server(preferred_port, db_path, api_token)
     except Exception as exc:
         QMessageBox.critical(None, "Mote Planner", f"Failed to start local service:\n{exc}")
         return 1
 
     base_url = f"http://127.0.0.1:{port}"
-    window = MoteMainWindow(base_url=base_url)
+    window = MoteMainWindow(base_url=base_url, api_token=api_token)
     if icon_path.exists():
         window.setWindowIcon(QIcon(str(icon_path)))
     window.show()
