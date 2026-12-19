@@ -411,6 +411,7 @@ class AgentHubDialog(QDialog):
         self._lang = normalize_lang(lang)
         self._agents: list[dict] = []
         self._discovered: list[dict] | None = None
+        self._discovered_agent_sig: list[tuple] | None = None
         self._model_catalog: dict[str, list[str]] = {}
         self._model_endpoints: dict[str, str] = {}
         self._cards: list[_AgentCard] = []
@@ -660,7 +661,10 @@ class AgentHubDialog(QDialog):
         if any(a["id"] == "agent_local_codex" for a in self._agents):
             self._agents = [a for a in self._agents if a["id"] != "agent_local_chatgpt"]
         self._render_cards()
-        self._render_discovered()
+        disc_sig = [(a["id"], is_connected(a), a.get("model_name"), a.get("endpoint_url")) for a in self._agents]
+        if disc_sig != self._discovered_agent_sig:
+            self._discovered_agent_sig = disc_sig
+            self._render_discovered()
 
     def show_notice(self, text: str) -> None:
         self._notice.setText(text)
@@ -781,7 +785,8 @@ class AgentHubDialog(QDialog):
         self._discover_host.setEnabled(not self._busy)
         if not self._busy and self._bench_pending:
             self._bench_pending = False
-        self._render_bench(animate=False)
+        if self._bench_card.isVisible():
+            self._render_bench(animate=False)
 
     def set_language(self, lang: str) -> None:
         lang = self._lang = normalize_lang(lang)

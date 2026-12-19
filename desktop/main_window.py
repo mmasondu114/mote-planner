@@ -41,7 +41,7 @@ from desktop.ui import (
     set_active_click_intensity,
 )
 from desktop.ui.animations import AnimatedStackedWidget, ClickSparkleOverlay, install_motion
-from desktop.ui.pet_widget import detect_agent_persona, is_connected, persona_whisper_text
+from desktop.ui.pet_widget import active_avatar, detect_agent_persona, is_connected, persona_whisper_text
 from desktop.ui.theme import make_badge, make_button, make_label, set_badge
 from desktop.voice_helper import SAMPLE_VOICE_TRANSCRIPTS, VoiceDictationWorker
 
@@ -126,6 +126,7 @@ class MoteMainWindow(QMainWindow):
         self._agents: list[dict[str, Any]] = []
         self._model_catalog: dict[str, list[str]] = {}
         self._model_endpoints: dict[str, str] = {}
+        self._discovered_tools: list[dict[str, Any]] | None = None
         self._protocol_spec: dict[str, Any] = {}
         self._can_undo = False
         self._persona_zh = "Mote"
@@ -508,23 +509,40 @@ class MoteMainWindow(QMainWindow):
         prefs.update(avatar_id=avatar, unlocked_avatars=unlocked, pinned_avatars=pins or unlocked)
         if not use_custom:
             prefs["custom_avatar_path"] = None
+        prev_avatar, _ = active_avatar()
+        before_pm = None
+        if auto_switch_avatar and active and avatar != prev_avatar:
+            card = self.task_page._pet_card
+            if card.isVisible() and card.width() > 40:
+                before_pm = card.grab()
         set_active_avatar(avatar, prefs.get("custom_avatar_path"), style=prefs.get("avatar_style"))
         self._mini_pet.setVisible(avatar != "none")
         self.chat_page.pet.setVisible(avatar != "none")
         self.chat_page.hero_pet.setVisible(avatar != "none")
         self._persona_zh, self._persona_en = zh, en
+        self.task_page.set_active_agent(active, refresh=False)
         self.task_page.set_persona_name(zh, en)
         self.chat_page.set_persona_name(zh, en)
         self.task_page.set_preferences(prefs)
         if auto_switch_avatar and active:
-            self.task_page.trigger_avatar_switch_anim()
-            self._mini_pet.trigger_bounce()
             if self._pet:
                 mood = self._pet.get("mood") or "calm"
                 self._sync_pet({**self._pet, "whisper": persona_whisper_text(avatar, mood, "zh"),
                                 "whisper_en": persona_whisper_text(avatar, mood, "en")})
+            if avatar != prev_avatar:
+                self.task_page.trigger_avatar_switch_anim(before_pm)
+            self._mini_pet.trigger_bounce()
+
+    def _block_during_reply(self) -> bool:
+        if not self._pending_chat:
+            return False
+        self.show_toast("Please wait for the current reply to finish." if self._lang == "en"
+                        else "请等待当前回复完成后再切换。")
+        return True
 
     def _on_quick_avatar_select(self, avatar_id: str) -> None:
+        if self._block_during_reply():
+            return
         target = self._find_connected_agent_for_avatar(avatar_id)
         if target:
             self._on_agent_activate(target["id"])
@@ -643,13 +661,14 @@ class MoteMainWindow(QMainWindow):
             if target:
                 for agent in self._agents:
                     agent["is_active"] = agent["id"] == target["id"]
-                self._update_agent_badge()
             set_active_click_effect(prefs.get("click_effect") or "sparkle")
             set_active_click_intensity(prefs.get("click_effect_intensity") or "medium")
             self._sync_persona_from_agent()
             if res.get("pet"):
                 self._sync_pet(res["pet"])
             self.task_page.trigger_avatar_switch_anim()
+            if target:
+                self._update_agent_badge()
             self.show_toast(_tr("toast_prefs_saved", self._lang))
             if rhythm_changed:
                 self._refresh_all_state()
@@ -1208,10 +1227,14 @@ class MoteMainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ Multi-Agent Hub
     def open_agent_hub(self) -> None:
+        if self._block_during_reply():
+            return
         dlg = AgentHubDialog(lang=self._lang, parent=self)
         self._agent_dlg = dlg
         if self._model_catalog:
             dlg.set_model_catalog(self._model_catalog, self._model_endpoints)
+        if self._discovered_tools is not None:
+            dlg.set_discovered_tools(self._discovered_tools)
         dlg.set_agents(self._agents)
         self._run_api(
             self.api.discover_agents, self._on_agents_discovered, set_busy=False,
@@ -1240,6 +1263,7 @@ class MoteMainWindow(QMainWindow):
 
     def _on_agents_discovered(self, data: dict[str, Any]) -> None:
         tools = data.get("tools") or []
+        self._discovered_tools = list(tools)
         self._model_catalog = dict(data.get("models") or {})
         self._model_endpoints = {mid: url for tool in tools for mid, url in tool.get("model_endpoints", {}).items()}
         self.chat_page.set_model_catalog(self._model_catalog, self._model_endpoints)
@@ -1248,6 +1272,9 @@ class MoteMainWindow(QMainWindow):
             self._agent_dlg.set_discovered_tools(tools)
 
     def _on_agent_model_change(self, agent_id: str, model_name: str) -> None:
+        if self._block_during_reply():
+            self._update_agent_badge()
+            return
         clean = str(model_name or "").strip()
         if not clean:
             return
@@ -1268,6 +1295,8 @@ class MoteMainWindow(QMainWindow):
             else:
                 self.show_toast(message, tone="danger")
 
+        if self._agent_dlg:
+            self._agent_dlg.show_notice("Testing new model…" if self._lang == "en" else "正在切换并测试模型连接，请稍候…")
         self._run_api(lambda: self.api.update_agent(agent_id, {"model_name": clean}), _done, on_error=failed)
 
     def _on_agent_config_saved(self, updated: dict) -> None:
@@ -1305,6 +1334,12 @@ class MoteMainWindow(QMainWindow):
             self._agent_dlg.set_protocol_spec(spec)
 
     def _on_agent_activate(self, agent_id: str) -> None:
+        if self._block_during_reply():
+            return
+        active = self._active_agent()
+        if active and active.get("id") == agent_id:
+            return
+
         def _done(res: dict[str, Any]) -> None:
             self._sync_agents(res.get("agents") or [], auto_switch_avatar=True)
             active = self._active_agent()
@@ -1359,8 +1394,8 @@ class MoteMainWindow(QMainWindow):
         self._agents = list(agents)
         if self._agent_dlg:
             self._agent_dlg.set_agents(self._agents)
-        self._update_agent_badge()
         self._sync_persona_from_agent(auto_switch_avatar=auto_switch_avatar)
+        self._update_agent_badge()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         workers = list(self._workers)

@@ -87,20 +87,31 @@ def ensure_operation_ids(operations):
 
 def reserve_fixed(creates, tasks, now):
     """Reserve explicit clock ranges before flexible work, without displacing calendar entries."""
-    occupied = [(t.scheduled_start, t.scheduled_end) for t in tasks
-                if t.status != "deferred" and t.scheduled_start and t.scheduled_end]
+    by_id = {t.id: t for t in tasks}
+    deleted = {op.task_id for op in creates if op.op == "DELETE_TASK" and op.task_id}
+    batch_minutes = {op.task_id: op.estimated_minutes for op in creates if op.task_id and op.estimated_minutes}
+    occupied = [(t.id, t.scheduled_start, t.scheduled_end) for t in tasks
+                if t.status != "deferred" and t.scheduled_start and t.scheduled_end and t.id not in deleted]
     result = []
     for op in creates:
         if op.fixed_start:
-            if op.op != "CREATE_TASK":
-                raise ValueError("Only a new task may request a fixed start.")
+            if op.op not in {"CREATE_TASK", "UPDATE_TASK", "RESCHEDULE_TASK"}:
+                raise ValueError("Only task creation or rescheduling may request a fixed start.")
+            existing = by_id.get(op.task_id) if op.task_id else None
+            minutes = op.estimated_minutes or batch_minutes.get(op.task_id) or (existing.estimated_minutes if existing else 30)
+            deadline = op.deadline if op.deadline is not None else (existing.deadline if existing else None)
             start = op.fixed_start.astimezone(now.tzinfo)
-            end = start + (op.estimated_minutes or 30) * MINUTE
-            free = start >= now and (not op.deadline or end <= op.deadline) and not any(
-                left < end and start < right for left, right in occupied)
+            end = start + minutes * MINUTE
+            free = start >= now and (not deadline or end <= deadline) and not any(
+                tid != op.task_id and left < end and start < right for tid, left, right in occupied)
             if free:
-                occupied.append((start, end))
-            op = op.model_copy(update={"scheduled_start": start if free else None, "scheduled_end": end if free else None})
+                occupied = [item for item in occupied if item[0] != op.task_id]
+                occupied.append((op.task_id, start, end))
+                op = op.model_copy(update={"scheduled_start": start, "scheduled_end": end})
+            elif op.op == "CREATE_TASK":
+                op = op.model_copy(update={"scheduled_start": None, "scheduled_end": None})
+            else:
+                raise ValueError("Requested fixed time overlaps an existing task or violates its deadline.")
         result.append(op)
     return result
 
@@ -165,18 +176,21 @@ def project_operations(tasks, prefs, operations, now=None, *, source="text"):
                     values["scheduled_end"] = start + minutes * MINUTE if start else None
             if {"scheduled_start", "scheduled_end", "deadline"} & values.keys():
                 values.update(risk_flag="none", risk_reason="")
+            if op.fixed_start and op.scheduled_start and kind in {"UPDATE_TASK", "RESCHEDULE_TASK"}:
+                values["locked"] = True
             task = Task.model_validate({**task.model_dump(), **values, "updated_at": now})
         projected[task.id] = evaluate_risk(task, now)
     return list(projected.values()), prefs
 
 
-def schedule_drafts(creates, tasks, prefs, now, *, selected_start=None, order=None):
+def schedule_drafts(creates, tasks, prefs, now, *, selected_start=None, order=None, split_blocks=False):
     creates = reserve_fixed(creates, tasks, now)
     projected, _ = project_operations(tasks, prefs, creates, now)
     # An occupied appointment remains an unscheduled task until the user chooses a new time.
     unavailable = {op.task_id for op in creates if op.fixed_start and not op.scheduled_start}
     eligible = [task for task in projected if task.id not in unavailable]
-    return creates + schedule_tasks(eligible, prefs, now, selected_start=selected_start, order=order)
+    return creates + schedule_tasks(eligible, prefs, now, selected_start=selected_start, order=order,
+                                    split_blocks=split_blocks)
 
 
 def _day_usage(intervals, day, tz):
@@ -206,9 +220,10 @@ def _first_gap(intervals, cursor, right, pause, minimum=MINUTE):
     return None
 
 
-def _first_block(intervals, prefs, start, wanted, deadline, selected_start=None, *, whole_blocks=False):
+def _first_block(intervals, prefs, start, wanted, deadline, selected_start=None, *, whole_blocks=False, split_blocks=False):
     """Find the earliest usable portion, including gaps before a locked slot."""
     pause = prefs.break_minutes * MINUTE
+    cap = min(wanted, prefs.max_block_minutes) * MINUTE if split_blocks else wanted * MINUTE
     day = start.date()
     while True:
         left, right = _window(day, prefs.preferred_window, start.tzinfo)
@@ -217,15 +232,15 @@ def _first_block(intervals, prefs, start, wanted, deadline, selected_start=None,
             right = datetime.combine(day + timedelta(days=1), time.min, start.tzinfo)
         minimum = MINUTE
         if whole_blocks:
-            # Don't turn a short gap at the end of the day into a second to-do.
-            minimum = min(right - left, min(wanted, prefs.max_block_minutes, prefs.daily_focus_minutes) * MINUTE)
+            # Keep the task intact whenever a single day's window/capacity can hold it.
+            minimum = min(right - left, cap, prefs.daily_focus_minutes * MINUTE)
         cursor = max(start, left)
         if deadline and cursor >= deadline:
             return None
         if deadline:
             right = min(right, deadline)
         available = prefs.daily_focus_minutes * MINUTE - _day_usage(intervals, day, start.tzinfo)
-        block = min(wanted * MINUTE, prefs.max_block_minutes * MINUTE, available)
+        block = min(cap, available)
         if block >= minimum:
             slot = _first_gap(intervals, cursor, right, pause, minimum)
             if slot:
@@ -233,7 +248,8 @@ def _first_block(intervals, prefs, start, wanted, deadline, selected_start=None,
         day += timedelta(days=1)
 
 
-def schedule_tasks(tasks, prefs, now=None, *, earliest=None, order=None, selected_start=None, whole_blocks=False):
+def schedule_tasks(tasks, prefs, now=None, *, earliest=None, order=None, selected_start=None,
+                   whole_blocks=False, split_blocks=False):
     """Pack open work by urgency. Each split preserves its remaining minutes as a task."""
     now = _now(now)
     earliest = earliest or {}
@@ -246,11 +262,16 @@ def schedule_tasks(tasks, prefs, now=None, *, earliest=None, order=None, selecte
     ]
     operations = []
     existing = {task.id for task in tasks}
+    use_whole = whole_blocks or not split_blocks
     for task in sorted(movable, key=lambda t: (ranks.get(t.id, len(ranks)), _priority(t))):
         cursor = max(now, earliest.get(task.id, now), selected_start or now).astimezone(now.tzinfo)
         while True:
             slot = _first_block(intervals, prefs, cursor, task.estimated_minutes, task.deadline, selected_start,
-                                whole_blocks=whole_blocks)
+                                whole_blocks=use_whole, split_blocks=split_blocks)
+            if slot is None and use_whole and not whole_blocks:
+                # Fall back to splitting only when no intact slot fits before the deadline.
+                slot = _first_block(intervals, prefs, cursor, task.estimated_minutes, task.deadline, selected_start,
+                                    whole_blocks=False, split_blocks=split_blocks)
             if slot is None:
                 if task.scheduled_start or task.scheduled_end:
                     operations.append(AgentOperation(op="RESCHEDULE_TASK", task_id=task.id,
@@ -300,7 +321,7 @@ def schedule_backlog(tasks, prefs, now, suggested):
     return fitted, True
 
 
-def schedule_violations(tasks, prefs, now=None):
+def schedule_violations(tasks, prefs, now=None, *, enforce_max_block=False):
     """Return problems with scheduled flexible blocks, including proximity to fixed work."""
     now = _now(now)
     result, by_day = {}, defaultdict(list)
@@ -315,7 +336,7 @@ def schedule_violations(tasks, prefs, now=None):
         duration = end - start
         if start < left or end > right:
             result[task.id] = "Outside the preferred focus window."
-        elif duration != task.estimated_minutes * MINUTE or duration > prefs.max_block_minutes * MINUTE:
+        elif duration != task.estimated_minutes * MINUTE or (enforce_max_block and duration > prefs.max_block_minutes * MINUTE):
             result[task.id] = "Focus block length does not fit the task or maximum block size."
     intervals = [(task.scheduled_start, task.scheduled_end) for task in scheduled]
     for day, same_day in by_day.items():

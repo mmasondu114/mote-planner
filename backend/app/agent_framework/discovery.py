@@ -8,14 +8,18 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 _CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 _CLI_CATALOGS: dict[tuple[str, ...], tuple[float, str]] = {}
+_CATALOG_GUARD = threading.Lock()
+_CATALOG_LOCKS: dict[tuple[str, ...], threading.Lock] = {}
 
 
 def _codex_models() -> list[str]:
@@ -44,19 +48,22 @@ def _cli_catalog(cli: str | None, *args: str) -> str:
     if not cli or os.environ.get("MOTE_DISABLE_LOCAL_CLI") == "1":
         return ""
     command = (cli, *args)
-    now = time.monotonic()
-    fetched, output = _CLI_CATALOGS.get(command, (0, ""))
-    if output and now - fetched < 300:
-        return output
-    try:
-        proc = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                              stdin=subprocess.DEVNULL, timeout=8, creationflags=_CREATE_NO_WINDOW)
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    if proc.returncode or not proc.stdout:
-        return ""
-    _CLI_CATALOGS[command] = (now, proc.stdout)
-    return proc.stdout
+    with _CATALOG_GUARD:
+        lock = _CATALOG_LOCKS.setdefault(command, threading.Lock())
+    with lock:
+        now = time.monotonic()
+        fetched, output = _CLI_CATALOGS.get(command, (0, ""))
+        if output and now - fetched < 300:
+            return output
+        try:
+            proc = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                  stdin=subprocess.DEVNULL, timeout=8, creationflags=_CREATE_NO_WINDOW)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        if proc.returncode or not proc.stdout:
+            return ""
+        _CLI_CATALOGS[command] = (time.monotonic(), proc.stdout)
+        return proc.stdout
 
 
 def _discover_agy_models(agy_cli: str | None) -> list[dict[str, str]]:
@@ -162,7 +169,15 @@ def discover_local_agents() -> list[dict[str, Any]]:
         extra_paths=(npm_dir / "gemini.cmd",),
     )
 
-    agy_models = [m["id"] for m in _discover_agy_models(agy_cli)]
+    if agy_cli and gemini_cli:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            agy_fut = pool.submit(_discover_agy_models, agy_cli)
+            gem_fut = pool.submit(_native_gemini_models, gemini_cli)
+            agy_models = [m["id"] for m in agy_fut.result()]
+            native_gemini = gem_fut.result()
+    else:
+        agy_models = [m["id"] for m in _discover_agy_models(agy_cli)]
+        native_gemini = _native_gemini_models(gemini_cli) if gemini_cli else []
     tools = []
 
     def add(tool_id, name, brand, cli, app, website, key, api, api_model, *, prefer_agy=False):
@@ -178,7 +193,7 @@ def discover_local_agents() -> list[dict[str, Any]]:
             detail, badge, badge_en = Path(cli).name, "本机 CLI", "Local CLI"
             if brand == "gemini":
                 endpoints = dict.fromkeys(models, endpoint)
-                for mid in _native_gemini_models(gemini_cli):
+                for mid in native_gemini:
                     endpoints.setdefault(mid, f"local://gemini?path={quote(gemini_cli, safe='')}")
                 models = list(endpoints)
             key = None

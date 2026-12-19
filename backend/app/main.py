@@ -5,6 +5,7 @@ import os
 import secrets
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
@@ -15,7 +16,9 @@ from starlette.datastructures import UploadFile
 
 from . import db, intake, pet_engine, scheduler
 from . import schemas as s
-from .agent_framework.adapters import AgentError, chat_wants_tasks, check_connection
+from .agent_framework.adapters import (
+    AgentError, _parse_local_cli_endpoint, chat_blocks_tasks, check_connection, reset_agy_session, warm_agy_session,
+)
 from .agent_framework.benchmark import run_benchmark
 from .agent_framework.enforcer import plan, suggested_starts
 from .agent_framework.protocol import get_protocol_spec
@@ -93,14 +96,27 @@ def apply_task_patch(conn, existing, changes):
 
 def create_app(db_path=None, *, auth_token: str | None = None):
     database = db.Database(db_path)
+    if not database.memory:
+        from .agent_framework import adapters
+        adapters._ERROR_LOG = Path(database.path).with_name("agent_errors.log")
     expected_token = auth_token if auth_token is not None else os.environ.get("MOTE_API_TOKEN")
 
     @asynccontextmanager
     async def lifespan(_):
         database.initialize()
+        if not database.memory and os.environ.get("MOTE_DISABLE_LOCAL_CLI") != "1":
+            with database.transaction() as conn:
+                active, _ = db.agent_with_key(conn, None)
+            if active.provider == "local_cli" and active.last_check and active.last_check.status == "ok":
+                kind, path = _parse_local_cli_endpoint(active.endpoint_url)
+                if path and kind in ("agy", "agy-claude"):
+                    import threading
+                    threading.Thread(target=warm_agy_session, args=(path, active.model_name or ""),
+                                     daemon=True, name="agy-warm").start()
         try:
             yield
         finally:
+            reset_agy_session()
             database.close()
 
     app = FastAPI(title="Mote Planner", version="1.0.0", lifespan=lifespan)
@@ -153,6 +169,7 @@ def create_app(db_path=None, *, auth_token: str | None = None):
 
     @app.post("/api/demo/reset")
     def reset(body: s.ResetRequest) -> s.Bootstrap:
+        reset_agy_session()
         with database.transaction(write=True) as conn:
             db.seed(conn, body.mode)
             return bootstrap(conn)
@@ -335,6 +352,7 @@ def create_app(db_path=None, *, auth_token: str | None = None):
         now = s.local_now()
         proposal = None
         auto_add = False
+        auto_apply = False
         if propose:
             summary, operations, report = await plan(agent, key, tasks, prefs, request, now=now)
             if operations or request["kind"] == "quick":
@@ -342,17 +360,22 @@ def create_app(db_path=None, *, auth_token: str | None = None):
                 creates = [op for op in operations if op.op == "CREATE_TASK"]
                 existing_ids = {task.id for task in tasks}
                 auto_add = bool(creates) and (request.get("from_chat") or (
-                    request["kind"] == "chat" and chat_wants_tasks(content))) and all(
+                    request["kind"] == "chat" and not chat_blocks_tasks(content))) and all(
                     op.op in {"CREATE_TASK", "RESCHEDULE_TASK", "SPLIT_TASK", "FLAG_CONFLICT"}
                     and op.task_id not in existing_ids for op in operations)
+                auto_apply = auto_add or (request["kind"] == "chat" and bool(operations))
                 if auto_add:
                     # Refit just the additions. Already scheduled items stay put, including flexible ones.
                     occupied = [task.model_copy(update={"locked": True}) for task in tasks]
                     creates = [s.AgentOperation.model_validate(op.model_dump(
                         exclude_unset=True, exclude={"scheduled_start", "scheduled_end"})) for op in creates]
                     start = intake.chat_plan_start(content, now) if request["kind"] == "chat" else now
-                    operations = scheduler.schedule_drafts(creates, occupied, prefs, start,
-                                                           order=[op.task_id for op in creates])
+                    win = intake.chat_plan_window(content) if request["kind"] == "chat" else None
+                    plan_prefs = prefs.model_copy(update={"preferred_window": win}) if win else prefs
+                    want_split = intake.chat_wants_split(content) if request["kind"] == "chat" else False
+                    operations = scheduler.schedule_drafts(creates, occupied, plan_prefs, start,
+                                                           order=[op.task_id for op in creates],
+                                                           split_blocks=want_split)
                     diffs = scheduler.batch_diffs(operations, None, prefs, now, request.get("language"), tasks)
                     pending = sum(d.risk_flag == "conflict" for d in diffs)
                     if request.get("language") == "en":
@@ -375,13 +398,15 @@ def create_app(db_path=None, *, auth_token: str | None = None):
                 raise db.StateChanged("Tasks or scheduling preferences changed. Please request a new plan.")
             if proposal:
                 db.put_proposal(conn, proposal, baseline, mode)
-                if auto_add:
+                if auto_apply:
                     proposal = scheduler.apply_operations_with_snapshot(conn, proposal, now, source=mode)
             pet = pet_engine.get_pet_state(conn)
             user = s.ChatMessage(role="user", content=content, input_mode=mode, attachment_preview=attachment,
                                  pet_mood=pet.mood)
             answer = s.ChatMessage(role="assistant", content=summary, input_mode=mode, proposal=proposal,
-                                   pet_mood=pet.mood)
+                                   pet_mood=pet.mood,
+                                   agent_name=agent.name if propose else None,
+                                   model_name=agent.model_name if propose else None)
             db.finish_chat(conn, outgoing, user)
             db.put_message(conn, answer)
             return s.ChatResponse(user_message=user, assistant_message=answer, proposal=proposal, pet=pet)
@@ -463,6 +488,7 @@ def create_app(db_path=None, *, auth_token: str | None = None):
 
     @app.delete("/api/chat/messages")
     def clear_chat() -> s.ClearedResponse:
+        reset_agy_session()
         with database.transaction(write=True) as conn:
             conn.execute("DELETE FROM messages")
         return s.ClearedResponse(cleared=True)

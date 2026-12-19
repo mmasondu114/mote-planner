@@ -42,6 +42,8 @@ class MoteApiClient:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self._headers = {"X-Mote-Token": api_token} if api_token else {}
+        # Skip loading the TLS CA bundle (~130ms/request on Windows) for plain loopback HTTP.
+        self._verify = not self.base_url.startswith("http://")
 
     def _request(
         self,
@@ -56,7 +58,7 @@ class MoteApiClient:
     ) -> Any:
         url = f"{self.base_url}{path}"
         timeout = httpx.Timeout(self.timeout, read=read_timeout or self.timeout)
-        with httpx.Client(timeout=timeout, trust_env=False) as client:
+        with httpx.Client(timeout=timeout, trust_env=False, verify=self._verify) as client:
             resp = client.request(
                 method,
                 url,
@@ -221,7 +223,7 @@ class MoteApiClient:
         }
         if agent_id:
             payload["agent_id"] = agent_id
-        return self._request("POST", "/api/chat/send", json=payload, read_timeout=150)
+        return self._request("POST", "/api/chat/send", json=payload, read_timeout=210)
 
     def clear_chat(self) -> dict[str, Any]:
         return self._request("DELETE", "/api/chat/messages")
@@ -247,7 +249,7 @@ class MoteApiClient:
         payload = {"tool_id": tool_id}
         if model_name:
             payload["model_name"] = model_name
-        return self._request("POST", "/api/agents/quick-connect", json=payload, read_timeout=100)
+        return self._request("POST", "/api/agents/quick-connect", json=payload, read_timeout=115)
 
     def launch_local_agent(self, tool_id: str) -> dict[str, Any]:
         return self._request("POST", "/api/agents/launch", json={"tool_id": tool_id})
@@ -256,14 +258,14 @@ class MoteApiClient:
         return self._request("GET", "/api/agents/protocol")
 
     def create_agent(self, payload: dict[str, Any]) -> dict[str, Any]:
-        return self._request("POST", "/api/agents?connect=true", json=payload, read_timeout=90)
+        return self._request("POST", "/api/agents?connect=true", json=payload, read_timeout=115)
 
     def update_agent(self, agent_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         query = "?verify=true" if {"model_name", "api_key"} & payload.keys() else ""
-        return self._request("PATCH", f"/api/agents/{agent_id}{query}", json=payload, read_timeout=90)
+        return self._request("PATCH", f"/api/agents/{agent_id}{query}", json=payload, read_timeout=115)
 
     def activate_agent(self, agent_id: str) -> dict[str, Any]:
-        return self._request("POST", f"/api/agents/{agent_id}/activate", read_timeout=90)
+        return self._request("POST", f"/api/agents/{agent_id}/activate", read_timeout=115)
 
     def delete_agent(self, agent_id: str) -> dict[str, Any]:
         return self._request("DELETE", f"/api/agents/{agent_id}")

@@ -802,9 +802,9 @@ def test_editing_a_split_draft_keeps_its_identity_and_can_remove_deadline(client
     part = old["operations"][2]["task_id"]
     assert client.post("/api/" + path, json={part: edit}).status_code == 422
     new = post(client, path, {old["operations"][0]["task_id"]: edit})["proposal"]
-    assert new["diffs"][0]["change_type"] == "split" and new["diffs"][0]["risk_flag"] == "none"
+    assert new["diffs"][0]["change_type"] == "rescheduled" and new["diffs"][0]["risk_flag"] == "none"
     tasks = post(client, f"proposals/{new['id']}/apply")["tasks"]
-    assert [task["estimated_minutes"] for task in tasks] == [60, 30]
+    assert [task["estimated_minutes"] for task in tasks] == [90]
     assert all(task["deadline"] is None and task["priority"] == "P1" for task in tasks)
 
 
@@ -827,9 +827,9 @@ def test_onboarding_replan_keeps_reviewed_rhythm_and_rolls_back_on_failure(clien
         assert client.post("/api/" + path).status_code == 422
     assert state(client)["messages"] == before["messages"]
     new = post(client, path, params={"language": "en"})["proposal"]
-    assert new["onboarding"] == old["onboarding"] and new["diffs"][0]["change_type"] == "split"
+    assert new["onboarding"] == old["onboarding"] and new["diffs"][0]["change_type"] == "added"
     assert state(client)["preferences"] == before["preferences"]
-    assert len(post(client, f"proposals/{new['id']}/apply")["tasks"]) == 2
+    assert len(post(client, f"proposals/{new['id']}/apply")["tasks"]) == 1
     assert state(client)["preferences"]["max_block_minutes"] == 30
     post(client, "schedule/undo")
     assert state(client)["preferences"] == before["preferences"]
@@ -951,8 +951,34 @@ def test_chat_auto_add_keeps_existing_edits_and_casual_survives_409(client, monk
     with monkeypatch.context() as mp:
         mp.setattr("backend.app.main.plan", mixed_plan)
         resp = post(client, "chat/send", {"content": "添加一个New任务顺便把Old往后挪"})
-        assert resp["proposal"]["status"] == "pending" and len(resp["proposal"]["operations"]) == 2
+        assert resp["proposal"]["status"] == "applied" and len(resp["proposal"]["operations"]) == 2
+        assert stamp(next(t for t in state(client)["tasks"] if t["id"] == old["id"])["scheduled_start"]) == stamp("2026-12-21T18:00:00+08:00")
+        assert resp["assistant_message"]["model_name"] == "mote-deterministic-v1"
+        assert state(client)["messages"][-1]["model_name"] == "mote-deterministic-v1"
+        with client.app.state.database.transaction() as conn:
+            raw_doc = conn.execute("SELECT data FROM messages WHERE id=?", (resp["assistant_message"]["id"],)).fetchone()[0]
+            assert "model_name" not in raw_doc and "agent_name" not in raw_doc
+        post(client, "schedule/undo")
         assert next(t for t in state(client)["tasks"] if t["id"] == old["id"])["scheduled_start"] == old["scheduled_start"]
+
+    # Default chat scheduling keeps a 60m task intact (no auto-split), honors '明天' + '下午', and leaves existing unlocked tasks put.
+    fresh(client)
+    client.patch("/api/preferences", json={"max_block_minutes": 45, "preferred_window": "evening"}).raise_for_status()
+    tomorrow = schemas.local_now().date() + timedelta(days=1)
+    keep = post(client, "tasks", {"title": "Existing", "scheduled_start": f"{tomorrow}T18:00:00+08:00", "estimated_minutes": 45})
+    sat = post(client, "chat/send", {"content": "明天下午上sat课 一小时 加入计划表"})
+    assert sat["proposal"]["status"] == "applied"
+    by_title = {t["title"]: t for t in state(client)["tasks"]}
+    assert by_title["Existing"]["scheduled_start"] == keep["scheduled_start"]
+    added = [t for t in by_title.values() if t["id"] != keep["id"]]
+    assert len(added) == 1 and added[0]["estimated_minutes"] == 60
+    sat_start = datetime.fromisoformat(added[0]["scheduled_start"])
+    assert sat_start.date() == tomorrow and 13 <= sat_start.hour < 18
+    # Explicit split request still respects max_block_minutes.
+    fresh(client)
+    client.patch("/api/preferences", json={"max_block_minutes": 45, "preferred_window": "evening"}).raise_for_status()
+    post(client, "chat/send", {"content": "明天下午写论文 一小时 帮我拆分"})
+    assert [t["estimated_minutes"] for t in state(client)["tasks"]] == [45, 15]
 
     async def casual_during_edit(*args, **kwargs):
         with client.app.state.database.transaction(write=True) as conn:

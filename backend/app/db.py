@@ -28,6 +28,10 @@ CREATE TABLE IF NOT EXISTS chat_outbox (
     message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
     attempt TEXT NOT NULL, error TEXT
 );
+CREATE TABLE IF NOT EXISTS message_meta (
+    message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    agent_name TEXT, model_name TEXT
+);
 CREATE TABLE IF NOT EXISTS snapshots (
     id INTEGER PRIMARY KEY AUTOINCREMENT, proposal_id TEXT NOT NULL REFERENCES proposals(id),
     tasks_json TEXT NOT NULL, preferences_json TEXT NOT NULL
@@ -188,12 +192,15 @@ def put_proposal(conn, proposal, baseline="", source="text"):
 
 def message_json(message):
     # Older desktop builds read this document with extra fields forbidden.
-    return message.model_dump_json(exclude={"proposal", "reply_status", "reply_error"})
+    return message.model_dump_json(exclude={"proposal", "reply_status", "reply_error", "agent_name", "model_name"})
 
 
 def put_message(conn, message):
     conn.execute("INSERT INTO messages VALUES (?,?,?)", (message.id, message_json(message),
                  message.proposal.id if message.proposal else None))
+    if message.agent_name or message.model_name:
+        conn.execute("INSERT OR REPLACE INTO message_meta VALUES (?,?,?)",
+                     (message.id, message.agent_name, message.model_name))
 
 
 @contextmanager
@@ -243,16 +250,19 @@ def finish_chat(conn, outgoing, user):
 
 
 def messages(conn, limit=None):
-    query = """SELECT m.data, p.data, p.baseline, o.attempt, o.error FROM messages m
+    query = """SELECT m.data, p.data, p.baseline, o.attempt, o.error, mm.agent_name, mm.model_name FROM messages m
                LEFT JOIN proposals p ON p.id=m.proposal_id
-               LEFT JOIN chat_outbox o ON m.id=o.message_id"""
+               LEFT JOIN chat_outbox o ON m.id=o.message_id
+               LEFT JOIN message_meta mm ON mm.message_id=m.id"""
     # Only completed exchanges belong in the model's recent context.
     rows = (conn.execute(query + " ORDER BY m.rowid") if limit is None
             else reversed(conn.execute(query + " WHERE o.attempt IS NULL ORDER BY m.rowid DESC LIMIT ?", (limit,)).fetchall()))
     history = []
     signature = None
-    for document, proposal_json, baseline, attempt, error in rows:
+    for document, proposal_json, baseline, attempt, error, agent_name, model_name in rows:
         message = ChatMessage.model_validate_json(document)
+        message.agent_name = agent_name
+        message.model_name = model_name
         if attempt:
             message.reply_status = "failed" if error is not None else "pending"
             message.reply_error = error or ""
@@ -272,7 +282,7 @@ def can_undo(conn):
 
 
 def seed(conn, mode):
-    for table in ("messages", "snapshots", "proposals", "tasks", "preferences", "agents", "pet_meta"):
+    for table in ("message_meta", "messages", "snapshots", "proposals", "tasks", "preferences", "agents", "pet_meta"):
         conn.execute(f"DELETE FROM {table}")
     realistic = mode == "realistic_week"
     prefs = UserPreferences(onboarding_completed=realistic)

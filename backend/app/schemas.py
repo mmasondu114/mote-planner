@@ -279,6 +279,8 @@ class ChatMessage(Model):
     attachment_preview: str | None = None
     proposal: ScheduleProposal | None = None
     pet_mood: PetMood = "calm"
+    agent_name: str | None = None
+    model_name: str | None = None
     created_at: Timestamp = Field(default_factory=local_now)
 
 

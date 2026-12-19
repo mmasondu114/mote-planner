@@ -24,8 +24,8 @@ def test_blocks_preserve_minutes_and_compete_by_priority_around_fixed_time():
     later = task("later", 35, priority="P1", deadline=NOW + timedelta(days=3))
     urgent = task("urgent", 125, priority="P0", deadline=NOW + timedelta(days=2))
     tasks = [later, fixed, urgent]
-    ops = scheduler.schedule_tasks(tasks, prefs, NOW)
-    assert ops == scheduler.schedule_tasks(tasks, prefs, NOW)
+    ops = scheduler.schedule_tasks(tasks, prefs, NOW, split_blocks=True)
+    assert ops == scheduler.schedule_tasks(tasks, prefs, NOW, split_blocks=True)
     result, _ = scheduler.project_operations(tasks, prefs, ops, NOW)
     assert next(t for t in result if t.id == fixed.id) == fixed
     assert next(t for t in result if t.id == urgent.id).scheduled_start == NOW
@@ -34,13 +34,17 @@ def test_blocks_preserve_minutes_and_compete_by_priority_around_fixed_time():
     assert max(t.estimated_minutes for t in pieces) <= 40
     assert all(t.scheduled_end <= t.deadline for t in result if t.deadline)
     assert all(t.scheduled_start.date() == NOW.date() for t in pieces[:1])
-    assert scheduler.schedule_violations(result, prefs, NOW) == {}
+    assert scheduler.schedule_violations(result, prefs, NOW, enforce_max_block=True) == {}
     # Tightening block length may split an original that already has a stored remainder.
     shorter = prefs.model_copy(update={"max_block_minutes": 20})
-    new_ops = scheduler.schedule_tasks(result, shorter, NOW)
+    new_ops = scheduler.schedule_tasks(result, shorter, NOW, split_blocks=True)
     shortened, _ = scheduler.project_operations(result, shorter, new_ops, NOW)
     assert sum(t.estimated_minutes for t in shortened) == sum(t.estimated_minutes for t in tasks)
-    assert not scheduler.schedule_violations(shortened, shorter, NOW)
+    assert not scheduler.schedule_violations(shortened, shorter, NOW, enforce_max_block=True)
+    # By default (split_blocks=False), a 60m task stays intact even when max_block_minutes=45.
+    intact_ops = scheduler.schedule_tasks([task("sat", 60)], prefs, NOW)
+    intact, _ = scheduler.project_operations([task("sat", 60)], prefs, intact_ops, NOW)
+    assert len(intact) == 1 and intact[0].estimated_minutes == 60
 
 
 def test_infeasible_deadline_leaves_the_unplaced_remainder_visible():

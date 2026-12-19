@@ -10,9 +10,9 @@ from time import perf_counter
 from pydantic import ValidationError
 
 from .. import scheduler
-from ..intake import parse_tasks
+from ..intake import chat_plan_start, chat_plan_window, chat_wants_split, parse_tasks
 from ..schemas import AgentOperation, ComplianceReport, ComplianceViolation, TaskDraft
-from .adapters import ADAPTERS, AgentError, asks_for_new_plan, chat_wants_tasks, explicit_delete, reference_plan
+from .adapters import ADAPTERS, AgentError, asks_for_new_plan, chat_blocks_tasks, chat_wants_tasks, explicit_delete, reference_plan
 from .protocol import AgentActionPlan, build_context_snapshot
 
 
@@ -82,6 +82,38 @@ class ConstraintEnforcer:
         self.request = request
         self.strict = strict
         self.violations = []
+        content = str(request.get("content") or "") if request.get("kind") == "chat" else ""
+        self.split_blocks = chat_wants_split(content)
+        self.window_override = chat_plan_window(content)
+
+    def _allowed_chat_fixed_starts(self, tasks, now):
+        cur_drafts = parse_tasks(self.request["content"], now=now, chat=True)
+        allowed = {d.fixed_start for d in cur_drafts if d.fixed_start}
+        dates = {t.scheduled_start.astimezone(now.tzinfo).date() for t in tasks if t.scheduled_start}
+        for msg in self.request.get("history", [])[-4:]:
+            for d in parse_tasks(str(msg.get("content") or ""), now=now, chat=True):
+                if d.fixed_start:
+                    allowed.add(d.fixed_start)
+                    dates.add(d.fixed_start.astimezone(now.tzinfo).date())
+                if d.deadline:
+                    dates.add(d.deadline.astimezone(now.tzinfo).date())
+        # Pair a bare clock time (e.g. "改成14:00-15") with a date from recent history or existing tasks.
+        for fs in list(allowed):
+            local_fs = fs.astimezone(now.tzinfo)
+            for day in dates:
+                allowed.add(local_fs.replace(year=day.year, month=day.month, day=day.day))
+        return allowed
+
+    def _is_merge_part_delete(self, task, proposed) -> bool:
+        if self.request["kind"] != "chat" or not task:
+            return False
+        match = re.search(r" \(part \d+\)$", task.title)
+        if not match:
+            return False
+        base = task.title[:match.start()]
+        deleted = {op.task_id for op in proposed if op.op == "DELETE_TASK"}
+        return any(t.id not in deleted and (t.title == base or t.title.startswith(base + " (part "))
+                   for t in self.context.tasks)
 
     def record(self, rule, severity, problem, resolution):
         entry = ComplianceViolation(rule_id=rule, severity=severity, message=problem, resolution=resolution)
@@ -96,24 +128,29 @@ class ConstraintEnforcer:
         fixed = {op.task_id for op in proposed if op.fixed_start}
         if fixed:
             if self.strict:
-                drafts = [TaskDraft.model_validate(d) for d in self.request.get("drafts", [])]
                 if self.request["kind"] == "chat":
-                    drafts = parse_tasks(self.request["content"], now=now, chat=True)
-                    # shortcut: chat fixed_start checks start time only so models may estimate unstated durations;
-                    # enforce exact duration too if explicit ranges later carry an explicit-length flag.
-                    requested = Counter(d.fixed_start for d in drafts if d.fixed_start)
-                    supplied = Counter(op.fixed_start for op in proposed if op.fixed_start)
+                    # shortcut: chat fixed_start checks start time against current turn + recent history
+                    # (and pairs bare clock times with known dates) so follow-ups like "改成14:00-15" / "写入" work.
+                    allowed = self._allowed_chat_fixed_starts(tasks, now)
+                    if any(op.fixed_start not in allowed for op in proposed if op.fixed_start):
+                        raise ValueError("Only user-specified time ranges may be fixed.")
                 else:
+                    drafts = [TaskDraft.model_validate(d) for d in self.request.get("drafts", [])]
                     requested = Counter((d.fixed_start, d.estimated_minutes) for d in drafts if d.fixed_start)
                     supplied = Counter((op.fixed_start, op.estimated_minutes) for op in proposed if op.fixed_start)
-                if supplied - requested:
-                    raise ValueError("Only user-specified time ranges may be fixed.")
+                    if supplied - requested:
+                        raise ValueError("Only user-specified time ranges may be fixed.")
             proposed = scheduler.reserve_fixed(proposed, tasks, now)
+        fixed_seen = set()
         for op in proposed:
             task = next((t for t in tasks if t.id == op.task_id), None)
             if self.strict:
-                destructive = op.op == "DELETE_TASK" and not explicit_delete(self.request, task, self.context.tasks)
-                locked = (task and (task.locked or task.id in fixed) and op.op in
+                destructive = (op.op == "DELETE_TASK"
+                               and not explicit_delete(self.request, task, self.context.tasks)
+                               and not self._is_merge_part_delete(task, proposed))
+                explicit_refix = (self.request["kind"] == "chat" and bool(op.fixed_start)
+                                  and op.op in {"UPDATE_TASK", "RESCHEDULE_TASK"})
+                locked = (task and (task.locked or task.id in fixed_seen) and not explicit_refix and op.op in
                           {"RESCHEDULE_TASK", "UPDATE_TASK", "DELETE_TASK", "SPLIT_TASK"})
                 if destructive:
                     self.record("NON_DESTRUCTIVE_GUARD", "blocked", f"Unrequested deletion of {op.task_id}.",
@@ -148,11 +185,21 @@ class ConstraintEnforcer:
                             "Omitted the operation with invalid fields or a missing target.")
                 continue
             ops.append(op)
+            if op.fixed_start and op.task_id:
+                fixed_seen.add(op.task_id)
         if not self.strict or (not ops and not reroute_locked):
             return ops, tasks, prefs
+        check_prefs = prefs.model_copy(update={"preferred_window": self.window_override}) if self.window_override else prefs
         late = [t for t in tasks if t.status in scheduler.OPEN and not t.locked and t.deadline
                 and t.scheduled_end and t.scheduled_end > t.deadline]
-        capacity = scheduler.schedule_violations(tasks, prefs, now) if ops or reroute_locked else {}
+        existing_ids = {t.id for t in self.context.tasks}
+        only_creates = (self.request["kind"] == "chat" and bool(ops) and not reroute_locked
+                        and all(op.op in {"CREATE_TASK", "RESCHEDULE_TASK", "SPLIT_TASK", "FLAG_CONFLICT"}
+                                and op.task_id not in existing_ids for op in ops))
+        check_tasks = [t.model_copy(update={"locked": True}) if (only_creates and t.id in existing_ids) else t
+                       for t in tasks]
+        capacity = (scheduler.schedule_violations(check_tasks, check_prefs, now, enforce_max_block=self.split_blocks)
+                    if ops or reroute_locked else {})
         created = {op.task_id for op in ops if op.op == "CREATE_TASK"}
         for task in tasks:
             if task.id in created and not task.scheduled_start and task.risk_flag != "conflict":
@@ -176,7 +223,9 @@ class ConstraintEnforcer:
                 earliest = {t.id: max(now, t.scheduled_start or now) + delta
                             for t in self.context.tasks if not t.locked}
             unavailable = {op.task_id for op in ops if op.fixed_start and not op.scheduled_start}
-            placement = scheduler.schedule_tasks([t for t in tasks if t.id not in unavailable], prefs, now, earliest=earliest)
+            plan_now = chat_plan_start(self.request.get("content", ""), now) if only_creates else now
+            placement = scheduler.schedule_tasks([t for t in check_tasks if t.id not in unavailable], check_prefs,
+                                                 plan_now, earliest=earliest, split_blocks=self.split_blocks)
             tasks, prefs = scheduler.project_operations(tasks, prefs, placement, now)
             # Remove superseded, infeasible slots from the actual proposal, including
             # times attached to a newly created task. Keep metadata and split actions.
@@ -231,12 +280,22 @@ class ConstraintEnforcer:
         if kind == "schedule" and creates:
             return "The schedule request created an unrelated task."
         if kind == "chat" and creates:
-            if not chat_wants_tasks(self.request["content"]) and not any(
+            if chat_blocks_tasks(self.request["content"]) and not any(
                     op.op == "CREATE_TASK" for op in reference_plan(self.context, self.request).operations):
                 return "The request did not ask to add tasks."
             requested = parse_tasks(self.request["content"], now=self.context.now_iso, chat=True)
-            if Counter(d.fixed_start for d in requested if d.fixed_start) - Counter(op.fixed_start for op in creates):
-                return "Preserve the user's requested start times using fixed_start."
+            req_times = [d.fixed_start for d in requested if d.fixed_start]
+            if req_times:
+                has_day = bool(re.search(r"\d{4}-\d{1,2}-\d{1,2}|\d{1,2}月\d{1,2}[日号]|今天|明天|后天|今早|明早|明晚|后晚|周[一二三四五六日天]|tomorrow|today|next ", self.request["content"], re.I))
+                if has_day:
+                    missing = Counter(req_times) - Counter(op.fixed_start for op in creates if op.fixed_start)
+                else:
+                    missing = Counter((t.hour, t.minute) for t in req_times) - Counter(
+                        (op.fixed_start.astimezone(self.context.now_iso.tzinfo).hour,
+                         op.fixed_start.astimezone(self.context.now_iso.tzinfo).minute)
+                        for op in creates if op.fixed_start)
+                if missing:
+                    return "Preserve the user's requested start times using fixed_start."
         if not ops and reference_plan(self.context, self.request).operations:
             return "The agent returned no applicable operations for the request."
         return ""
@@ -286,7 +345,8 @@ class ConstraintEnforcer:
                     problem = "Return the new plan as CREATE_TASK operations, one per task."
                 if self.strict and len(candidate.operations) != len(data["operations"]):
                     problem = "One or more requested operations could not be represented."
-                if self.strict and (problem or (not attempt and (repaired or not exact_json))):
+                cosmetic_only = external_chat and bool(operations) and not problem and len(candidate.operations) == len(data["operations"])
+                if self.strict and (problem or (not attempt and (repaired or not exact_json) and not cosmetic_only)):
                     feedback = problem or ("Return assistant_message, pet_mood, pet_whisper and operations "
                                            "with a reason for every action.")
                     self.record("REPAIR_AND_FALLBACK", "warning", feedback,
@@ -295,10 +355,15 @@ class ConstraintEnforcer:
                         break
                     continue
                 summary = candidate.assistant_message
-                if self.strict and self.violations[prior_violations:] and operations:
+                if self.strict and any(v.rule_id != "SCHEMA_REPAIR" for v in self.violations[prior_violations:]) and operations:
                     # The original prose may claim that a now-blocked action was performed.
-                    summary = ("Review the corrected schedule proposal." if self.request.get("language") == "en"
-                               else "请确认已校正的计划草案。")
+                    if self.request["kind"] == "chat":
+                        summary = ("Updated the calendar with the corrected plan (undoable)."
+                                   if self.request.get("language") == "en"
+                                   else "已按校正后的计划更新日历（可撤销）。")
+                    else:
+                        summary = ("Review the corrected schedule proposal." if self.request.get("language") == "en"
+                                   else "请确认已校正的计划草案。")
                 accepted = True
                 break
             except (AgentError, ValueError, RecursionError, OverflowError) as exc:

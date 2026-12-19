@@ -35,7 +35,6 @@ from .task_widgets import UrgentDropInDialog
 from .theme import (
     COLORS,
     MOOD_PALETTES,
-    BusyIndicator,
     ElidedLabel,
     FlowLayout,
     TypingDots,
@@ -810,7 +809,10 @@ class ChatBubbleWidget(QFrame):
 
         meta = QHBoxLayout()
         meta.setSpacing(6)
-        name = make_label(_t("you", lang) if user else "Mote", "Caption")
+        agent_name = str(msg.get("agent_name") or "").strip()
+        model_name = str(msg.get("model_name") or "").strip()
+        sender = _t("you", lang) if user else (agent_name or "Mote")
+        name = make_label(sender, "Caption")
         mode = msg.get("input_mode") or "text"
         mode_pill = QFrame()
         ml = QHBoxLayout(mode_pill)
@@ -832,7 +834,14 @@ class ChatBubbleWidget(QFrame):
             for w in (stamp, mode_pill, name):
                 meta.addWidget(w)
         else:
-            for w in (name, mode_pill, stamp):
+            meta.addWidget(name)
+            if model_name:
+                mp = QLabel(model_name)
+                mp.setStyleSheet(f"color: {COLORS['muted']}; background: {COLORS['soft']};"
+                                 f" border: 1px solid {COLORS['border']}; border-radius: 8px;"
+                                 " padding: 1px 7px; font-size: 10px; font-weight: 700;")
+                meta.addWidget(mp)
+            for w in (mode_pill, stamp):
                 meta.addWidget(w)
             meta.addStretch(1)
         col.addLayout(meta)
@@ -1437,9 +1446,6 @@ class AIChatPage(QWidget):
         header.addWidget(self._clear_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         root.addLayout(header)
 
-        self._busy_bar = BusyIndicator(self)
-        root.addWidget(self._busy_bar)
-
         self._scroll = QScrollArea(self)
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -1595,7 +1601,6 @@ class AIChatPage(QWidget):
 
     def set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
-        self._busy_bar.set_running(self._busy)
         for bubble in self._bubbles:
             if bubble.retry_btn:
                 bubble.retry_btn.setEnabled(not self._busy)
@@ -1603,6 +1608,7 @@ class AIChatPage(QWidget):
             if card:
                 card.setEnabled(not self._busy)
         self.input_bar.set_busy(self._busy)
+        self._agent_btn.setEnabled(not self._busy)
         self._model_combo.setEnabled(not self._busy)
         self._clear_btn.setEnabled(not self._busy)
         self.pet.set_mood("thinking" if self._busy else (self._pet.get("mood") or "calm"))
@@ -1622,6 +1628,7 @@ class AIChatPage(QWidget):
     def _signature(m: dict) -> tuple:
         prop = m.get("proposal") or {}
         return (m.get("id"), m.get("content"), m.get("reply_status"), m.get("reply_error"),
+                m.get("agent_name"), m.get("model_name"),
                 prop.get("status"), prop.get("stale"),
                 prop.get("replaced_by"))
 

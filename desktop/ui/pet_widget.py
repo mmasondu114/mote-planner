@@ -331,6 +331,7 @@ def is_cutout(pm: QPixmap) -> bool:
 
 
 _FACE_CACHE: dict[int, tuple[float, float, float]] = {}
+_ALPHA_MASK = bytes(1 if i > 40 else 0 for i in range(256))
 
 
 def _auto_face(pm: QPixmap) -> tuple[float, float, float]:
@@ -343,19 +344,17 @@ def _auto_face(pm: QPixmap) -> tuple[float, float, float]:
     cached = _FACE_CACHE.get(key)
     if cached is not None:
         return cached
-    img = pm.toImage()
+    img = pm.toImage().convertToFormat(QImage.Format.Format_Alpha8)
     w, h = img.width(), img.height()
     step = max(1, min(w, h) // 220)
+    bpl = img.bytesPerLine()
+    raw = bytes(img.constBits())
     spans: list[tuple[int, int, int]] = []  # (y, left, right)
     for y in range(0, h, step):
-        left = right = -1
-        for x in range(0, w, step):
-            if img.pixelColor(x, y).alpha() > 40:
-                if left < 0:
-                    left = x
-                right = x
+        row = raw[y * bpl : y * bpl + w : step].translate(_ALPHA_MASK)
+        left = row.find(b"\x01")
         if left >= 0:
-            spans.append((y, left, right))
+            spans.append((y, left * step, row.rfind(b"\x01") * step))
     if not spans:
         result = (w * 0.5, h * 0.3, min(w, h) * 0.3)
     else:
@@ -411,7 +410,11 @@ def paint_face_badge(p: QPainter, center: QPointF, radius: float, avatar_id: str
     clip = QPainterPath()
     clip.addEllipse(center, radius - ring / 2, radius - ring / 2)
     p.setClipPath(clip)
-    fx, fy, fr = _face_geometry(avatar_id, pm)
+    # Bundled expressions are patched onto the neutral silhouette, so reuse its cached face bounds.
+    base_pm = pm if expr == "neutral" or avatar_id == "custom" else resolve_avatar_pixmap(
+        avatar_id, custom_path, style=style, expression="neutral"
+    )
+    fx, fy, fr = _face_geometry(avatar_id, base_pm)
     st = _valid_avatar_style(style if style is not None else active_avatar_style())
     zoom = 1.04 if st == "chibi" else 1.12
     scale = (radius * zoom) / max(1.0, fr)

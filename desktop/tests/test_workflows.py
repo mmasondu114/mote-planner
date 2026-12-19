@@ -400,6 +400,8 @@ def test_show_trial_card_click_failed_agent_settings_zero_and_undo_shortcut(wind
     window._set_busy(True)
     assert not window.chat_page._bubbles[0].retry_btn.isEnabled()
     assert not window._demo_btn.isEnabled() and not window.task_page._add_btn.isEnabled()
+    assert not window.chat_page._agent_btn.isEnabled()
+    assert not window.task_page._avatar_grid_host.isEnabled() and not window.task_page._rail2_agent_btn.isEnabled()
     assert not window.chat_page.input_bar._mic_btn.isEnabled() and not window._undo_btn.isEnabled()
     window.chat_page.set_messages([
         {"id": "msg_3", "role": "user", "content": "again", "reply_status": "failed", "reply_error": "err"},
@@ -447,6 +449,46 @@ def test_show_trial_card_click_failed_agent_settings_zero_and_undo_shortcut(wind
     hub.set_discovered_tools([{"tool_id": "gemini", "name": "Gemini", "detected": True, "can_connect": True,
                                "models": ["g1"], "model_name": "g1", "endpoint_url": "local://agy?path=C%3A%5Cbin%5Cagy.exe"}])
     assert any(b.text() == "已接入" and not b.isEnabled() for b in hub._discover_host.findChildren(QPushButton))
+
+    codex_ok = {"id": "agent_local_codex", "name": "Codex", "provider": "local_cli", "model_name": "c1",
+                "endpoint_url": "local://codex?path=c", "is_active": False,
+                "last_check": {"status": "ok", "checked_at": "2026-12-12T10:00:00+08:00"}}
+    gem_ok = {**ok_legacy, "is_active": True}
+    window._agent_dlg = hub
+    window._sync_agents([gem_ok, codex_ok], auto_switch_avatar=True)
+    calls = {"tt": 0, "wk": 0, "r2": 0, "disc": 0, "api": 0}
+    def _count(obj, attr, key):
+        orig = getattr(obj, attr)
+        def wrapped(*a, **kw):
+            calls[key] += 1
+            return orig(*a, **kw)
+        return wrapped
+    with monkeypatch.context() as mp:
+        mp.setattr(window.task_page, "_render_center_timetable", _count(window.task_page, "_render_center_timetable", "tt"))
+        mp.setattr(window.task_page, "_render_week_strip", _count(window.task_page, "_render_week_strip", "wk"))
+        mp.setattr(window.task_page, "_render_right_rail2", _count(window.task_page, "_render_right_rail2", "r2"))
+        mp.setattr(hub, "_render_discovered", _count(hub, "_render_discovered", "disc"))
+        mp.setattr(window, "_run_api", lambda *a, **kw: calls.__setitem__("api", calls["api"] + 1))
+        window._on_agent_activate("agent_local_gemini")
+        assert calls["api"] == 0
+        window._pending_chat = {"id": "in_flight"}
+        window._on_agent_activate("agent_local_codex")
+        window._on_quick_avatar_select("ai_chatgpt")
+        window.open_agent_hub()
+        window._on_agent_model_change("agent_local_gemini", "g2")
+        assert calls["api"] == 0
+        window._pending_chat = None
+        window._sync_agents([{**gem_ok, "is_active": False}, {**codex_ok, "is_active": True}], auto_switch_avatar=True)
+    assert calls["tt"] == 0 and calls["wk"] == 0 and calls["r2"] == 1 and calls["disc"] == 0
+    assert "Codex" in window.task_page._rail2_agent_lbl.text()
+    window._agent_dlg = None
+    window.chat_page.set_messages([
+        {"id": "m_mod", "role": "assistant", "content": "hi", "agent_name": "Gemini", "model_name": "gemini-4-hydrogen-high"},
+        {"id": "m_old", "role": "assistant", "content": "old"},
+    ])
+    mod_texts = [l.text() for l in window.chat_page._bubbles[0].findChildren(QLabel)]
+    old_texts = [l.text() for l in window.chat_page._bubbles[1].findChildren(QLabel)]
+    assert "Gemini" in mod_texts and "gemini-4-hydrogen-high" in mod_texts and "Mote" in old_texts
 
     assert SettingsDialog({"break_minutes": 0}, parent=window)._break_row.value() == 0
 

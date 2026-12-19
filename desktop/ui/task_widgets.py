@@ -38,6 +38,7 @@ from .pet_widget import (
     MoteOrbAvatar,
     MotePetWidget,
     active_avatar,
+    active_avatar_style,
     avatar_call_name,
     avatar_display_name,
     persona_whisper_text,
@@ -1491,6 +1492,7 @@ class TaskListPage(PaperCanvas):
         self._persona_en = "Mote"
         self._active_agent: dict | None = None
         self._pinned_avatars: list[str] = []
+        self._rail2_sig: tuple | None = None
         self._screen_tier = "1k"
 
         self._week_start = "sunday"
@@ -1587,21 +1589,26 @@ class TaskListPage(PaperCanvas):
         self._render_companion_panel()
 
     def set_persona_name(self, call_zh: str, call_en: str) -> None:
-        self._persona_zh = str(call_zh or "Mote")
-        self._persona_en = str(call_en or self._persona_zh)
+        zh = str(call_zh or "Mote")
+        en = str(call_en or zh)
+        if (zh, en) == (self._persona_zh, self._persona_en):
+            return
+        self._persona_zh, self._persona_en = zh, en
         self._sync_status_buttons()
         self._render_companion_panel()
-        self._render_right_rail2()
 
-    def set_active_agent(self, agent: dict | None) -> None:
+    def set_active_agent(self, agent: dict | None, *, refresh: bool = True) -> None:
         self._active_agent = dict(agent) if isinstance(agent, dict) else None
-        self._render_right_rail2()
+        if refresh and self._rail2_key() != self._rail2_sig:
+            self._render_right_rail2()
 
-    def trigger_avatar_switch_anim(self) -> None:
+    def trigger_avatar_switch_anim(self, before_pm=None) -> None:
         animate = self._pet_card.isVisible() and self._pet_card.width() > 40
-        before_pm = self._pet_card.grab() if animate else None
+        if animate and before_pm is None:
+            before_pm = self._pet_card.grab()
         self._render_companion_panel()
-        self._render_right_rail2()
+        if self._rail2_key() != self._rail2_sig:
+            self._render_right_rail2()
         self._sync_status_buttons()
         if animate and before_pm is not None:
             play_slide_transition(self._pet_card, before_pm, direction="up", duration_ms=220)
@@ -1616,17 +1623,32 @@ class TaskListPage(PaperCanvas):
         co = str(prefs.get("calendar_orientation") or "vertical")
         to = str(prefs.get("timetable_orientation") or "vertical")
         lp = str(prefs.get("layout_preset") or "balanced")
-        self._pinned_avatars = list(prefs.get("pinned_avatars") or [])
+        new_ws = ws if ws in ("sunday", "monday") else "sunday"
+        new_co = co if co in ("vertical", "horizontal") else "vertical"
+        new_to = to if to in ("vertical", "horizontal") else "vertical"
         new_lp = lp if lp in ("balanced", "compact", "companion_left", "focus_wide") else "balanced"
-        need_rebuild = (co != self._cal_orient) or (new_lp != self._layout_preset)
-        self._week_start = ws if ws in ("sunday", "monday") else "sunday"
-        self._cal_orient = co if co in ("vertical", "horizontal") else "vertical"
-        self._tt_orient = to if to in ("vertical", "horizontal") else "vertical"
+        new_pins = list(prefs.get("pinned_avatars") or [])
+        need_rebuild = (new_co != self._cal_orient) or (new_lp != self._layout_preset)
+        week_changed = need_rebuild or (new_ws != self._week_start)
+        tt_changed = need_rebuild or (new_to != self._tt_orient)
+        pins_changed = need_rebuild or (new_pins != self._pinned_avatars)
+        self._week_start = new_ws
+        self._cal_orient = new_co
+        self._tt_orient = new_to
         self._layout_preset = new_lp
+        self._pinned_avatars = new_pins
         if need_rebuild:
             self._build_layout_shell()
             self._apply_current_scale_dims()
-        self._refresh_all()
+        if week_changed:
+            self._render_week_strip()
+        if tt_changed:
+            self._render_center_timetable()
+        if need_rebuild:
+            self._render_companion_panel()
+            self._sync_status_buttons()
+        if pins_changed:
+            self._render_right_rail2()
 
     def open_quick_add(self) -> None:
         self._open_create_dialog(None, start_quick_tab=True)
@@ -1664,7 +1686,8 @@ class TaskListPage(PaperCanvas):
         self._is_busy = bool(busy)
         self._busy.set_running(self._is_busy)
         for w in (self._schedule_btn, self._add_btn, self._late_btn, self._late_menu_btn,
-                  self._tired_btn, self._urgent_btn, self._pet_cta_btn, self._tt_body):
+                  self._tired_btn, self._urgent_btn, self._pet_cta_btn, self._tt_body,
+                  self._avatar_grid_host, self._rail2_agent_btn):
             w.setEnabled(not self._is_busy)
 
     def set_scheduling(self, scheduling: bool) -> None:
@@ -2316,9 +2339,14 @@ class TaskListPage(PaperCanvas):
         else:
             self._pet_cta_btn.setVisible(False)
 
+    def _rail2_key(self) -> tuple:
+        ag_name = str(self._active_agent.get("name") or "") if isinstance(self._active_agent, dict) else ""
+        return (self._lang, active_avatar(), active_avatar_style(), tuple(self._pinned_avatars), ag_name)
+
     def _render_right_rail2(self) -> None:
         lang = self._lang
         cur_aid, _ = active_avatar()
+        self._rail2_sig = self._rail2_key()
 
         # 1. User-selected ZipZipPipe AI-chans shown on the front layer
         pinned_set = set(self._pinned_avatars)

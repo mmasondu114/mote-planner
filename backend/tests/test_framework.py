@@ -242,35 +242,82 @@ def test_builtin_casual_chat_replies_naturally_without_forcing_schedule():
 
 
 def test_local_cli_adapter_uses_selected_subscription_model(monkeypatch, tmp_path):
+    import queue
     fake_agy = tmp_path / "agy.exe"
     fake_agy.write_text("stub", encoding="utf-8")
-    seen_cmd = {}
+    spawned = []
+
+    class _FakeStdin:
+        def __init__(self, out_q):
+            self._q = out_q
+            self.closed = False
+        def write(self, data):
+            msg = json.loads(data)
+            self._q.put(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "今天天气挺舒服，出去走走不错。"}}) + "\n")
+            return len(data)
+        def flush(self): pass
+        def close(self):
+            if not self.closed:
+                self.closed = True
+                self._q.put(None)
+
+    class _FakeStdout:
+        def __init__(self, out_q):
+            self._q = out_q
+        def __iter__(self):
+            while True:
+                item = self._q.get()
+                if item is None:
+                    return
+                yield item
 
     class _FakeProc:
-        returncode = 0
-        stdout = "今天天气挺舒服，出去走走不错。"
-        stderr = ""
+        def __init__(self, cmd):
+            self.cmd = list(cmd)
+            self._rc = None
+            q = queue.Queue()
+            q.put(json.dumps({"event": "init"}) + "\n")
+            self.stdin = _FakeStdin(q)
+            self.stdout = _FakeStdout(q)
+        def poll(self): return self._rc
+        def terminate(self):
+            self._rc = 0
+            self.stdin.close()
+        def kill(self): self.terminate()
+        def wait(self, timeout=None): return 0
 
-    def fake_run(cmd, **kwargs):
-        seen_cmd["cmd"] = list(cmd)
-        return _FakeProc()
+    def fake_popen(cmd, **kwargs):
+        proc = _FakeProc(cmd)
+        spawned.append(proc)
+        return proc
 
+    adapters.reset_agy_session()
     monkeypatch.delenv("MOTE_DISABLE_LOCAL_CLI", raising=False)
-    monkeypatch.setattr(adapters.subprocess, "run", fake_run)
-    cfg = AgentConfig(
-        id="agent_local_gemini",
-        name="Gemini (本地订阅)",
-        provider="local_cli",
-        endpoint_url=f"local://agy?path={fake_agy}",
-        model_name="gemini-4-neon-high",
-        strict_constraints=True,
-    )
-    summary, ops, report = asyncio.run(
-        plan(cfg, None, [], UserPreferences(avatar_id="ai_gemini"), {"kind": "chat", "content": "今天天气怎么样", "language": "zh"}, now=BASE_TIME)
-    )
-    assert summary == "今天天气挺舒服，出去走走不错。"
-    assert ops == [] and report.score == 100 and not report.violations
-    assert "--model" in seen_cmd["cmd"] and "gemini-4-neon-high" in seen_cmd["cmd"]
+    monkeypatch.setattr(adapters.subprocess, "Popen", fake_popen)
+    try:
+        cfg = AgentConfig(
+            id="agent_local_gemini",
+            name="Gemini (本地订阅)",
+            provider="local_cli",
+            endpoint_url=f"local://agy?path={fake_agy}",
+            model_name="gemini-4-neon-high",
+            strict_constraints=True,
+        )
+        for _ in range(2):
+            summary, ops, report = asyncio.run(
+                plan(cfg, None, [], UserPreferences(avatar_id="ai_gemini"), {"kind": "chat", "content": "今天天气怎么样", "language": "zh"}, now=BASE_TIME)
+            )
+            assert summary == "今天天气挺舒服，出去走走不错。"
+            assert ops == [] and report.score == 100 and not report.violations
+        # Both turns reuse the single warm stream-json process.
+        assert len(spawned) == 1
+        assert "--model" in spawned[0].cmd and "gemini-4-neon-high" in spawned[0].cmd
+        # Switching model spawns a fresh process and terminates the old one.
+        cfg2 = cfg.model_copy(update={"model_name": "gemini-4-hydrogen-low"})
+        asyncio.run(plan(cfg2, None, [], UserPreferences(avatar_id="ai_gemini"), {"kind": "chat", "content": "hi", "language": "zh"}, now=BASE_TIME))
+        assert len(spawned) == 2 and spawned[0].poll() == 0
+    finally:
+        adapters.reset_agy_session()
 
 
 def test_anthropic_roles_and_enforcer_edge_cases(monkeypatch):
@@ -308,8 +355,7 @@ def test_anthropic_roles_and_enforcer_edge_cases(monkeypatch):
     assert len(ops) == 1 and ops[0].estimated_minutes == 60
 
     # Clean retry preserves assistant_message even though attempt 0 recorded a violation.
-    r1 = '```json\n' + json.dumps({"assistant_message": "bad", "pet_mood": "calm", "pet_whisper": "ok", "operations": [
-        {"op": "CREATE_TASK", "title": "Read", "estimated_minutes": 30, "reason": "r"}]}) + '\n```'
+    r1 = json.dumps({"assistant_message": "bad", "pet_mood": "calm", "pet_whisper": "ok", "operations": []})
     slot = BASE_TIME.replace(hour=18, minute=0)
     r2 = json.dumps({"assistant_message": "已为你安排好阅读！", "pet_mood": "calm", "pet_whisper": "好", "operations": [
         {"op": "CREATE_TASK", "title": "Read", "estimated_minutes": 30, "reason": "r",
@@ -318,7 +364,21 @@ def test_anthropic_roles_and_enforcer_edge_cases(monkeypatch):
     responder[0] = lambda _: httpx.Response(200, json={"choices": [{"message": {"content": next(replies)}}]})
     summary, ops, report = asyncio.run(plan(agent("openai_compatible"), "k", [], UserPreferences(),
                                             {"kind": "chat", "content": "添加阅读30分钟"}, now=BASE_TIME))
-    assert summary == "已为你安排好阅读！" and report.violations
+    assert summary == "已为你安排好阅读！" and report.repair_attempts == 1 and report.violations
+
+    # Cosmetic schema repair (e.g. missing pet_whisper/pet_mood, extra key, markdown fence) skips redundant retry.
+    calls_n = 0
+    fenced = '```json\n' + json.dumps({"assistant_message": "一次搞定！", "operations": [
+        {"op": "CREATE_TASK", "title": "Read", "estimated_minutes": 30, "reason": "r", "locked": False,
+         "scheduled_start": slot.isoformat(), "scheduled_end": (slot + timedelta(minutes=30)).isoformat()}]}) + '\n```'
+    def once(_):
+        nonlocal calls_n
+        calls_n += 1
+        return httpx.Response(200, json={"choices": [{"message": {"content": fenced}}]})
+    responder[0] = once
+    summary, ops, report = asyncio.run(plan(agent("openai_compatible"), "k", [], UserPreferences(),
+                                            {"kind": "chat", "content": "添加阅读30分钟"}, now=BASE_TIME))
+    assert calls_n == 1 and report.repair_attempts == 0 and summary == "一次搞定！" and len(ops) == 1
 
     # Benchmark scores unusable C5 response as 0 instead of raising AgentError.
     responder[0] = lambda _: httpx.Response(200, json={"choices": [{"message": {"content": '{"bad": 1}'}}]})
@@ -352,6 +412,32 @@ def test_anthropic_roles_and_enforcer_edge_cases(monkeypatch):
                                      {"kind": "quick", "signal": "push_tomorrow"}, now=BASE_TIME))
     assert seen_modes and all(m == "normal" for m in seen_modes)
     assert len(ops) == 1 and ops[0].task_id == "s" and ops[0].scheduled_start.date() == tom.date()
+
+    # Multi-turn merge + refix: "不要拆开 改成14：00-15" and "写入" resolve date from history and allow deleting (part 2).
+    from backend.app.intake import parse_tasks
+    assert adapters.chat_wants_tasks("明天下午上sat课 一小时") and not adapters.chat_blocks_tasks("不要拆开 改成14：00-15")
+    assert adapters.chat_blocks_tasks("不要添加任务")
+    parsed_short = parse_tasks("明天下午14：00-15上SAT课", now=BASE_TIME, chat=True)
+    assert parsed_short[0].estimated_minutes == 60 and parsed_short[0].fixed_start.hour == 14
+    parsed_dur = parse_tasks("明天14:00-15分钟开会", now=BASE_TIME, chat=True)
+    assert parsed_dur[0].estimated_minutes == 15
+    p1 = Task(id="sat1", title="上 SAT 课", estimated_minutes=45, scheduled_start=tom, scheduled_end=tom + timedelta(minutes=45), created_at=BASE_TIME, updated_at=BASE_TIME)
+    p2 = Task(id="sat2", title="上 SAT 课 (part 2)", estimated_minutes=15, scheduled_start=tom + timedelta(hours=1), scheduled_end=tom + timedelta(hours=1, minutes=15), created_at=BASE_TIME, updated_at=BASE_TIME)
+    tom_14 = tom.replace(hour=14, minute=0).isoformat()
+    merge_reply = json.dumps({"assistant_message": "已合并并固定在明天 14:00-15:00。", "pet_mood": "calm", "pet_whisper": "好", "operations": [
+        {"op": "UPDATE_TASK", "task_id": "sat1", "estimated_minutes": 60, "fixed_start": tom_14, "reason": "merge"},
+        {"op": "DELETE_TASK", "task_id": "sat2", "reason": "remove merged part"},
+    ]})
+    responder[0] = lambda _: httpx.Response(200, json={"choices": [{"message": {"content": merge_reply}}]})
+    hist = [{"role": "user", "content": "明天下午上sat课 一小时"}]
+    _, ops, rep = asyncio.run(plan(agent("openai_compatible"), "k", [p1, p2], UserPreferences(max_block_minutes=45),
+                                   {"kind": "chat", "content": "不要拆开 改成14：00-15", "history": hist}, now=BASE_TIME))
+    assert not rep.violations and {o.op for o in ops} == {"UPDATE_TASK", "DELETE_TASK"}
+    # Follow-up "写入" pulls confirmed time from history.
+    hist2 = hist + [{"role": "user", "content": "不要拆开 改成14：00-15"}]
+    _, ops2, rep2 = asyncio.run(plan(agent("openai_compatible"), "k", [p1, p2], UserPreferences(max_block_minutes=45),
+                                     {"kind": "chat", "content": "写入", "history": hist2}, now=BASE_TIME))
+    assert not rep2.violations and {o.op for o in ops2} == {"UPDATE_TASK", "DELETE_TASK"}
 
 
 def test_local_cli_cmd_uses_stdin_handles_shims_ps1_and_url_encoding(monkeypatch, tmp_path):
@@ -405,6 +491,32 @@ def test_local_cli_cmd_uses_stdin_handles_shims_ps1_and_url_encoding(monkeypatch
     legacy = AgentConfig(id="agent_local_gemini", name="Gemini", provider="local_cli",
                          endpoint_url=f"local://agy?path={plain}", model_name="gemini-1")
     assert asyncio.run(adapters.check_connection(legacy, None)).status == "ok"
+
+    # Concurrent _cli_catalog calls for the same command only spawn one subprocess.
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    catalog_calls = 0
+    def slow_catalog(*a, **kw):
+        nonlocal catalog_calls
+        catalog_calls += 1
+        time.sleep(0.05)
+        return SimpleNamespace(returncode=0, stdout="gemini-1\tG1\n")
+    discovery._CLI_CATALOGS.pop(("fake_agy_dedup", "models"), None)
+    monkeypatch.setattr(discovery.subprocess, "run", slow_catalog)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(lambda _: discovery._cli_catalog("fake_agy_dedup", "models"), range(3)))
+    assert catalog_calls == 1 and results == ["gemini-1\tG1\n"] * 3
+
+    # CLI failure writes agent_errors.log and TimeoutExpired surfaces a clear timeout message.
+    log_file = tmp_path / "agent_errors.log"
+    monkeypatch.setattr(adapters, "_ERROR_LOG", log_file)
+    monkeypatch.setattr(adapters, "_run_local_cli_sync", lambda *a, **kw: (_ for _ in ()).throw(adapters.subprocess.TimeoutExpired("agy", 90)))
+    with pytest.raises(adapters.AgentError, match="超时"):
+        asyncio.run(adapters.LocalCLIAdapter(legacy, None).generate(
+            adapters.build_context_snapshot([], UserPreferences(), BASE_TIME, request={"kind": "chat", "content": "hi"}),
+            {"kind": "chat", "content": "hi"},
+        ))
+    assert "timeout>90s" in log_file.read_text(encoding="utf-8")
 
 
 

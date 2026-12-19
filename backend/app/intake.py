@@ -108,19 +108,34 @@ def _time_range(text: str, now: datetime):
     if not join:
         return None
     second = _CLOCK.match(text, first.end() + join.end())
-    if not second:
-        return None
+    if second:
+        second_end = second.end()
+        end_dt, _ = _deadline(second[0], now)
+        if not end_dt:
+            return None
+        end_hour, end_min = end_dt.hour, end_dt.minute
+        second_has_period = any(second[k] for k in ("period", "ampm1", "ampm2"))
+    else:
+        # Support ranges omitting the trailing ":00", e.g. "14:00-15" or "14：00-15".
+        bare = re.match(r"(?P<h>\d{1,2})(?!\d|[:：]|分|小|个|h|m\b)", text[first.end() + join.end():], re.I)
+        if not bare or not 0 <= int(bare["h"]) <= 24:
+            return None
+        second_end = first.end() + join.end() + bare.end()
+        end_hour, end_min = int(bare["h"]), 0
+        second_has_period = False
     prefix = re.sub(r"(?:从|\bfrom)\s*$", "", text[:first.start()], flags=re.I)
-    start, title = _deadline(prefix + first[0] + " " + text[second.end():], now)
-    end, _ = _deadline(second[0], now)
-    if not start or not end:
+    start, title = _deadline(prefix + first[0] + " " + text[second_end:], now)
+    if not start:
         return None
-    end = datetime.combine(start.date(), end.time(), now.tzinfo)
-    if start.hour >= 18 and end.hour == 12 and not any(second[k] for k in ("period", "ampm1", "ampm2")):
-        end = datetime.combine(start.date() + timedelta(days=1), time(0, end.minute), now.tzinfo)
-    elif start.hour >= 18 and end.hour <= 6:
+    if end_hour == 24:
+        end = datetime.combine(start.date() + timedelta(days=1), time(0, 0), now.tzinfo)
+    else:
+        end = datetime.combine(start.date(), time(end_hour, end_min), now.tzinfo)
+    if start.hour >= 18 and end_hour == 12 and not second_has_period:
+        end = datetime.combine(start.date() + timedelta(days=1), time(0, end_min), now.tzinfo)
+    elif start.hour >= 18 and end_hour <= 6:
         end += timedelta(days=1)
-    elif start.hour >= 12 and 1 <= end.hour < 12 and not any(second[k] for k in ("period", "ampm1", "ampm2")):
+    elif start.hour >= 12 and 1 <= end_hour < 12 and not second_has_period:
         end += timedelta(hours=12)
     if end <= start:
         return None
@@ -205,6 +220,24 @@ def chat_plan_start(text: str, now: datetime) -> datetime:
         if day:
             return max(now, day.replace(hour=0, minute=0, second=0, microsecond=0))
     return now
+
+
+def chat_plan_window(text: str) -> str | None:
+    """Honor a single explicit part-of-day word so '明天下午' is not pushed to evening."""
+    hits = [name for name, pat in (
+        ("morning", r"早上|上午|明早|今早|\bmorning\b"),
+        ("afternoon", r"下午|午后|\bafternoon\b"),
+        ("evening", r"傍晚|\bevening\b"),
+        ("night", r"晚上|明晚|今晚|后晚|\bnight\b"),
+    ) if re.search(pat, text, re.I)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def chat_wants_split(text: str) -> bool:
+    """Split a long task by max_block_minutes only when the user asks to split it."""
+    if re.search(r"不[要能用]?拆|别拆|无需拆|合并|\b(?:don't|do not|no|without)\s+split\b", text, re.I):
+        return False
+    return bool(re.search(r"拆[分开成]|分段|\bsplit\b", text, re.I))
 
 
 def parse_tasks(text: str, language: str | None = None, now: datetime | None = None,

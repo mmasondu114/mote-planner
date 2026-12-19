@@ -1,16 +1,20 @@
 """Provider transports and the two local MACP planners."""
 
 import asyncio
+import atexit
 import base64
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from abc import ABC, abstractmethod
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -18,7 +22,7 @@ import httpx
 from fastapi.encoders import jsonable_encoder
 
 from .. import scheduler
-from ..intake import parse_tasks
+from ..intake import chat_plan_start, chat_plan_window, chat_wants_split, parse_tasks
 from ..schemas import AgentOperation, ConnectionCheck, TaskDraft, UserPreferences
 from .protocol import AgentActionPlan, build_context_snapshot, build_system_prompt
 
@@ -168,17 +172,32 @@ def asks_for_new_plan(content: str) -> bool:
                           r"|(?:make|create|design|write).{0,24}\bplan\b", content, re.I))
 
 
+def chat_blocks_tasks(content: str) -> bool:
+    """True when the user explicitly declines adding tasks or asks a read-only question."""
+    if re.search(
+        r"(?:不要|不用|别|不(?:需要|想))(?:帮我?|给我?)?(?:添?加|新建|新增|记[下到]?|写[入到]?|排[期入]?|安排|放进|列入|创建)"
+        r"|仅供(?:参考|查看)|只(?:是|想)?(?:聊|问|看|参考)|先不(?:加|写|排|要)"
+        r"|\b(?:don't|do not|no need to?)\s+(?:add|create|schedule|save|put)\b",
+        content, re.I,
+    ):
+        return True
+    return bool(re.search(
+        r"有什么安排|什么计划|怎么安排|安排了什么|有哪些|查看|查询"
+        r"|(?:什么|如何|为什么|怎样|是否).*?(?:安排|计划|待办)|(?:吗|呢)[？?]?$"
+        r"|\b(?:what|show|list my|how|why)\b",
+        content, re.I,
+    ))
+
+
 def chat_wants_tasks(content: str) -> bool:
-    if re.search(r"不要|不用|别(?:帮|给|加|记|排|安排)|仅供|只(?:是|想)?(?:聊|问|看)|不(?:需要|想)|\b(?:don't|do not|no need)\b", content, re.I):
+    if chat_blocks_tasks(content):
         return False
-    if re.search(r"有什么安排|什么计划|怎么安排|安排了什么|有哪些|查看|查询|重排|重新安排|调整|改到|取消|删除|标记完成"
-                 r"|(?:什么|如何|为什么|怎样|是否).*?(?:安排|计划|待办)|(?:吗|呢)[？?]?$"
-                 r"|\b(?:replan|what|show|list my|how|why|delete|remove|cancel)\b", content, re.I):
+    if re.search(r"重排|重新安排|调整|改到|取消|删除|标记完成|\b(?:replan|delete|remove|cancel)\b", content, re.I):
         return False
     return asks_for_new_plan(content) or bool(re.search(
         r"添加|新增|新建|记下|记到|记一?笔|加入|^待办|提醒我|安排|规划|插单|临时任务|计划[：:]|^我(?:要|需要)"
         r"|\b(?:add|create|remember|schedule|make a plan|plan my|i need to)\b"
-        r"|^我?(?:今天|明天|后天|下?周[一二三四五六日]).*[一二两三四五六七八九十\d]{1,3}(?:点|时|[:：]\d\d)",
+        r"|^我?(?:今天|明天|后天|今早|明早|明晚|后晚|下?周[一二三四五六日天]).*(?:[一二两三四五六七八九十\d]{1,3}(?:点|时|[:：]\d\d|个?小时|分钟)|半小时)",
         content.strip(), re.I))
 
 
@@ -239,7 +258,14 @@ def reference_plan(context, request) -> AgentActionPlan:
                            reason="Captured from intake." if en else "从输入中提取。")
             for d in drafts
         ])
-        ops = scheduler.schedule_drafts(ops, tasks, prefs, now)
+        if request.get("kind") == "chat":
+            occupied = [t.model_copy(update={"locked": True}) for t in tasks]
+            win = chat_plan_window(content)
+            plan_prefs = prefs.model_copy(update={"preferred_window": win}) if win else prefs
+            ops = scheduler.schedule_drafts(ops, occupied, plan_prefs, chat_plan_start(content, now),
+                                            split_blocks=chat_wants_split(content))
+        else:
+            ops = scheduler.schedule_drafts(ops, tasks, prefs, now)
         key = "intake"
     else:
         ops = scheduler.schedule_tasks(tasks, prefs, now)
@@ -420,9 +446,12 @@ def _build_local_cli_chat_prompt(context, request, feedback=None) -> str:
         "operations, one per todo. Example: "
         '{"assistant_message":"好的","pet_mood":"calm","pet_whisper":"好的","operations":'
         '[{"op":"CREATE_TASK","title":"阅读","estimated_minutes":30,"priority":"P2","reason":"按计划"}]}. '
-        "Include fixed_start with timezone-aware ISO 8601 only for explicit start times or ranges, deadline for due dates. "
-        "For edits use UPDATE_TASK, COMPLETE_TASK, DELETE_TASK or RESCHEDULE_TASK with existing task_id "
-        "and reason. Only act on the latest user message. Data:\n" + json.dumps(payload, ensure_ascii=False, default=str)
+        "Include fixed_start with timezone-aware ISO 8601 only for explicit start times or ranges (from the latest message or confirmed in recent history), deadline for due dates. "
+        "For edits use UPDATE_TASK, COMPLETE_TASK, DELETE_TASK or RESCHEDULE_TASK with existing task_id and reason. "
+        "When merging split parts (e.g. '不要拆开'), update the main task with the combined estimated_minutes, delete the '(part N)' sibling, and keep the full duration intact unless asked to split. "
+        "When the user confirms a pending edit (e.g. '写入'), emit the operations directly using the confirmed date/time from recent history. "
+        "Do not add extra keys (such as locked) inside operations. "
+        "Data:\n" + json.dumps(payload, ensure_ascii=False, default=str)
     )
 
 
@@ -450,7 +479,186 @@ def _cli_cmd(exe_path: str) -> list[str]:
     return [str(path)]
 
 
-def _run_local_cli_sync(kind: str, exe_path: str, model_name: str, prompt: str, timeout_s: float = 55.0) -> str:
+_ERROR_LOG: Path | None = None
+_CLI_TIMEOUT_S = 90.0
+_AGY_MAX_TURNS = 20
+_AGY_LOCK = threading.Lock()
+_AGY_STATE: dict | None = None
+
+
+def _log_cli_error(kind: str, model: str | None, detail: str) -> None:
+    if _ERROR_LOG is None:
+        return
+    try:
+        _ERROR_LOG.parent.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+        clean = " ".join(str(detail or "").split())[:600]
+        with _ERROR_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(f"[{stamp}] {kind} model={model or '-'} {clean}\n")
+    except OSError:
+        pass
+
+
+def _close_agy_state(state: dict | None, *, read_err: bool = False) -> str:
+    if not state:
+        return ""
+    proc, err_file = state["proc"], state["err"]
+    try:
+        if proc.stdin:
+            proc.stdin.close()
+    except OSError:
+        pass
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1.5)
+    except OSError:
+        pass
+    detail = ""
+    if read_err and err_file is not None:
+        try:
+            err_file.seek(0)
+            detail = err_file.read().decode("utf-8", errors="replace").strip()
+        except OSError:
+            pass
+    try:
+        if err_file is not None:
+            err_file.close()
+    except OSError:
+        pass
+    return detail
+
+
+def reset_agy_session() -> str:
+    """Terminate the warm persistent agy stream-json process without blocking on an in-flight read."""
+    global _AGY_STATE
+    state, _AGY_STATE = _AGY_STATE, None
+    return _close_agy_state(state, read_err=True)
+
+
+atexit.register(reset_agy_session)
+
+
+def _start_agy_state(base_cmd: list[str], use_model: str, timeout_s: float) -> dict:
+    args = base_cmd + ["--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands"]
+    if use_model:
+        args += ["--model", use_model]
+    err_file = tempfile.TemporaryFile()
+    proc = subprocess.Popen(
+        args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err_file,
+        text=True, encoding="utf-8", errors="replace", bufsize=1,
+        cwd=tempfile.gettempdir(), creationflags=_CREATE_NO_WINDOW,
+    )
+    out_q: queue.Queue[str | None] = queue.Queue()
+
+    def _pump() -> None:
+        try:
+            for line in proc.stdout:
+                out_q.put(line)
+        except OSError:
+            pass
+        finally:
+            out_q.put(None)
+
+    threading.Thread(target=_pump, daemon=True, name="agy-stdout").start()
+    state = {"key": (tuple(base_cmd), use_model), "proc": proc, "q": out_q, "err": err_file, "turns": 0, "args": args}
+    global _AGY_STATE
+    _AGY_STATE = state
+    try:
+        deadline = time.monotonic() + min(timeout_s, 30.0)
+        while True:
+            line = out_q.get(timeout=max(0.1, deadline - time.monotonic()))
+            if line is None:
+                raw_err = reset_agy_session()
+                _log_cli_error("agy", use_model, f"init EOF {raw_err[-500:]}")
+                raise AgentError(f"agy CLI error: {(raw_err.splitlines() or ['failed to start'])[-1][:200]}")
+            if not line.strip():
+                continue
+            try:
+                if json.loads(line).get("event") == "init":
+                    return state
+            except ValueError:
+                continue
+    except queue.Empty as exc:
+        reset_agy_session()
+        raise subprocess.TimeoutExpired(args, timeout_s) from exc
+
+
+def warm_agy_session(exe_path: str, model_name: str) -> None:
+    """Pre-start the persistent agy session in the background so the first chat skips ~4s startup."""
+    if os.environ.get("MOTE_DISABLE_LOCAL_CLI") == "1" or not exe_path or not Path(exe_path).is_file():
+        return
+    model = str(model_name or "").strip()
+    use_model = model if model.lower() not in _PLACEHOLDER_MODELS else ""
+    base_cmd = _cli_cmd(exe_path)
+    if Path(base_cmd[0]).name.lower() in {"cmd.exe", "powershell.exe"}:
+        return
+    with _AGY_LOCK:
+        st = _AGY_STATE
+        if st and st["key"] == (tuple(base_cmd), use_model) and st["proc"].poll() is None:
+            return
+        try:
+            reset_agy_session()
+            _start_agy_state(base_cmd, use_model, 30.0)
+        except Exception:
+            reset_agy_session()
+
+
+def _run_agy_persistent(kind: str, base_cmd: list[str], use_model: str, prompt: str, timeout_s: float) -> str:
+    """Send one turn over a warm agy stream-json process to skip ~4.8s boot/exit overhead per turn."""
+    key = (tuple(base_cmd), use_model)
+    payload = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+    with _AGY_LOCK:
+        for attempt in range(2):
+            state = _AGY_STATE
+            if not state or state["key"] != key or state["proc"].poll() is not None or state["turns"] >= _AGY_MAX_TURNS:
+                reset_agy_session()
+                state = _start_agy_state(base_cmd, use_model, timeout_s)
+            try:
+                state["proc"].stdin.write(payload)
+                state["proc"].stdin.flush()
+                break
+            except OSError:
+                reset_agy_session()
+                if attempt:
+                    raise
+        deadline = time.monotonic() + timeout_s
+        try:
+            while True:
+                line = state["q"].get(timeout=max(0.1, deadline - time.monotonic()))
+                if line is None:
+                    raw_err = reset_agy_session()
+                    lines = [ln.strip() for ln in raw_err.splitlines() if ln.strip()] or ["unexpected EOF"]
+                    err = next((ln for ln in reversed(lines) if any(k in ln.lower() for k in ("error", "fail", "timeout", "denied", "invalid", "unauth"))), lines[-1])
+                    _log_cli_error(kind, use_model, f"EOF {raw_err[-500:]}")
+                    raise AgentError(f"agy CLI error: {err[:200]}")
+                if not line.strip():
+                    continue
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if ev.get("event") == "result":
+                    res = ev.get("result") or {}
+                    reply = str(res.get("response") or "").strip()
+                    if res.get("status") == "SUCCESS" and reply:
+                        state["turns"] += 1
+                        return reply
+                    detail = str(res.get("error") or reply or f"status={res.get('status')}")
+                    raw_err = reset_agy_session()
+                    _log_cli_error(kind, use_model, f"{detail} {raw_err[-400:]}")
+                    raise AgentError(f"agy CLI error: {detail[:200]}")
+        except queue.Empty as exc:
+            args = state["args"]
+            reset_agy_session()
+            raise subprocess.TimeoutExpired(args, timeout_s) from exc
+
+
+def _run_local_cli_sync(kind: str, exe_path: str, model_name: str, prompt: str, timeout_s: float = _CLI_TIMEOUT_S) -> str:
     """Invoke the user's installed subscription CLI safely on Windows without flashing a console."""
     model = str(model_name or "").strip()
     use_model = model if model.lower() not in _PLACEHOLDER_MODELS else ""
@@ -475,6 +683,7 @@ def _run_local_cli_sync(kind: str, exe_path: str, model_name: str, prompt: str, 
             if proc.returncode == 0 and reply:
                 return reply
             err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()[-1:]
+            _log_cli_error("codex", use_model, f"rc={proc.returncode} {proc.stderr or proc.stdout}")
             raise AgentError(f"Codex CLI error: {' '.join(err)[:180]}")
         finally:
             try:
@@ -485,16 +694,7 @@ def _run_local_cli_sync(kind: str, exe_path: str, model_name: str, prompt: str, 
     if kind in ("agy", "agy-claude") or "agy" in Path(exe_path).stem.lower():
         if shell in {"cmd.exe", "powershell.exe"}:
             raise AgentError("agy CLI must be a direct executable.")
-        args = base_cmd + ["-p", prompt, "--output-format", "text", "--disable-slash-commands", "--print-timeout", f"{int(timeout_s)}s"]
-        if use_model:
-            args += ["--model", use_model]
-        proc = subprocess.run(args, stdin=subprocess.DEVNULL, timeout=timeout_s + 5, **run_kw)
-        reply = (proc.stdout or "").strip()
-        if proc.returncode == 0 and reply:
-            return reply
-        lines = (proc.stderr or proc.stdout or "").strip().splitlines() or [f"exit {proc.returncode}"]
-        err = next((line for line in lines if "error" in line.lower() or "model" in line.lower()), lines[0])
-        raise AgentError(f"agy CLI error: {err[:200]}")
+        return _run_agy_persistent(kind, base_cmd, use_model, prompt, timeout_s)
 
     if kind in ("claude", "gemini"):
         # Pass prompt via stdin so cmd.exe never truncates newlines or interprets metacharacters.
@@ -508,6 +708,7 @@ def _run_local_cli_sync(kind: str, exe_path: str, model_name: str, prompt: str, 
         if kind == "gemini" and (proc.returncode == 41 or "set an auth method" in (proc.stderr or "").lower()):
             raise AgentError("Gemini CLI login required.")
         err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()[-1:]
+        _log_cli_error(kind, use_model, f"rc={proc.returncode} {(proc.stderr or proc.stdout or '')[-500:]}")
         raise AgentError(f"{kind.title()} CLI error: {' '.join(err)[:180]}")
 
     raise AgentError(f"Unsupported local CLI kind: {kind}")
@@ -543,8 +744,12 @@ class LocalCLIAdapter(BaseAgentAdapter):
             raise AgentError("本机 CLI 不可用，请在 Agent 中心重新接入。")
         try:
             return await asyncio.to_thread(_run_local_cli_sync, kind, exe_path, self.config.model_name, prompt)
+        except subprocess.TimeoutExpired as exc:
+            _log_cli_error(kind, self.config.model_name, f"timeout>{int(_CLI_TIMEOUT_S)}s")
+            raise AgentError(f"{kind} 响应超时（>{int(_CLI_TIMEOUT_S)}s），请重试或换用更快的模型。") from exc
         except (subprocess.SubprocessError, OSError) as exc:
-            raise AgentError(f"{kind} 调用超时或无法启动，请重试。") from exc
+            _log_cli_error(kind, self.config.model_name, f"{type(exc).__name__}: {exc}")
+            raise AgentError(f"{kind} 无法启动（{exc}），请检查本机 CLI。") from exc
 
 
 def _envelope(context, request, feedback):
@@ -619,6 +824,7 @@ async def check_connection(agent, api_key):
                 status = "auth"
             elif "model" in detail:
                 status = "model"
+            _log_cli_error(agent.id, agent.model_name, f"check={status} {exc}")
         return ConnectionCheck(status=status)
     return ConnectionCheck(status="ok")
 
