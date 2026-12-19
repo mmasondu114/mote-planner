@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QInputDialog,
+    QLabel,
     QLineEdit,
     QMainWindow,
     QMenu,
@@ -36,19 +37,29 @@ from desktop.ui import (
     SettingsDialog,
     TaskListPage,
     make_icon,
+    normalize_ui_mode,
     set_active_avatar,
     set_active_click_effect,
     set_active_click_intensity,
+    set_active_ui_mode,
 )
 from desktop.ui.animations import AnimatedStackedWidget, ClickSparkleOverlay, install_motion
 from desktop.ui.pet_widget import active_avatar, detect_agent_persona, is_connected, persona_whisper_text
 from desktop.ui.theme import make_badge, make_button, make_label, set_badge
-from desktop.voice_helper import SAMPLE_VOICE_TRANSCRIPTS, VoiceDictationWorker
+from desktop.ui.vendor_icons import app_logo_pixmap, vendor_icon
+from desktop.voice_helper import (
+    SAMPLE_VOICE_TRANSCRIPTS,
+    VoiceDictationWorker,
+    open_microphone_settings,
+    request_microphone_permission,
+)
 
 
 _NAV_T: dict[str, tuple[str, str]] = {
     "title": ("Mote · 2D 手账日历与 AI 娘伴学", "Mote · 2D Anime DDL Planner"),
+    "title_std": ("Mote · 2D 手账日历与日程规划", "Mote · 2D Stationery DDL Planner"),
     "subtitle": ("可爱 2D 手账日程", "2D Kawaii DDL"),
+    "subtitle_std": ("2D 手账日程", "2D DDL Planner"),
     "tab_tasks": ("日历任务", "Calendar"),
     "tab_chat": ("AI 对话", "AI Chat"),
     "quick_start": ("1-3m 速建", "Quick Start"),
@@ -78,11 +89,15 @@ _NAV_T: dict[str, tuple[str, str]] = {
     "toast_task_updated": ("任务已更新。", "Task updated."),
     "toast_task_deleted": ("已删除任务。", "Task deleted."),
     "toast_early_done": ("太棒了！提前完成这项任务，AI 娘给你点个赞！", "Awesome! Finished early — high five from AI-chan!"),
+    "toast_early_done_std": ("已标记完成。", "Marked complete."),
     "toast_pushed_tomorrow": ("已推到明天安排，随时可按 Ctrl+Z 撤销。", "Moved to tomorrow! Press Ctrl+Z anytime to undo."),
     "toast_pushed_later": ("已往后顺延到稍后的空档，随时可按 Ctrl+Z 撤销。", "Pushed to a later slot! Press Ctrl+Z anytime to undo."),
     "toast_prefs_saved": ("已保存个性化设置与 AI 娘形象！", "Preferences & AI-chan avatar saved!"),
+    "toast_prefs_saved_std": ("已保存偏好设置。", "Preferences saved."),
     "toast_focus_start": ("进入专注模式，AI 娘安静陪你推进这一步。", "Focus mode started — AI-chan is right here with you."),
+    "toast_focus_start_std": ("已开始专注计时。", "Focus session started."),
     "toast_focus_end": ("专注完成！给你一个大大的击掌！", "Focus session complete! High five!"),
+    "toast_focus_end_std": ("本段专注已完成。", "Focus session complete."),
     "toast_onboard_done": ("已在 {sec} 秒内完成 DDL 规划并自动排进日历！", "DDL plan created & scheduled in {sec}s!"),
     "toast_agent_active": ("已切换当前 Agent：{name}", "Active agent switched to: {name}"),
     "toast_agent_added": ("已接入新 Agent：{name}", "Connected new agent: {name}"),
@@ -116,6 +131,7 @@ class MoteMainWindow(QMainWindow):
         super().__init__(parent)
         self.api = MoteApiClient(base_url=base_url, api_token=api_token)
         self._lang = "zh"
+        self._ui_mode = "standard"
         self._sort_by = "scheduled"
         self._status_filter = "all"
 
@@ -142,10 +158,11 @@ class MoteMainWindow(QMainWindow):
         self._agent_dlg: AgentHubDialog | None = None
 
         self.setMinimumSize(1160, 700)
+        set_active_ui_mode(self._ui_mode)
         self._build_ui()
         self._apply_initial_screen_geometry()
         self._wire_signals()
-        self._apply_nav_texts()
+        self._apply_ui_mode(self._ui_mode)
 
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
@@ -160,6 +177,7 @@ class MoteMainWindow(QMainWindow):
     # ------------------------------------------------------------------ UI Construction
     def _build_ui(self) -> None:
         central = QWidget(self)
+        self._central = central
         central.setObjectName("CanvasRoot")
         central.setStyleSheet(f"QWidget#CanvasRoot {{ background: {COLORS['paper']}; }}")
         self.setCentralWidget(central)
@@ -168,8 +186,8 @@ class MoteMainWindow(QMainWindow):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # Header Navigation Bar (2D cream stationery style)
         header = QFrame(central)
+        self._header = header
         header.setObjectName("TopNav")
         header.setStyleSheet(
             f"""
@@ -183,17 +201,22 @@ class MoteMainWindow(QMainWindow):
         h_lay.setContentsMargins(18, 8, 18, 8)
         h_lay.setSpacing(10)
 
-        # Left Brand + Mini 2D AI-chan face badge
+        # Left Brand: crisp Mote app icon (Standard) or Mini AI-chan badge (Companion)
         brand_row = QHBoxLayout()
-        brand_row.setSpacing(8)
+        brand_row.setSpacing(9)
+        self._brand_logo = QLabel(header)
+        self._brand_logo.setFixedSize(30, 30)
+        self._brand_logo.setPixmap(app_logo_pixmap(30, 2.0))
         self._mini_pet = MotePetWidget("mini", header)
         self._mini_pet.clicked.connect(self._on_pet_patted)
+        self._mini_pet.hide()
         brand_col = QVBoxLayout()
         brand_col.setSpacing(0)
         self._brand_title = make_label("Mote", "H3")
         self._brand_sub = make_label("", "Subtle")
         brand_col.addWidget(self._brand_title)
         brand_col.addWidget(self._brand_sub)
+        brand_row.addWidget(self._brand_logo)
         brand_row.addWidget(self._mini_pet)
         brand_row.addLayout(brand_col)
         h_lay.addLayout(brand_row)
@@ -202,6 +225,7 @@ class MoteMainWindow(QMainWindow):
 
         # Center 2-Page Segmented Switcher
         seg_wrap = QFrame(header)
+        self._seg_wrap = seg_wrap
         seg_wrap.setStyleSheet(
             f"QFrame {{ background: {COLORS['soft']}; border: 2px solid {COLORS['line']}; border-radius: 14px; }}"
         )
@@ -437,7 +461,9 @@ class MoteMainWindow(QMainWindow):
             f"QFrame {{ background: {bg}; border-bottom: 1.5px solid {COLORS['line']}; }}"
             "QLabel { border: none; background: transparent; }"
         )
-        badge_txt = "!" if tone == "danger" else (self._persona_en if self._lang == "en" else self._persona_zh)
+        badge_txt = "!" if tone == "danger" else (
+            "Mote" if self._ui_mode == "standard" else (self._persona_en if self._lang == "en" else self._persona_zh)
+        )
         set_badge(self._toast_badge, badge_txt, "danger" if tone == "danger" else "brand")
         self._toast_label.setText(message)
         self._toast_frame.setVisible(True)
@@ -459,10 +485,28 @@ class MoteMainWindow(QMainWindow):
         self._update_agent_badge()
         self._sync_persona_from_agent(auto_switch_avatar=False)
 
+    def _mkey(self, key: str) -> str:
+        return f"{key}_std" if (self._ui_mode == "standard" and f"{key}_std" in _NAV_T) else key
+
+    def _apply_ui_mode(self, mode: str | None = None) -> None:
+        um = normalize_ui_mode(mode if mode is not None else self._ui_mode)
+        std = um == "standard"
+        self._ui_mode = um
+        set_active_ui_mode(um)
+        self._settings_btn.setIcon(make_icon("settings" if std else "sparkle", COLORS["peach"], 14))
+        self._brand_logo.setVisible(std)
+        aid, _ = active_avatar()
+        self._mini_pet.setVisible((not std) and aid != "none")
+        self.chat_page.pet.setVisible(std or aid != "none")
+        self.chat_page.hero_pet.setVisible(std or aid != "none")
+        self.task_page.set_ui_mode(um)
+        self.chat_page.set_ui_mode(um)
+        self._apply_nav_texts()
+
     def _apply_nav_texts(self) -> None:
         lang = self._lang
-        self.setWindowTitle(_tr("title", lang))
-        self._brand_sub.setText(_tr("subtitle", lang))
+        self.setWindowTitle(_tr(self._mkey("title"), lang))
+        self._brand_sub.setText(_tr(self._mkey("subtitle"), lang))
         open_cnt = sum(1 for t in self._tasks if t.get("status") in ("todo", "in_progress"))
         pending_cnt = sum(
             1
@@ -488,6 +532,14 @@ class MoteMainWindow(QMainWindow):
         active = self._active_agent()
         base = _tr("agents", self._lang)
         self._agents_btn.setText(f"{base} · {active['name']}" if active else base)
+        if self._ui_mode == "standard":
+            if active:
+                matched, _, _ = detect_agent_persona(active)
+                self._agents_btn.setIcon(vendor_icon(matched or "ai_mote", 15, framed=False))
+            else:
+                self._agents_btn.setIcon(make_icon("nodes", "#4B5563", 14))
+        else:
+            self._agents_btn.setIcon(make_icon("shield", COLORS["brand"], 14))
         self.chat_page.set_active_agent(active)
         self.task_page.set_active_agent(active)
 
@@ -516,22 +568,25 @@ class MoteMainWindow(QMainWindow):
             if card.isVisible() and card.width() > 40:
                 before_pm = card.grab()
         set_active_avatar(avatar, prefs.get("custom_avatar_path"), style=prefs.get("avatar_style"))
-        self._mini_pet.setVisible(avatar != "none")
-        self.chat_page.pet.setVisible(avatar != "none")
-        self.chat_page.hero_pet.setVisible(avatar != "none")
+        std = self._ui_mode == "standard"
+        self._brand_logo.setVisible(std)
+        self._mini_pet.setVisible((not std) and avatar != "none")
+        self.chat_page.pet.setVisible(std or avatar != "none")
+        self.chat_page.hero_pet.setVisible(std or avatar != "none")
         self._persona_zh, self._persona_en = zh, en
         self.task_page.set_active_agent(active, refresh=False)
         self.task_page.set_persona_name(zh, en)
         self.chat_page.set_persona_name(zh, en)
         self.task_page.set_preferences(prefs)
         if auto_switch_avatar and active:
-            if self._pet:
+            if self._pet and not std:
                 mood = self._pet.get("mood") or "calm"
                 self._sync_pet({**self._pet, "whisper": persona_whisper_text(avatar, mood, "zh"),
                                 "whisper_en": persona_whisper_text(avatar, mood, "en")})
             if avatar != prev_avatar:
                 self.task_page.trigger_avatar_switch_anim(before_pm)
-            self._mini_pet.trigger_bounce()
+            if not std:
+                self._mini_pet.trigger_bounce()
 
     def _block_during_reply(self) -> bool:
         if not self._pending_chat:
@@ -564,6 +619,7 @@ class MoteMainWindow(QMainWindow):
         self._agents = list(data.get("agents") or [])
         self._can_undo = bool(data.get("can_undo", False))
 
+        self._apply_ui_mode(self._preferences.get("ui_mode"))
         self._sync_persona_from_agent()
         set_active_click_effect(self._preferences.get("click_effect") or "sparkle")
         set_active_click_intensity(self._preferences.get("click_effect_intensity") or "medium")
@@ -603,10 +659,12 @@ class MoteMainWindow(QMainWindow):
         def _done(res: dict[str, Any]) -> None:
             prefs = res.get("preferences") or {}
             self._preferences = prefs
+            self._apply_ui_mode(prefs.get("ui_mode"))
             self._sync_persona_from_agent()
             if res.get("pet"):
                 self._sync_pet(res["pet"])
-            self.task_page.trigger_avatar_switch_anim()
+            if self._ui_mode == "companion":
+                self.task_page.trigger_avatar_switch_anim()
             if open_planner:
                 self.open_onboarding(rhythm)
 
@@ -663,13 +721,15 @@ class MoteMainWindow(QMainWindow):
                     agent["is_active"] = agent["id"] == target["id"]
             set_active_click_effect(prefs.get("click_effect") or "sparkle")
             set_active_click_intensity(prefs.get("click_effect_intensity") or "medium")
+            self._apply_ui_mode(prefs.get("ui_mode"))
             self._sync_persona_from_agent()
             if res.get("pet"):
                 self._sync_pet(res["pet"])
-            self.task_page.trigger_avatar_switch_anim()
+            if self._ui_mode == "companion":
+                self.task_page.trigger_avatar_switch_anim()
             if target:
                 self._update_agent_badge()
-            self.show_toast(_tr("toast_prefs_saved", self._lang))
+            self.show_toast(_tr(self._mkey("toast_prefs_saved"), self._lang))
             if rhythm_changed:
                 self._refresh_all_state()
 
@@ -814,7 +874,7 @@ class MoteMainWindow(QMainWindow):
             self._apply_bootstrap_payload(boot)
             self._mini_pet.set_expression("happy", hold_seconds=3.4)
             self.task_page.set_pet_expression("happy", hold_seconds=3.8)
-            self.show_toast(_tr("toast_early_done", self._lang))
+            self.show_toast(_tr(self._mkey("toast_early_done"), self._lang))
 
         self._run_api(_run, _done)
 
@@ -855,22 +915,27 @@ class MoteMainWindow(QMainWindow):
     def _on_task_lock_toggle(self, task_id: str) -> None:
         self._run_api(lambda: self.api.toggle_lock(task_id), lambda _: self._refresh_all_state())
 
-    def _on_task_focus(self, task_id: str) -> None:
+    def _on_task_focus(self, task_id: str, *, from_timer: bool = False) -> None:
+        existing = next((t for t in self._tasks if t.get("id") == task_id), None)
+        if self._ui_mode == "standard" and not from_timer and existing:
+            self.task_page.focus_card().start_for_task(existing)
+
         def _run() -> dict[str, Any]:
-            existing = next((t for t in self._tasks if t.get("id") == task_id), None)
             if existing and existing.get("status") == "todo":
                 self.api.update_task(task_id, {"status": "in_progress"})
             return self.api.interact_pet("focus_start")
 
         def _done(pet: dict[str, Any]) -> None:
             self._sync_pet(pet)
-            self.show_toast(_tr("toast_focus_start", self._lang))
+            self.show_toast(_tr(self._mkey("toast_focus_start"), self._lang))
             self._refresh_all_state()
 
         self._run_api(_run, _done)
 
     # ------------------------------------------------------------------ Companion Pet Actions
     def _on_pet_patted(self) -> None:
+        if self._ui_mode == "standard":
+            return
         self._mini_pet.trigger_bounce()
         self._run_api(lambda: self.api.interact_pet("pat"), self._sync_pet, set_busy=False)
 
@@ -882,14 +947,14 @@ class MoteMainWindow(QMainWindow):
         elif kind == "focus_next":
             task_id = payload.get("task_id")
             if task_id:
-                self._on_task_focus(str(task_id))
+                self._on_task_focus(str(task_id), from_timer=bool(payload.get("_from_timer")))
             else:
                 self._run_api(lambda: self.api.interact_pet("focus_start"), self._sync_pet)
         elif kind == "focus_end":
             def _done(pet: dict[str, Any]) -> None:
                 self._mini_pet.trigger_bounce()
                 self._sync_pet(pet)
-                self.show_toast(_tr("toast_focus_end", self._lang))
+                self.show_toast(_tr(self._mkey("toast_focus_end"), self._lang))
 
             self._run_api(lambda: self.api.interact_pet("focus_end"), _done)
         elif kind == "replan_late":
@@ -1105,40 +1170,80 @@ class MoteMainWindow(QMainWindow):
 
         self._run_api(send, sent, on_error=failed, thinking_pet=True)
 
+    def _show_mic_denied(self, reason: str) -> None:
+        if reason == "no_device":
+            self.show_toast("No microphone detected." if self._lang == "en" else "未检测到麦克风设备。", tone="danger")
+            return
+        if reason == "unsupported":
+            self.show_toast("Voice dictation is only supported on Windows." if self._lang == "en"
+                            else "当前系统暂不支持内置语音转文字。", tone="danger")
+            return
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle("Microphone permission" if self._lang == "en" else "需要麦克风权限")
+        box.setText(
+            "Allow microphone access for desktop apps in Windows Settings, then click the mic button again."
+            if self._lang == "en"
+            else "请在 Windows 设置中允许桌面应用访问麦克风，开启后再点一次麦克风按钮。"
+        )
+        open_btn = box.addButton("Open Settings" if self._lang == "en" else "打开系统设置", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(_tr("cancel", self._lang), QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is open_btn:
+            open_microphone_settings()
+
     def _on_voice_toggled(self, recording: bool) -> None:
+        worker = self._voice_worker
         if not recording:
-            if self._voice_worker and self._voice_worker.isRunning():
-                self._voice_worker.stop_listening()
+            if worker and worker.isRunning():
+                if worker.stage == "downloading":
+                    worker.stop_listening()
+                    self.chat_page.set_recording(False, "")
+                elif worker.stage in ("init", "recording"):
+                    worker.stop_and_transcribe()
+                    self.chat_page.set_recording(True, "Transcribing…" if self._lang == "en" else "正在识别…")
+                else:
+                    self.chat_page.set_recording(True, "Transcribing…" if self._lang == "en" else "正在识别…")
+                return
             self.chat_page.set_recording(False, "")
             return
 
-        if self._voice_worker and self._voice_worker.isRunning():
-            self._voice_worker.stop_listening()
-        self.chat_page.set_recording(True, _tr("voice_listening", self._lang))
-        worker = VoiceDictationWorker(lang=self._lang, timeout_sec=7, parent=self)
-        self._voice_worker = worker
+        if worker and worker.isRunning():
+            return
 
-        def _on_text(transcript: str, elapsed: float) -> None:
+        def _start() -> None:
+            w = VoiceDictationWorker(lang=self._lang, parent=self)
+            self._voice_worker = w
+
+            def _on_status(msg: str) -> None:
+                if self._voice_worker is w:
+                    self.chat_page.set_recording(True, msg)
+
+            def _on_text(transcript: str, _elapsed: float) -> None:
+                if self._voice_worker is not w:
+                    return
+                self.chat_page.set_recording(False, "")
+                cur = self.chat_page.input_bar.text().strip()
+                self.chat_page.input_bar.prefill_text(f"{cur} {transcript}" if cur else transcript)
+
+            def _on_failed(reason: str) -> None:
+                if self._voice_worker is not w:
+                    return
+                self.chat_page.set_recording(False, "")
+                self.show_toast(reason, tone="danger")
+
+            w.status_changed.connect(_on_status)
+            w.transcribed.connect(_on_text)
+            w.failed.connect(_on_failed)
+            w.finished.connect(lambda wk=w: setattr(self, "_voice_worker", None) if self._voice_worker is wk else None)
+            w.finished.connect(w.deleteLater)
+            w.start()
+
+        def _denied(reason: str) -> None:
             self.chat_page.set_recording(False, "")
-            self._submit_voice_transcript(transcript, elapsed)
+            self._show_mic_denied(reason)
 
-        def _on_fallback(_reason: str) -> None:
-            self.chat_page.set_recording(False, "")
-            default_sample = SAMPLE_VOICE_TRANSCRIPTS[self._lang]
-            text, ok = QInputDialog.getMultiLineText(
-                self,
-                _tr("voice_fallback_title", self._lang),
-                _tr("voice_fallback_msg", self._lang),
-                default_sample,
-            )
-            if ok and text.strip():
-                self._submit_voice_transcript(text.strip(), 5.0)
-
-        worker.transcribed.connect(_on_text)
-        worker.fallback_ready.connect(_on_fallback)
-        worker.finished.connect(lambda w=worker: setattr(self, "_voice_worker", None) if self._voice_worker is w else None)
-        worker.finished.connect(worker.deleteLater)
-        worker.start()
+        request_microphone_permission(_start, _denied)
 
     def _on_voice_sample(self) -> None:
         self._submit_voice_transcript(SAMPLE_VOICE_TRANSCRIPTS[self._lang], 4.5)
@@ -1241,10 +1346,6 @@ class MoteMainWindow(QMainWindow):
             on_error=lambda msg: (self._agent_dlg.set_discovered_tools([]), self._agent_dlg.show_notice(msg))
             if self._agent_dlg is dlg else None,
         )
-        if self._protocol_spec:
-            dlg.set_protocol_spec(self._protocol_spec)
-        else:
-            self._run_api(self.api.get_protocol, self._on_protocol_loaded, set_busy=False)
 
         dlg.agent_activate_requested.connect(self._on_agent_activate)
         dlg.agent_toggle_strict_requested.connect(self._on_agent_strict_toggle)
@@ -1407,7 +1508,7 @@ class MoteMainWindow(QMainWindow):
             workers.append(self._voice_worker)
             self._voice_worker = None
         for w in workers:
-            for sig_name in ("succeeded", "failed", "transcribed", "fallback_ready"):
+            for sig_name in ("succeeded", "failed", "transcribed", "fallback_ready", "status_changed"):
                 sig = getattr(w, sig_name, None)
                 if sig is not None:
                     try:

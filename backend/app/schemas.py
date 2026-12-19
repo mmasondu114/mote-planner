@@ -129,6 +129,7 @@ ClickEffect = Literal["sparkle", "hearts", "petals", "bubbles", "confetti", "non
 ClickIntensity = Literal["low", "medium", "high"]
 AvatarStyle = Literal["standard", "chibi"]
 LayoutPreset = Literal["balanced", "compact", "companion_left", "focus_wide"]
+UiMode = Literal["standard", "companion"]
 
 
 
@@ -151,6 +152,7 @@ class UserPreferences(Rhythm):
     click_effect: ClickEffect = "sparkle"
     click_effect_intensity: ClickIntensity = "medium"
     pinned_avatars: list[str] = Field(default_factory=list)
+    ui_mode: UiMode = "standard"
 
 
 class PreferencesPatch(Model):
@@ -172,6 +174,7 @@ class PreferencesPatch(Model):
     click_effect: ClickEffect | None = None
     click_effect_intensity: ClickIntensity | None = None
     pinned_avatars: list[str] | None = None
+    ui_mode: UiMode | None = None
 
 
 class ToolActionRequest(Model):

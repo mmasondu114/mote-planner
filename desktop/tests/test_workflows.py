@@ -490,6 +490,71 @@ def test_show_trial_card_click_failed_agent_settings_zero_and_undo_shortcut(wind
     old_texts = [l.text() for l in window.chat_page._bubbles[1].findChildren(QLabel)]
     assert "Gemini" in mod_texts and "gemini-4-hydrogen-high" in mod_texts and "Mote" in old_texts
 
+    # MACP shield / protocol UI is hidden while strict_constraints remains enabled by default.
+    assert hub._proto_badge.isHidden() and not hub._tabs.isTabVisible(2) and hub._bench_card.isHidden()
+    assert hub._cards[0].toggle.isHidden() and hub._cards[0].bench_btn.isHidden()
+    assert window.chat_page._strict_badge.isHidden()
+    window.chat_page.set_messages([{
+        "id": "m_prop", "role": "assistant", "content": "ok", "proposal": {
+            "id": "prop_s", "summary": "s", "status": "pending",
+            "operations": [{"op": "CREATE_TASK", "task_id": "t9", "title": "X", "priority": "P2", "estimated_minutes": 30, "reason": "r"}],
+            "diffs": [{"task_id": "t9", "title": "X", "change_type": "added", "before_summary": "", "after_summary": "10:00", "risk_flag": "none"}],
+            "compliance": {"agent_id": "a", "agent_name": "A", "raw_valid_json": True, "repair_attempts": 0, "fallback_used": False, "score": 100, "latency_ms": 1, "violations": []},
+        },
+    }])
+    assert not window.chat_page._bubbles[0].findChildren(QPushButton, "ShieldCard")
+    from PySide6.QtWidgets import QFrame
+    assert not window.chat_page._bubbles[0].findChildren(QFrame, "ShieldCard")
+
+    # Voice helper: requests permission, prefills input (appending) without auto-sending, stops cleanly.
+    from desktop import main_window as mw_mod
+    from PySide6.QtCore import QObject, Signal
+    sent_calls = []
+    denied_reasons = []
+    worker_events = []
+
+    class _StubVoiceWorker(QObject):
+        status_changed = Signal(str)
+        transcribed = Signal(str, float)
+        failed = Signal(str)
+        finished = Signal()
+        def __init__(self, lang="zh", parent=None):
+            super().__init__(parent)
+            self.stage = "recording"
+            self._running = True
+        def isRunning(self): return self._running
+        def start(self): worker_events.append("start")
+        def stop_and_transcribe(self):
+            worker_events.append("stop_and_transcribe")
+            self._running = False
+            self.transcribed.emit("明天两点上SAT课", 1.5)
+            self.finished.emit()
+        def stop_listening(self):
+            worker_events.append("stop_listening")
+            self._running = False
+            self.finished.emit()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(window, "_send_chat_message", lambda *a, **kw: sent_calls.append(a))
+        mp.setattr(window, "_show_mic_denied", lambda r: denied_reasons.append(r))
+        mp.setattr(mw_mod, "request_microphone_permission", lambda ok, no: no("denied"))
+        window._on_voice_toggled(True)
+        assert denied_reasons == ["denied"]
+        mp.setattr(mw_mod, "request_microphone_permission", lambda ok, no: ok())
+        mp.setattr(mw_mod, "VoiceDictationWorker", _StubVoiceWorker)
+        window.chat_page.input_bar.prefill_text("备注:")
+        window._on_voice_toggled(True)
+        window._on_voice_toggled(False)
+        assert worker_events == ["start", "stop_and_transcribe"]
+        assert window.chat_page.input_bar.text() == "备注: 明天两点上SAT课"
+        assert sent_calls == []
+        # Cancel during download aborts without transcribing.
+        worker_events.clear()
+        window._on_voice_toggled(True)
+        window._voice_worker.stage = "downloading"
+        window._on_voice_toggled(False)
+        assert worker_events == ["start", "stop_listening"]
+
     assert SettingsDialog({"break_minutes": 0}, parent=window)._break_row.value() == 0
 
     edit = QLineEdit(window)
@@ -509,3 +574,70 @@ def test_show_trial_card_click_failed_agent_settings_zero_and_undo_shortcut(wind
     authed.close()
     authed.deleteLater()
     app.processEvents()
+
+
+def test_standard_mode_default_welcome_picker_settings_and_vendor_icons(connected_window, monkeypatch):
+    from desktop.ui.settings_dialog import SettingsDialog
+    from desktop.ui.vendor_icons import VENDOR_META, vendor_pixmap
+    from desktop.ui.welcome_dialog import QuickWelcomeDialog
+
+    window = connected_window
+    assert window._ui_mode == "standard"
+    assert not window._brand_logo.isHidden() and window._mini_pet.isHidden()
+    assert not window.task_page.focus_card().isHidden()
+    assert window.task_page._pet_card.isHidden() and window.task_page._right_rail2.isHidden()
+    assert window.task_page._is_horiz_cal()
+    assert "AI 娘" not in window.windowTitle()
+
+    # Patting is disabled in standard mode.
+    patted = []
+    with monkeypatch.context() as mp:
+        mp.setattr(window, "_run_api", lambda *a, **kw: patted.append(a))
+        window._on_pet_patted()
+    assert patted == []
+
+    # Focus timer transitions cleanly (English & Chinese labels).
+    fc = window.task_page.focus_card()
+    fc.set_state([], {}, max_block_minutes=25, lang="en")
+    assert fc._toggle_btn.text() == "Start Focus" and fc._clock.text() == "25:00"
+    fc.start_for_task({"id": "t1", "title": "SAT Prep", "estimated_minutes": 30})
+    assert fc._running and fc._clock.text() == "30:00" and "SAT Prep" in fc._target_lbl.full_text()
+    fc.stop_timer()
+
+    # All vendor brand icons render crisply.
+    for bid in (*VENDOR_META.keys(), "none", "custom"):
+        pm = vendor_pixmap(bid, 32, 2.0)
+        assert not pm.isNull() and pm.width() == 64
+
+    # First-launch welcome picker defaults to standard and allows choosing AI-chan mode.
+    seen = []
+    w_std = QuickWelcomeDialog(lang="zh", parent=window)
+    assert w_std._ui_mode == "standard"
+    w_std.completed.connect(seen.append)
+    w_std._on_start()
+    assert seen[-1]["ui_mode"] == "standard"
+
+    w_comp = QuickWelcomeDialog(lang="zh", parent=window)
+    w_comp.completed.connect(seen.append)
+    w_comp._select_mode("companion")
+    w_comp._on_skip()
+    assert seen[-1] == {"ui_mode": "companion", "onboarding_completed": True}
+
+    # Settings hides AI-chan avatar section in standard mode (keeps click particle effects) and saves ui_mode.
+    dlg = SettingsDialog(preferences={"ui_mode": "standard", "unlocked_avatars": ["ai_gemini"]}, parent=window)
+    assert dlg._sec_avatar.isHidden() and not dlg._sec_fx.isHidden() and dlg._co_row_host.isHidden()
+    dlg._mode_row._pick("companion")
+    assert not dlg._sec_avatar.isHidden() and not dlg._sec_fx.isHidden() and not dlg._co_row_host.isHidden()
+    saved = []
+    dlg.settings_saved.connect(saved.append)
+    dlg._on_save()
+    assert saved[0]["ui_mode"] == "companion"
+
+    # Applying companion mode toggles back cleanly.
+    window._on_settings_saved({"ui_mode": "companion"})
+    assert window._ui_mode == "companion"
+    assert window._brand_logo.isHidden()
+    assert not window.task_page._pet_card.isHidden() and not window.task_page._right_rail2.isHidden()
+    assert window.task_page.focus_card().isHidden()
+    window._on_settings_saved({"ui_mode": "standard"})
+    assert window._ui_mode == "standard"

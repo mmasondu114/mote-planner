@@ -162,9 +162,11 @@ def test_community_personas_and_v4_preferences_preserve_planning_signature():
         with database.transaction(write=True) as conn:
             db.seed(conn, "fresh_onboarding")
             p0 = db.preferences(conn)
+            assert p0.ui_mode == "standard"
             sig0 = db.planning_signature([], p0)
             p1 = p0.model_copy(
                 update={
+                    "ui_mode": "companion",
                     "avatar_id": "ai_grok",
                     "avatar_style": "chibi",
                     "click_effect": "petals",
@@ -220,12 +222,13 @@ def test_local_agent_discovery_quick_connect_and_v5_prefs(monkeypatch):
         # v5 click intensity & layout preset preferences persist cleanly
         patch = client.patch(
             "/api/preferences",
-            json={"click_effect_intensity": "high", "layout_preset": "companion_left"},
+            json={"click_effect_intensity": "high", "layout_preset": "companion_left", "ui_mode": "companion"},
         )
         assert patch.status_code == 200
         prefs = patch.json()["preferences"]
         assert prefs["click_effect_intensity"] == "high"
         assert prefs["layout_preset"] == "companion_left"
+        assert prefs["ui_mode"] == "companion"
     finally:
         client.close()
 

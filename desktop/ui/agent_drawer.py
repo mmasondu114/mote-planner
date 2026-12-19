@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 
 from .animations import ClickSparkleOverlay, install_motion
 from .model_picker import ModelPicker
-from .pet_widget import MoteOrbAvatar, detect_agent_persona, is_connected
+from .pet_widget import MoteOrbAvatar, active_ui_mode, detect_agent_persona, is_connected
 from .theme import (
     COLORS,
     BusyIndicator,
@@ -259,6 +259,7 @@ class _AgentCard(QFrame):
         aid = str(agent.get("id") or "")
         active = bool(agent.get("is_active")) and is_connected(agent)
         provider = str(agent.get("provider") or "")
+        std = active_ui_mode() == "standard"
         if active:
             self.setStyleSheet(f"QFrame#Card {{ border: 1.5px solid {COLORS['brand']}; }}")
         lay = QVBoxLayout(self)
@@ -282,7 +283,15 @@ class _AgentCard(QFrame):
                                      "brand" if (score or 0) >= 90 else ("warning" if score is not None else "neutral")))
         lay.addLayout(top)
 
-        lay.addWidget(make_label(str(agent.get("name") or aid), "H2", wrap=True))
+        if std:
+            title_row = QHBoxLayout()
+            title_row.setSpacing(8)
+            brand_aid, _, _ = detect_agent_persona(agent, fallback_avatar_id="ai_mote")
+            title_row.addWidget(MoteOrbAvatar(26, "calm", avatar_id=brand_aid or "ai_mote", parent=self))
+            title_row.addWidget(make_label(str(agent.get("name") or aid), "H2", wrap=True), 1)
+            lay.addLayout(title_row)
+        else:
+            lay.addWidget(make_label(str(agent.get("name") or aid), "H2", wrap=True))
         meta = QHBoxLayout()
         meta.setSpacing(8)
         self.model_combo: QComboBox | None = None
@@ -323,20 +332,9 @@ class _AgentCard(QFrame):
         if desc:
             lay.addWidget(make_label(desc, "Muted", wrap=True))
 
-        srow = QHBoxLayout()
-        srow.setSpacing(8)
-        self.toggle = ToggleSwitch(bool(agent.get("strict_constraints", True)), self)
-        self.toggle.setToolTip(_t("strict_tip", lang))
-        self.toggle.toggled.connect(lambda on: self.strict_toggled.emit(aid, bool(on)))
-        sic = QLabel()
-        sic.setPixmap(icon_pixmap("shield", COLORS["brand"], 14))
-        slabel = make_label(_t("strict", lang), "Body")
-        slabel.setToolTip(_t("strict_tip", lang))
-        srow.addWidget(sic)
-        srow.addWidget(slabel)
-        srow.addStretch(1)
-        srow.addWidget(self.toggle)
-        lay.addLayout(srow)
+        # MACP strict constraints remain enabled by default in the backend; hide the toggle row.
+        self.toggle = ToggleSwitch(True, self)
+        self.toggle.hide()
 
         actions = QHBoxLayout()
         actions.setSpacing(6)
@@ -349,8 +347,7 @@ class _AgentCard(QFrame):
         self.bench_btn.clicked.connect(lambda: self.bench.emit(aid))
         install_motion(self.bench_btn, rest_y=1.5, hover_y=4.0, press_y=0.0)
         actions.addWidget(self.activate_btn)
-        self.bench_btn.setVisible(provider != "local_cli")
-        actions.addWidget(self.bench_btn)
+        self.bench_btn.hide()
         actions.addStretch(1)
         if provider in _DELETABLE_PROVIDERS:
             self.check_btn = make_button("Test connection" if lang == "en" else "测试连接", "SecondaryButton")
@@ -442,8 +439,9 @@ class AgentHubDialog(QDialog):
         trow.setSpacing(8)
         self._title = make_label("", "H1")
         self._proto_badge = make_badge("MACP/1.0", "dark")
+        self._proto_badge.setParent(self)
+        self._proto_badge.hide()
         trow.addWidget(self._title)
-        trow.addWidget(self._proto_badge)
         trow.addStretch(1)
         titles.addLayout(trow)
         self._subtitle = make_label("", "Muted", wrap=True)
@@ -466,6 +464,7 @@ class AgentHubDialog(QDialog):
         self._tabs.addTab(self._build_agents_tab(), "")
         self._tabs.addTab(self._build_connect_tab(), "")
         self._tabs.addTab(self._build_spec_tab(), "")
+        self._tabs.setTabVisible(2, False)
         self._tabs.setCurrentIndex(1)
         root.addWidget(self._tabs, 1)
 
@@ -507,7 +506,7 @@ class AgentHubDialog(QDialog):
         self._bench_lay = QVBoxLayout(self._bench_card)
         self._bench_lay.setContentsMargins(18, 16, 18, 16)
         self._bench_lay.setSpacing(10)
-        lay.addWidget(self._bench_card, 6)
+        self._bench_card.hide()
         return page
 
     def _build_connect_tab(self) -> QWidget:
@@ -602,7 +601,7 @@ class AgentHubDialog(QDialog):
         mlay.addWidget(self._c_desc_cap)
         mlay.addWidget(self._c_desc)
 
-        strict = QFrame()
+        strict = QFrame(self)
         strict.setObjectName("SoftCard")
         sl = QHBoxLayout(strict)
         sl.setContentsMargins(14, 10, 14, 10)
@@ -619,7 +618,7 @@ class AgentHubDialog(QDialog):
         sl.addWidget(sic, 0, Qt.AlignmentFlag.AlignVCenter)
         sl.addLayout(scol, 1)
         sl.addWidget(self._c_strict, 0, Qt.AlignmentFlag.AlignVCenter)
-        mlay.addWidget(strict)
+        strict.hide()
 
         foot = QHBoxLayout()
         self._c_error = make_label("", "ErrorText")
@@ -697,6 +696,7 @@ class AgentHubDialog(QDialog):
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self._discover_grid.addWidget(empty, 0, 0, 1, 2)
             return
+        std = active_ui_mode() == "standard"
         for idx, tool in enumerate(self._discovered):
             card = QFrame(self._discover_host)
             card.setStyleSheet(
@@ -710,6 +710,9 @@ class AgentHubDialog(QDialog):
 
             top = QHBoxLayout()
             top.setSpacing(8)
+            if std:
+                bid = str(tool.get("brand_avatar_id") or "ai_mote")
+                top.addWidget(MoteOrbAvatar(28, "calm", avatar_id=bid, parent=card), 0, Qt.AlignmentFlag.AlignVCenter)
             tcol = QVBoxLayout()
             tcol.setSpacing(1)
             nm = str(tool.get("name_en") if lang == "en" else tool.get("name"))
@@ -829,9 +832,8 @@ class AgentHubDialog(QDialog):
     def _render_cards(self) -> None:
         clear_layout(self._cards_lay)
         self._cards = []
-        show_bench = any(a.get("provider") != "local_cli" for a in self._agents)
-        self._bench_card.setVisible(show_bench)
-        self._left_host.setMaximumWidth(480 if show_bench else self.maximumWidth())
+        self._bench_card.hide()
+        self._left_host.setMaximumWidth(self.maximumWidth())
         if not self._agents:
             self._cards_lay.addWidget(make_label(_t("agents_empty", self._lang), "Muted"))
         for agent in self._agents:

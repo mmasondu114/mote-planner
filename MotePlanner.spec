@@ -2,7 +2,7 @@
 """PyInstaller specification for standalone MotePlanner.exe (Pure PySide6, Zero WebView)."""
 
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_dynamic_libs, collect_submodules
 
 expr_datas = []
 _expr_root = Path("assets/avatars/expressions")
@@ -31,7 +31,7 @@ hidden_imports = [
     "anyio._backends._asyncio",
     "multipart",
     "python_multipart",
-] + collect_submodules("backend") + collect_submodules("desktop")
+] + collect_submodules("backend") + collect_submodules("desktop") + collect_submodules("sherpa_onnx")
 
 excluded_modules = [
     "PySide6.QtWebEngineCore",
@@ -81,7 +81,7 @@ excluded_modules = [
 a = Analysis(
     ["run_mote.py"],
     pathex=["."],
-    binaries=[],
+    binaries=collect_dynamic_libs("sherpa_onnx"),
     datas=[
         ("assets/mote.ico", "assets"),
         ("assets/mote.png", "assets"),

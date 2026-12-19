@@ -30,8 +30,9 @@ from PySide6.QtWidgets import (
 
 from .animations import install_motion
 from .model_picker import ModelPicker
-from .pet_widget import MoteOrbAvatar, MotePetWidget, detect_agent_persona
+from .pet_widget import MoteOrbAvatar, MotePetWidget, active_ui_mode, detect_agent_persona
 from .task_widgets import UrgentDropInDialog
+from .vendor_icons import vendor_id_for_message
 from .theme import (
     COLORS,
     MOOD_PALETTES,
@@ -358,8 +359,7 @@ class ProposalDiffCard(QFrame):
             self._root.addWidget(make_label(_t("no_changes", lang), "Subtle"))
 
         compliance = prop.get("compliance")
-        if compliance and (status != "applied" or compliance.get("fallback_used")):
-            self._root.addWidget(self._shield(compliance))
+        # MACP compliance shield stays enabled by default in the backend and hidden from the UI.
 
         if status in ("replaced", "undone"):
             return
@@ -911,7 +911,8 @@ class ChatBubbleWidget(QFrame):
             self._root.addStretch(1)
             self._root.addLayout(col)
         else:
-            avatar = MoteOrbAvatar(30, msg.get("pet_mood") or "calm")
+            vid = vendor_id_for_message(agent_name, model_name) if active_ui_mode() == "standard" else None
+            avatar = MoteOrbAvatar(30, msg.get("pet_mood") or "calm", avatar_id=vid)
             self._root.addWidget(avatar, 0, Qt.AlignmentFlag.AlignTop)
             self._root.addLayout(col)
             self._root.addStretch(1)
@@ -1404,6 +1405,7 @@ class AIChatPage(QWidget):
         self._model_endpoints: dict[str, str] = {}
         self._persona_zh = "Mote"
         self._persona_en = "Mote"
+        self._ui_mode = active_ui_mode()
         self._busy = False
 
         root = QVBoxLayout(self)
@@ -1436,6 +1438,8 @@ class AIChatPage(QWidget):
             self._model_combo.lineEdit().returnPressed.connect(self._on_model_picked)
         self._model_combo.hide()
         self._strict_badge = make_badge("", "brand")
+        self._strict_badge.setParent(self)
+        self._strict_badge.hide()
         self._clear_btn = make_icon_button("broom", size=18)
         self._clear_btn.setFixedSize(38, 38)
         self._clear_btn.clicked.connect(self.clear_chat_requested)
@@ -1570,16 +1574,26 @@ class AIChatPage(QWidget):
     def set_active_agent(self, agent: dict | None) -> None:
         self._agent = dict(agent) if agent else None
         self._update_agent()
+        self._update_whisper()
 
     def set_model_catalog(self, catalog: dict[str, list[str]], endpoints: dict[str, str] | None = None) -> None:
         self._model_endpoints = endpoints or {}
         self._model_catalog = {str(k): list(v) for k, v in (catalog or {}).items()}
         self._update_agent()
+        self._update_whisper()
 
     def set_persona_name(self, call_zh: str, call_en: str) -> None:
         self._persona_zh = str(call_zh or "Mote")
         self._persona_en = str(call_en or self._persona_zh)
         self._retranslate()
+
+    def set_ui_mode(self, mode: str) -> None:
+        um = "companion" if mode == "companion" else "standard"
+        if um == self._ui_mode:
+            return
+        self._ui_mode = um
+        self._retranslate()
+        self._rebuild()
 
     def scroll_to_bottom(self) -> None:
         """Scroll message list cleanly to the very bottom (handles deferred layout heights on page switch)."""
@@ -1689,9 +1703,19 @@ class AIChatPage(QWidget):
         self.pet.setToolTip(name)
         self._update_whisper()
         self._update_agent()
+        self._update_whisper()
 
     def _update_whisper(self) -> None:
-        pet, lang = self._pet, self._lang
+        lang = self._lang
+        if self._ui_mode == "standard":
+            if self._agent:
+                model = str(self._agent.get("model_name") or "").strip()
+                name = str(self._agent.get("name") or "").strip()
+                self._whisper.set_full_text(f"{name} · {model}" if (name and model) else (model or name or _t("page_sub", lang)))
+            else:
+                self._whisper.set_full_text(_t("page_sub", lang))
+            return
+        pet = self._pet
         whisper = pet.get("whisper_en") if lang == "en" else pet.get("whisper")
         self._whisper.set_full_text(str(whisper or pet.get("whisper") or _t("page_sub", lang)))
 
@@ -1715,9 +1739,7 @@ class AIChatPage(QWidget):
         self._agent_btn.setText(name if len(name) <= 22 else name[:20] + "…")
         tip = f"{name}\n{agent.get('provider', '')} · {agent.get('model_name') or ''}"
         self._agent_btn.setToolTip(tip.strip())
-        strict = bool(agent.get("strict_constraints", True))
-        set_badge(self._strict_badge, _t("strict" if strict else "loose", lang), "brand" if strict else "warning")
-        self._strict_badge.show()
+        self._strict_badge.hide()
 
         is_custom = agent.get("id") not in ("agent_builtin", "agent_noisy")
         if is_custom:

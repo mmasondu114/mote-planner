@@ -76,8 +76,8 @@ _T: dict[str, tuple[str, str]] = {
     "voice_sample": ("使用示例语音", "Use a sample transcript"),
     "voice_transcript": ("转写内容（可编辑）", "Transcript (editable)"),
     "voice_ph": ("你说的话会出现在这里…", "What you say will appear here…"),
-    "voice_note": ("演示环境：结束录音后会填入一段示例转写，你可以直接修改后提交。",
-                   "Demo mode: finishing a recording fills in a sample transcript you can edit before extracting."),
+    "voice_note": ("本地离线识别（SenseVoiceSmall，首次使用自动下载约 239 MB 模型），转写后可直接修改再提交。",
+                   "Offline transcription (SenseVoiceSmall; downloads ~239 MB on first use). Edit freely before extracting."),
     "drop_title": ("拖入图片，或点击选择", "Drop an image here, or click to choose"),
     "drop_sub": ("支持 PNG / JPG / WEBP · 也可以直接 Ctrl+V 粘贴截图", "PNG / JPG / WEBP · or paste a screenshot with Ctrl+V"),
     "replace": ("更换图片", "Replace image"),
@@ -525,6 +525,7 @@ class OnboardingDialog(QDialog):
         self._image: tuple[str, bytes] | None = None
         self._listening = False
         self._voice_state = "voice_idle"
+        self._voice_worker = None
         self.setModal(True)
         self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
         self.setMinimumSize(780, 600)
@@ -900,25 +901,84 @@ class OnboardingDialog(QDialog):
         self._text_edit.setPlainText(en if self._lang == "en" else zh)
         self._text_edit.setFocus()
 
+    def _stop_voice_worker(self) -> None:
+        w = self._voice_worker
+        self._voice_worker = None
+        if w is not None and w.isRunning():
+            w.stop_listening()
+            w.wait(500)
+
+    def done(self, result: int) -> None:
+        self._stop_voice_worker()
+        super().done(result)
+
     def _toggle_listen(self) -> None:
-        self._listening = not self._listening
-        self._big_mic.set_active(self._listening)
+        from desktop.voice_helper import VoiceDictationWorker, open_microphone_settings, request_microphone_permission
+
         if self._listening:
+            w = self._voice_worker
+            if w and w.isRunning():
+                if w.stage == "downloading":
+                    w.stop_listening()
+                    self._listening = False
+                    self._big_mic.set_active(False)
+                    self._voice_state = "voice_idle"
+                    self.pet.set_mood("calm")
+                    self._voice_state_lbl.setText(_t(self._voice_state, self._lang))
+                elif w.stage in ("init", "recording"):
+                    w.stop_and_transcribe()
+                    self._voice_state_lbl.setText("Transcribing…" if self._lang == "en" else "正在识别…")
+            return
+
+        def _start() -> None:
+            self._listening = True
+            self._big_mic.set_active(True)
             self._voice_clock.restart()
             self._voice_time.setText("00:00")
             self._voice_state = "voice_on"
             self.pet.set_mood("focused")
-        else:
-            if not self._voice_edit.toPlainText().strip():
-                self._use_voice_sample()
-            self._voice_state = "voice_done"
-            self.pet.set_mood("calm")
-        self._voice_state_lbl.setText(_t(self._voice_state, self._lang))
+            w = VoiceDictationWorker(lang=self._lang, parent=self)
+            self._voice_worker = w
+
+            def _finish_ui(state: str, msg: str | None = None) -> None:
+                self._listening = False
+                self._big_mic.set_active(False)
+                self._voice_state = state
+                self.pet.set_mood("calm")
+                self._voice_state_lbl.setText(msg if msg is not None else _t(state, self._lang))
+
+            def _on_text(transcript: str, _elapsed: float) -> None:
+                if self._voice_worker is not w:
+                    return
+                cur = self._voice_edit.toPlainText().strip()
+                self._voice_edit.setPlainText(f"{cur} {transcript}" if cur else transcript)
+                _finish_ui("voice_done")
+
+            def _on_failed(reason: str) -> None:
+                if self._voice_worker is w:
+                    _finish_ui("voice_idle", reason)
+
+            w.status_changed.connect(lambda s: self._voice_state_lbl.setText(s) if self._voice_worker is w else None)
+            w.transcribed.connect(_on_text)
+            w.failed.connect(_on_failed)
+            w.finished.connect(lambda wk=w: setattr(self, "_voice_worker", None) if self._voice_worker is wk else None)
+            w.finished.connect(w.deleteLater)
+            w.start()
+
+        def _denied(reason: str) -> None:
+            if reason == "no_device":
+                self._voice_state_lbl.setText("No microphone detected." if self._lang == "en" else "未检测到麦克风设备。")
+                return
+            self._voice_state_lbl.setText("Microphone access denied." if self._lang == "en" else "未获得麦克风权限。")
+            open_microphone_settings()
+
+        request_microphone_permission(_start, _denied)
 
     def _use_voice_sample(self) -> None:
         zh, en = _VOICE_SAMPLE
         self._voice_edit.setPlainText(en if self._lang == "en" else zh)
         if self._listening:
+            self._stop_voice_worker()
             self._listening = False
             self._big_mic.set_active(False)
             self.pet.set_mood("calm")

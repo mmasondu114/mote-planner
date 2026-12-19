@@ -42,6 +42,7 @@ from .theme import (
     make_button,
     make_label,
     normalize_lang,
+    normalize_ui_mode,
 )
 
 
@@ -49,7 +50,16 @@ _T: dict[str, tuple[str, str]] = {
     "title": ("个性化设置", "Preferences"),
     "sub": ("自由切换立绘 / Q版画风、勾选首页展示的 AI 娘，并选择喜欢的点击粒子特效。",
             "Switch between Standard / Chibi style, choose front-layer AI-chans, and pick click particles."),
-    "sec_avatar": ("1. 已解锁形象与首页展示", "1. Unlocked avatars"),
+    "sub_std": ("切换界面模式、选择点击粒子特效，并调整排版布局与每日专注节奏。",
+                "Switch interface mode, pick click particles, and adjust layout & focus rhythm."),
+    "sec_mode": ("界面模式", "Interface Mode"),
+    "mode_std": ("标准模式（默认）", "Standard (Default)"),
+    "mode_comp": ("AI 娘模式", "AI-chan Mode"),
+    "mode_std_desc": ("保留 2D 手账风格，不显示 AI 娘；使用 Gemini / ChatGPT 等厂商图标，内置今日概览与专注计时。",
+                      "Same 2D stationery style without AI-chan; uses vendor icons, daily overview & focus timer."),
+    "mode_comp_desc": ("2D 手账风格，展示 AI 娘立绘、表情差分与摸头互动。",
+                       "2D stationery style with anime companion art, expressions & pat interactions."),
+    "sec_avatar": ("已解锁形象与首页展示", "Unlocked Avatars"),
     "style_lbl": ("形象画风", "Art Style"),
     "style_std": ("目前立绘（清晰高清）", "Standard Art (HD)"),
     "style_chibi": ("Q版萌系（大头Q版）", "Chibi Style (Q-Version)"),
@@ -59,15 +69,19 @@ _T: dict[str, tuple[str, str]] = {
     "pin_off": ("＋ 首页隐藏", "+ Hidden"),
     "custom_btn": ("导入本地 2D 图片 (PNG/JPG)", "Import Custom 2D PNG/JPG"),
     "custom_active": ("已选自定义图片", "Custom image active"),
-    "sec_fx": ("2. 点击粒子特效（点击下方按钮可直接预览）", "2. Click Particle Effect (Click to Preview)"),
+    "sec_fx": ("点击粒子特效（点击下方按钮可直接预览）", "Click Particle Effect (Click to Preview)"),
     "fx_style": ("粒子样式", "Particle Style"),
     "fx_intensity": ("粒子数量", "Particle Amount"),
-    "sec_cal": ("3. 排版布局与日历偏好", "3. Workspace Layout & Calendar"),
+    "sec_cal": ("排版布局与日历偏好", "Workspace Layout & Calendar"),
     "layout_preset": ("主界面排版", "Layout Preset"),
     "lp_balanced": ("经典四栏（默认）", "Balanced 4-Col"),
     "lp_compact": ("三栏精简（大日程）", "Compact 3-Col"),
     "lp_comp_left": ("AI 娘在左侧", "AI-chan on Left"),
     "lp_focus_wide": ("顶栏周历宽屏", "Wide Focus"),
+    "lp_balanced_std": ("标准两栏（默认）", "Standard (Default)"),
+    "lp_compact_std": ("左侧周历 + 侧栏", "Left Week Rail"),
+    "lp_comp_left_std": ("侧栏在左侧", "Sidebar on Left"),
+    "lp_focus_wide_std": ("宽屏专注（隐藏侧栏）", "Focus Wide"),
     "week_start": ("每周起始日", "Week Starts On"),
     "ws_sun": ("周日 → 周六 (默认)", "Sun → Sat (Default)"),
     "ws_mon": ("周一 → 周日", "Mon → Sun"),
@@ -77,7 +91,7 @@ _T: dict[str, tuple[str, str]] = {
     "tt_orient": ("今日大格子时间表", "Today Timetable Style"),
     "to_vert": ("竖排时间段", "Vertical Timeline"),
     "to_horiz": ("横排时间栏", "Horizontal Columns"),
-    "sec_rhythm": ("4. 每日专注节奏", "4. Daily Focus Rhythm"),
+    "sec_rhythm": ("每日专注节奏", "Daily Focus Rhythm"),
     "daily_focus": ("每日专注预算", "Daily Focus Budget"),
     "peak_win": ("高效专注时段", "Preferred Window"),
     "block_len": ("单段专注上限", "Max Focus Block"),
@@ -287,6 +301,7 @@ class SettingsDialog(QDialog):
         ensure_styled(self)
         self._lang = normalize_lang(lang)
         self._prefs = dict(preferences or {})
+        self._ui_mode = normalize_ui_mode(self._prefs.get("ui_mode"))
         self._avatar_id = _valid_avatar_id(self._prefs.get("avatar_id"))
         self._avatar_style = _valid_avatar_style(self._prefs.get("avatar_style"))
         self._custom_path: str | None = self._prefs.get("custom_avatar_path") or None
@@ -319,12 +334,14 @@ class SettingsDialog(QDialog):
         head = QHBoxLayout()
         head.setSpacing(12)
         self._head_avatar = MoteOrbAvatar(
-            52, "calm", self._avatar_id, self._custom_path, self, style=self._avatar_style
+            52, "calm", self._avatar_id, self._custom_path, self,
+            style=self._avatar_style, force_companion=(self._ui_mode == "companion"),
         )
         hcol = QVBoxLayout()
         hcol.setSpacing(2)
         hcol.addWidget(make_label(_t("title", self._lang), "H1"))
-        hcol.addWidget(make_label(_t("sub", self._lang), "Muted", wrap=True))
+        self._sub_lbl = make_label(_t("sub_std" if self._ui_mode == "standard" else "sub", self._lang), "Muted", wrap=True)
+        hcol.addWidget(self._sub_lbl)
         head.addWidget(self._head_avatar)
         head.addLayout(hcol, 1)
         root.addLayout(head)
@@ -339,8 +356,29 @@ class SettingsDialog(QDialog):
         bl.setContentsMargins(2, 4, 8, 8)
         bl.setSpacing(14)
 
+        # Section 0: Interface Mode (Standard vs AI-chan)
+        sec_mode = self._card()
+        sm = QVBoxLayout(sec_mode)
+        sm.setContentsMargins(16, 14, 16, 14)
+        sm.setSpacing(8)
+        sm.addWidget(make_label(_t("sec_mode", self._lang), "H2"))
+        self._mode_row = _PillChoiceRow(
+            [
+                ("standard", _t("mode_std", self._lang)),
+                ("companion", _t("mode_comp", self._lang)),
+            ],
+            self._ui_mode,
+            parent=sec_mode,
+        )
+        self._mode_row.changed.connect(self._on_ui_mode_changed)
+        sm.addWidget(self._mode_row)
+        self._mode_desc = make_label("", "Muted", wrap=True)
+        sm.addWidget(self._mode_desc)
+        bl.addWidget(sec_mode)
+
         # Section 1: Style Toggle (立绘 vs Q版) + 10 AI-chans + Front-Layer Display Checkboxes
         sec1 = self._card()
+        self._sec_avatar = sec1
         s1 = QVBoxLayout(sec1)
         s1.setContentsMargins(16, 14, 16, 14)
         s1.setSpacing(10)
@@ -406,6 +444,7 @@ class SettingsDialog(QDialog):
 
         # Section 2: Click Particle Effects (style + intensity low/medium/high with live instant preview!)
         sec_fx = self._card()
+        self._sec_fx = sec_fx
         sfx = QVBoxLayout(sec_fx)
         sfx.setContentsMargins(16, 14, 16, 14)
         sfx.setSpacing(10)
@@ -471,6 +510,8 @@ class SettingsDialog(QDialog):
             self._prefs.get("timetable_orientation") or "vertical",
             parent=sec2,
         )
+        self._co_row_host = QWidget(sec2)
+        self._co_row_host.setObjectName("Transparent")
         for lbl_key, row_w in (
             ("layout_preset", self._lp_row),
             ("week_start", self._ws_row),
@@ -482,7 +523,12 @@ class SettingsDialog(QDialog):
             lbl.setFixedWidth(155)
             r.addWidget(lbl)
             r.addWidget(row_w, 1)
-            s2.addLayout(r)
+            if lbl_key == "cal_orient":
+                r.setContentsMargins(0, 0, 0, 0)
+                self._co_row_host.setLayout(r)
+                s2.addWidget(self._co_row_host)
+            else:
+                s2.addLayout(r)
         bl.addWidget(sec2)
 
         # Section 4: Focus Rhythm
@@ -547,7 +593,31 @@ class SettingsDialog(QDialog):
         foot.addWidget(save)
         root.addLayout(foot)
 
+        self._sync_ui_mode()
         self._sync_avatar_selection()
+
+    def _on_ui_mode_changed(self, value: object) -> None:
+        self._ui_mode = normalize_ui_mode(str(value))
+        self._sync_ui_mode()
+
+    def _sync_ui_mode(self) -> None:
+        comp = self._ui_mode == "companion"
+        self._sec_avatar.setVisible(comp)
+        self._sec_fx.setVisible(True)
+        self._co_row_host.setVisible(comp)
+        self._sub_lbl.setText(_t("sub" if comp else "sub_std", self._lang))
+        self._mode_desc.setText(_t("mode_comp_desc" if comp else "mode_std_desc", self._lang))
+        self._head_avatar.set_force_companion(comp)
+        suffix = "" if comp else "_std"
+        for val, base_key in (
+            ("balanced", "lp_balanced"),
+            ("compact", "lp_compact"),
+            ("companion_left", "lp_comp_left"),
+            ("focus_wide", "lp_focus_wide"),
+        ):
+            btn = self._lp_row.button_for(val)
+            if btn is not None:
+                btn.setText(_t(base_key + suffix, self._lang))
 
     def _card(self) -> QFrame:
         card = QFrame(self)
@@ -631,6 +701,7 @@ class SettingsDialog(QDialog):
         set_active_click_effect(self._click_effect)
         set_active_click_intensity(self._click_intensity)
         payload = {
+            "ui_mode": self._ui_mode,
             "avatar_id": self._avatar_id,
             "avatar_style": self._avatar_style,
             "custom_avatar_path": self._custom_path if self._avatar_id == "custom" else None,

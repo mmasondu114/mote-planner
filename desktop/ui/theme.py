@@ -187,6 +187,10 @@ FONT_FAMILIES = ["Nunito", "Quicksand", "M PLUS Rounded 1c", "Segoe UI Variable 
 FONT_STACK = ", ".join(f'"{f}"' for f in FONT_FAMILIES) + ", sans-serif"
 MONO_STACK = '"Cascadia Mono", "JetBrains Mono", Consolas, "Microsoft YaHei UI", monospace'
 
+
+def normalize_ui_mode(mode: str | None) -> str:
+    return "companion" if str(mode or "").strip().lower() == "companion" else "standard"
+
 # ---------------------------------------------------------------------------
 # Language helpers
 # ---------------------------------------------------------------------------
@@ -206,7 +210,7 @@ ICON_NAMES = (
     "check", "lock", "unlock", "focus", "edit", "trash", "mic", "image", "send", "plus", "close",
     "clock", "calendar", "bolt", "shield", "sparkle", "chevron_down", "chevron_up", "chevron_right",
     "chevron_left", "moon", "battery", "flag", "nodes", "leaf", "text", "wave", "arrow_right",
-    "play", "upload", "eye", "eye_off", "info", "broom",
+    "play", "pause", "refresh", "settings", "upload", "eye", "eye_off", "info", "broom",
 )
 
 
@@ -361,6 +365,24 @@ def _draw_icon(p: QPainter, name: str, color: QColor) -> None:  # noqa: C901 - f
     elif name == "play":
         p.setBrush(soft)
         _poly(p, [(8, 5.5), (18.5, 12), (8, 18.5)], close=True)
+    elif name == "pause":
+        p.setBrush(color)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawRoundedRect(QRectF(6.5, 5.5, 3.8, 13), 1.4, 1.4)
+        p.drawRoundedRect(QRectF(13.7, 5.5, 3.8, 13), 1.4, 1.4)
+    elif name == "refresh":
+        path = QPainterPath()
+        path.arcMoveTo(QRectF(4.5, 4.5, 15, 15), 40)
+        path.arcTo(QRectF(4.5, 4.5, 15, 15), 40, 290)
+        p.drawPath(path)
+        _poly(p, [(15.2, 4.5), (19.0, 5.8), (17.5, 9.6)])
+    elif name == "settings":
+        p.drawLine(QPointF(4, 7), QPointF(20, 7))
+        p.drawLine(QPointF(4, 12), QPointF(20, 12))
+        p.drawLine(QPointF(4, 17), QPointF(20, 17))
+        p.setBrush(QColor("#FFFFFF"))
+        for cx, cy in ((9, 7), (15, 12), (10.5, 17)):
+            p.drawEllipse(QPointF(cx, cy), 2.3, 2.3)
     elif name == "upload":
         p.drawLine(QPointF(12, 15), QPointF(12, 4.5))
         _poly(p, [(7.5, 9), (12, 4.5), (16.5, 9)])
@@ -765,7 +787,6 @@ QMessageBox QLabel {{ color: {C['ink']}; font-weight: 600; }}
 """
 del C, INK
 
-
 def apply_theme(app: QApplication) -> None:
     """Convenience: install the stylesheet + a matching rounded base font on the app."""
     app.setStyle("Fusion")
@@ -785,17 +806,13 @@ def ensure_styled(widget: QWidget) -> None:
 
 
 def apply_shadow(widget: QWidget, blur: int = 24, y_offset: int = 6, alpha: int = 18) -> None:
-    """2D sticker depth: a crisp, *un-blurred* warm offset under the ink outline (never a soft glow).
-
-    ``blur`` / ``alpha`` are accepted for backwards compatibility and intentionally ignored.
-    """
+    """2D sticker depth: a crisp, *un-blurred* warm offset under the ink outline (never a soft glow)."""
     del blur, alpha
     effect = QGraphicsDropShadowEffect(widget)
     effect.setBlurRadius(0)
     effect.setOffset(0, max(2, min(4, int(round(y_offset / 2.0)) or 3)))
     effect.setColor(QColor(COLORS["depth"]))
     widget.setGraphicsEffect(effect)
-
 
 def repolish(widget: QWidget) -> None:
     style = widget.style()
@@ -1409,6 +1426,7 @@ __all__ = [
     "COLORS", "PRIORITY_STYLES", "RISK_STYLES", "MOOD_PALETTES", "MOOD_LABELS", "BADGE_TONES", "APP_QSS",
     "FONT_STACK", "FONT_FAMILIES", "MONO_STACK", "ICON_NAMES",
     "apply_shadow", "apply_theme", "ensure_styled", "repolish", "set_prop", "normalize_lang", "pick",
+    "normalize_ui_mode",
     "make_icon", "icon_pixmap", "make_badge", "set_badge", "make_pill", "style_pill", "make_label",
     "make_button", "make_icon_button", "make_divider", "clear_layout", "blend",
     "parse_iso", "to_iso", "now_local", "local_tz", "format_clock", "format_datetime", "format_minutes",

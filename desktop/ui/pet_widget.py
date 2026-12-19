@@ -18,7 +18,8 @@ from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, Q
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from backend.app.pet_engine import agent_avatar_id
-from .theme import COLORS, MOOD_PALETTES, avatars_dir, blend, heart_path, icon_pixmap, sparkle_path
+from .theme import COLORS, MOOD_PALETTES, avatars_dir, blend, heart_path, icon_pixmap, normalize_ui_mode, sparkle_path
+from .vendor_icons import paint_vendor_badge
 
 _TAU = math.tau
 
@@ -382,8 +383,12 @@ def _face_geometry(avatar_id: str, pm: QPixmap) -> tuple[float, float, float]:
 
 def paint_face_badge(p: QPainter, center: QPointF, radius: float, avatar_id: str, custom_path: str | None,
                      mood: str = "calm", ring: float = 2.0, depth: float = 0.0, bob: float = 0.0,
-                     style: str | None = None, expression: str | None = None) -> None:
-    """Circular cropped cute anime face portrait with pastel backdrop + crisp ink ring."""
+                     style: str | None = None, expression: str | None = None,
+                     force_companion: bool = False) -> None:
+    """Circular cropped cute anime face portrait (Companion) or clean vendor brand badge (Standard)."""
+    if not force_companion and active_ui_mode() == "standard":
+        paint_vendor_badge(p, center, radius, avatar_id, framed=True, shape="circle", ring=ring, depth=depth)
+        return
     if avatar_id == "none":
         p.save()
         p.setPen(QPen(QColor(COLORS["brand"]), max(2, radius / 6)))
@@ -430,14 +435,15 @@ def paint_face_badge(p: QPainter, center: QPointF, radius: float, avatar_id: str
 
 
 def avatar_face_pixmap(avatar_id: str, custom_path: str | None = None, size: int = 64, mood: str = "calm",
-                       dpr: float = 2.0, style: str | None = None) -> QPixmap:
+                       dpr: float = 2.0, style: str | None = None, force_companion: bool = False) -> QPixmap:
     """Static circular face-badge pixmap (for settings previews, menus, etc.)."""
     px = max(8, int(size * dpr))
     pm = QPixmap(px, px)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
     p.scale(dpr, dpr)
-    paint_face_badge(p, QPointF(size / 2, size / 2), size / 2 - 1, avatar_id, custom_path, mood, ring=2.0, style=style)
+    paint_face_badge(p, QPointF(size / 2, size / 2), size / 2 - 1, avatar_id, custom_path, mood,
+                     ring=2.0, style=style, force_companion=force_companion)
     p.end()
     pm.setDevicePixelRatio(dpr)
     return pm
@@ -449,11 +455,13 @@ def avatar_face_pixmap(avatar_id: str, custom_path: str | None = None, size: int
 class _AvatarHub(QObject):
     changed = Signal(str, str)  # avatar_id, custom_path ("" when none)
     style_changed = Signal(str)  # "standard" | "chibi"
+    mode_changed = Signal(str)  # "standard" | "companion"
 
 
 _HUB: _AvatarHub | None = None
 _ACTIVE: list = [DEFAULT_AVATAR_ID, None]
 _ACTIVE_STYLE: str = "standard"
+_ACTIVE_UI_MODE: str = "standard"
 
 
 def avatar_hub() -> _AvatarHub:
@@ -469,6 +477,20 @@ def active_avatar() -> tuple[str, str | None]:
 
 def active_avatar_style() -> str:
     return _ACTIVE_STYLE
+
+
+def active_ui_mode() -> str:
+    return _ACTIVE_UI_MODE
+
+
+def set_active_ui_mode(mode: str | None) -> None:
+    """Switch globally between 'standard' (vendor icons, no AI-chan) and 'companion' (AI-chan)."""
+    global _ACTIVE_UI_MODE
+    um = normalize_ui_mode(mode)
+    if um == _ACTIVE_UI_MODE:
+        return
+    _ACTIVE_UI_MODE = um
+    avatar_hub().mode_changed.emit(um)
 
 
 def set_active_avatar_style(style: str | None) -> None:
@@ -515,6 +537,7 @@ def persona_whisper_text(avatar_id: str | None, mood: str = "calm", lang: str = 
 # Animated companion
 # ---------------------------------------------------------------------------
 _SIZE_MAP = {"stage": 236, "hero": 124, "compact": 86, "mini": 40}
+_STANDARD_SIZE_MAP = {"stage": 80, "hero": 64, "compact": 44, "mini": 36}
 # badge centre-y (×h), badge radius (×w), visible fraction of the character height, gentle breath bob (px)
 _LAYOUT = {
     "stage": (0.585, 0.385, 1.00, 1.5),
@@ -542,10 +565,10 @@ class MotePetWidget(QWidget):
     def __init__(self, size_mode: str = "stage", parent: QWidget | None = None):
         super().__init__(parent)
         self._size_mode = size_mode if size_mode in _SIZE_MAP else "stage"
-        side = _SIZE_MAP[self._size_mode]
+        side = (_STANDARD_SIZE_MAP if active_ui_mode() == "standard" else _SIZE_MAP)[self._size_mode]
         self.setFixedSize(side, side)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setCursor(Qt.CursorShape.ArrowCursor if active_ui_mode() == "standard" else Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
         self._rng = random.Random()
 
@@ -556,6 +579,7 @@ class MotePetWidget(QWidget):
         self._scaled_cache: dict[tuple, QPixmap] = {}
         avatar_hub().changed.connect(self._on_hub_changed)
         avatar_hub().style_changed.connect(self._on_style_changed)
+        avatar_hub().mode_changed.connect(self._on_mode_changed)
 
         self._mood = "calm"
         self._mood_t = 1.0
@@ -664,6 +688,19 @@ class MotePetWidget(QWidget):
     def _on_style_changed(self, style: str) -> None:
         self.set_avatar(self._avatar_id, self._custom_path, style)
 
+    def _on_mode_changed(self, _mode: str) -> None:
+        std = active_ui_mode() == "standard"
+        side = (_STANDARD_SIZE_MAP if std else _SIZE_MAP)[self._size_mode]
+        if self._size_mode != "stage" or std:
+            self.setFixedSize(side, side)
+        self.setCursor(Qt.CursorShape.ArrowCursor if std else Qt.CursorShape.PointingHandCursor)
+        if std:
+            self._timer.stop()
+            self._particles.clear()
+        elif self._animated and self.isVisible():
+            self._start_timer()
+        self.update()
+
     def set_mood(self, mood: str) -> None:
         mood = mood if mood in MOOD_PALETTES else "calm"
         if mood == self._mood:
@@ -684,6 +721,8 @@ class MotePetWidget(QWidget):
         - ``hold_seconds=None`` locks the expression until cleared/toggled again.
         - ``hold_seconds>0`` displays the expression temporarily, then smoothly cross-fades back.
         """
+        if active_ui_mode() == "standard":
+            return
         if expr is None or str(expr).strip().lower() in ("", "neutral", "auto"):
             self._expr_locked = None
             self._expr_override = None
@@ -739,6 +778,8 @@ class MotePetWidget(QWidget):
 
     def trigger_bounce(self) -> None:
         """Click-to-pat: alternates cute real drawn facial expressions (shy -> happy -> wink) with gentle vertical cushion."""
+        if active_ui_mode() == "standard":
+            return
         seq = ("shy", "happy", "wink")
         expr = seq[self._pat_cycle % len(seq)]
         self._pat_cycle += 1
@@ -764,7 +805,7 @@ class MotePetWidget(QWidget):
     # -------------------------------------------------------------- events
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
-        if self._animated:
+        if self._animated and active_ui_mode() != "standard":
             self._start_timer()
 
     def hideEvent(self, event) -> None:  # noqa: N802
@@ -781,6 +822,9 @@ class MotePetWidget(QWidget):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
+        if active_ui_mode() == "standard":
+            super().mousePressEvent(event)
+            return
         if event.button() == Qt.MouseButton.LeftButton:
             self._pressed = True
             self._sq = max(self._sq, 0.08)
@@ -791,6 +835,9 @@ class MotePetWidget(QWidget):
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if active_ui_mode() == "standard":
+            super().mouseReleaseEvent(event)
+            return
         if event.button() == Qt.MouseButton.RightButton and self.rect().contains(event.position().toPoint()):
             self.set_expression(self._rng.choice(("happy", "shy", "wink", "sleepy", "surprised")), hold_seconds=4.0)
             event.accept()
@@ -945,6 +992,16 @@ class MotePetWidget(QWidget):
         return cached
 
     def paintEvent(self, _event) -> None:  # noqa: N802
+        if active_ui_mode() == "standard":
+            p = QPainter(self)
+            w, h = float(self.width()), float(self.height())
+            depth = 2.5 if w >= 38 else 1.5
+            r = min(w, h) / 2.0 - 1.5 - depth / 2.0
+            shape = "squircle" if self._size_mode in ("hero", "stage") else "circle"
+            paint_vendor_badge(p, QPointF(w / 2.0, h / 2.0 - depth / 2.0), r, self._avatar_id,
+                               framed=True, shape=shape, ring=2.0, depth=depth)
+            p.end()
+            return
         if self._avatar_id == "none":
             return
         p = QPainter(self)
@@ -1319,13 +1376,14 @@ class MoteOrbAvatar(QWidget):
     """
 
     def __init__(self, size: int = 38, mood: str = "calm", avatar_id=None, custom_path: str | None = None,
-                 parent: QWidget | None = None, style: str | None = None):
+                 parent: QWidget | None = None, style: str | None = None, force_companion: bool = False):
         if isinstance(avatar_id, QWidget) and parent is None:
             parent, avatar_id = avatar_id, None
         super().__init__(parent)
         self.setFixedSize(size, size)
         self._mood = mood if mood in MOOD_PALETTES else "calm"
         self._follow = avatar_id is None
+        self._force_companion = bool(force_companion)
         self._style_override = _valid_avatar_style(style) if style is not None else None
         if avatar_id is None:
             self._avatar_id, self._custom_path = active_avatar()
@@ -1333,6 +1391,14 @@ class MoteOrbAvatar(QWidget):
             self._avatar_id, self._custom_path = _valid_avatar_id(str(avatar_id)), custom_path
         avatar_hub().changed.connect(self._on_hub_changed)
         avatar_hub().style_changed.connect(self._on_style_changed)
+        avatar_hub().mode_changed.connect(self._on_mode_changed)
+
+    def set_force_companion(self, force: bool) -> None:
+        self._force_companion = bool(force)
+        self.update()
+
+    def _on_mode_changed(self, _mode: str) -> None:
+        self.update()
 
     def set_mood(self, mood: str) -> None:
         self._mood = mood if mood in MOOD_PALETTES else "calm"
@@ -1367,8 +1433,9 @@ class MoteOrbAvatar(QWidget):
         paint_face_badge(
             p, QPointF(w / 2, w / 2 - depth / 2), r, self._avatar_id, self._custom_path, self._mood,
             ring=2.0 if w >= 26 else 1.5, depth=depth, style=self._style_override,
+            force_companion=self._force_companion,
         )
-        if w >= 44:
+        if w >= 44 and (self._force_companion or active_ui_mode() != "standard"):
             pal = MOOD_PALETTES[self._mood]
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
             p.setPen(QPen(QColor(COLORS["line"]), 1.5))
@@ -1381,6 +1448,7 @@ __all__ = [
     "AVATAR_CATALOG", "CUSTOM_AVATAR_META", "DEFAULT_AVATAR_ID", "EXPRESSION_NAMES",
     "avatar_meta", "avatar_display_name", "avatar_call_name", "detect_agent_persona", "persona_whisper_text",
     "has_expression_pack", "resolve_avatar_pixmap", "avatar_face_pixmap", "paint_face_badge", "is_cutout",
-    "avatar_hub", "active_avatar", "active_avatar_style", "set_active_avatar", "set_active_avatar_style",
+    "avatar_hub", "active_avatar", "active_avatar_style", "active_ui_mode",
+    "set_active_avatar", "set_active_avatar_style", "set_active_ui_mode",
     "MotePetWidget", "MoteOrbAvatar",
 ]

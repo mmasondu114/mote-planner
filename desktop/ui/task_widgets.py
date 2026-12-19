@@ -33,12 +33,14 @@ from PySide6.QtWidgets import (
 )
 
 from .animations import install_motion, play_slide_transition
+from .focus_card import FocusOverviewCard
 from .pet_widget import (
     AVATAR_CATALOG,
     MoteOrbAvatar,
     MotePetWidget,
     active_avatar,
     active_avatar_style,
+    active_ui_mode,
     avatar_call_name,
     avatar_display_name,
     persona_whisper_text,
@@ -66,6 +68,7 @@ from .theme import (
     make_icon_button,
     make_label,
     normalize_lang,
+    normalize_ui_mode,
     now_local,
     paint_dot_grid,
     parse_iso,
@@ -81,7 +84,7 @@ _T: dict[str, tuple[str, str]] = {
     "dlg_new": ("新建任务", "New Task"),
     "dlg_edit": ("编辑任务", "Edit Task"),
     "dlg_sub_new": ("先记下待办，稍后点「AI 排期」安排时间。", "Save a task now and use AI Schedule later."),
-    "dlg_sub_edit": ("微调一下，AI 娘会重新帮你检查时间冲突。", "Adjust details; AI-chan will recheck deadline risks."),
+    "dlg_sub_edit": ("修改后会自动重新检查时间冲突与截止风险。", "Adjust details; deadline risks are rechecked automatically."),
     "f_title": ("任务名称", "Task Title"),
     "f_title_ph": ("例如：写完统计实验报告 / 复习英语单词", "e.g. Finish statistics lab / Review vocab"),
     "f_priority": ("优先级", "Priority"),
@@ -146,6 +149,8 @@ _T: dict[str, tuple[str, str]] = {
     "click_add_slot": ("＋ 点击空白处新建任务", "+ Click to add a task"),
     "empty_day_tip": ("这一天很清爽～ 直接点击上方任意空白时段新建任务，或在「新建任务」里用文字 / 语音 / 拍照速建！",
                       "Clean day! Click any blank time slot above to add a task, or use Quick-Add inside New Task."),
+    "empty_day_tip_std": ("这一天暂无安排。点击上方任意时段新建任务，或在「新建任务」中通过文字、语音或截图快速添加。",
+                          "No tasks scheduled for this day. Click any time slot above, or use New Task."),
     "dlg_tab_single": ("单个新建", "Single Task"),
     "dlg_tab_quick": ("文字 / 语音 / 拍照速建", "Quick-Add (Text/Voice/Photo)"),
     "dlg_quick_hint": ("粘贴任务清单或上传图片。先预览每项任务的时段，再一起加入日历。",
@@ -172,17 +177,23 @@ _T: dict[str, tuple[str, str]] = {
     "change_avatar": ("设置", "Settings"),
     "pat_hint": ("点点我打气 ✨", "Click to pat ✨"),
     "status_heading": ("一键告诉 {name}", "Tell {name} Now"),
+    "status_heading_std": ("快捷调整", "Quick Replan"),
     "status_sub": ("计划有变？马上帮你动态重排", "Plans shifted? Instant smart replan"),
     "btn_late": ("晚了 {m} 分钟", "Running {m}m Late"),
     "btn_tired": ("有点累了", "Feeling Tired"),
+    "btn_tired_std": ("低精力重排", "Low Energy"),
     "btn_tired_on": ("轻松模式中 · 点我重排", "Low Energy · Replan"),
+    "btn_tired_on_std": ("低精力中 · 重新排期", "Low Energy · Replan"),
     "btn_urgent": ("紧急插入", "Urgent Drop-in"),
     # Right Rail 2: Pinned ZipZipPipe AI-chans + DDL Radar
     "rail2_avatars": ("已解锁形象 · {n}", "Avatars · {n}"),
+    "rail2_agents_std": ("AI 助手", "Assistants"),
     "rail2_auto_hint": ("点击切换到对应的 Agent", "Select an agent"),
     "rail2_radar": ("近期 DDL 雷达", "Upcoming DDLs"),
+    "rail2_radar_std": ("近期截止", "Upcoming"),
     "rail2_radar_empty": ("暂无紧急 DDL\n按自己的节奏推进就行", "No urgent DDLs\nProceed at your own pace"),
     "rail2_agent_btn": ("切换接入 Agent", "Switch Agent"),
+    "rail2_agent_btn_std": ("管理", "Manage"),
     "stat_open": ("待办", "Open"),
     "stat_due": ("24h急", "<24h"),
     "stat_done": ("今日完成", "Done"),
@@ -1080,7 +1091,7 @@ class _MiniDayCell(QFrame):
         self.day = day
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         if horizontal:
-            self.setMinimumHeight(64)
+            self.setMinimumHeight(60)
             self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         else:
             self.setMinimumHeight(54)
@@ -1278,7 +1289,7 @@ class _NotebookCenterCard(QFrame):
 
 
 class _WeekEdgeZone(QFrame):
-    """Minimal clickable 10% top/bottom (or left/right) blank zone to jump prev/next week."""
+    """Minimal clickable zone to jump prev/next week."""
 
     clicked = Signal()
 
@@ -1347,6 +1358,35 @@ class _QuickAvatarTile(QFrame):
 
         self.setObjectName("QuickAvatarTile")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        if active_ui_mode() == "standard":
+            self.setFixedHeight(38)
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            self.setToolTip(full_name)
+            bg = soft_bg if active else COLORS["surface"]
+            border = COLORS["line"] if active else "#DFCFC2"
+            depth = accent if active else "#E5D6C8"
+            bw = "2px" if active else "1.5px"
+            db = "3px" if active else "2px"
+            self.setStyleSheet(
+                f"QFrame#QuickAvatarTile {{ background: {bg}; border: {bw} solid {border};"
+                f" border-bottom: {db} solid {depth}; border-radius: 12px; }}"
+                f"QFrame#QuickAvatarTile:hover {{ background: {soft_bg}; border: 1.8px solid {COLORS['line']}; }}"
+                "QLabel { border: none; background: transparent; }"
+            )
+            lay = QHBoxLayout(self)
+            lay.setContentsMargins(8, 4, 8, 4)
+            lay.setSpacing(6)
+            orb = MoteOrbAvatar(22, "calm", avatar_id=self._avatar_id, parent=self)
+            lay.addWidget(orb, 0, Qt.AlignmentFlag.AlignVCenter)
+            lbl = ElidedLabel(call_txt, "Body", self)
+            lbl.setStyleSheet(
+                f"color: {accent if active else COLORS['ink']}; font-size: 11.5px;"
+                f" font-weight: {'900' if active else '800'};"
+            )
+            lay.addWidget(lbl, 1)
+            install_motion(self, rest_y=1.0, hover_y=3.8, press_y=0.0, shadow_color=accent if active else COLORS["depth"])
+            return
+
         self.setFixedHeight(tile_height)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setToolTip(f"{full_name}\n{tag}" if tag else full_name)
@@ -1499,6 +1539,9 @@ class TaskListPage(PaperCanvas):
         self._cal_orient = "vertical"
         self._tt_orient = "vertical"
         self._layout_preset = "balanced"
+        self._ui_mode = active_ui_mode()
+        self._daily_focus_minutes = 240
+        self._max_block_minutes = 45
         self._selected_date: date = now_local().date()
 
         self._root = QVBoxLayout(self)
@@ -1539,6 +1582,7 @@ class TaskListPage(PaperCanvas):
         self._tasks = list(tasks or [])
         self._render_week_strip()
         self._render_center_timetable()
+        self._render_focus_card()
         self._render_right_rail2()
 
     def reveal_task(self, task: dict) -> None:
@@ -1582,10 +1626,12 @@ class TaskListPage(PaperCanvas):
                         card.setParent(None)
                         card.deleteLater()
                         break
+        self._render_focus_card()
         self._render_radar()
 
     def set_pet(self, pet: dict) -> None:
         self._pet = dict(pet or {})
+        self._render_focus_card()
         self._render_companion_panel()
 
     def set_persona_name(self, call_zh: str, call_en: str) -> None:
@@ -1603,6 +1649,11 @@ class TaskListPage(PaperCanvas):
             self._render_right_rail2()
 
     def trigger_avatar_switch_anim(self, before_pm=None) -> None:
+        if self._ui_mode == "standard":
+            if self._rail2_key() != self._rail2_sig:
+                self._render_right_rail2()
+            self._sync_status_buttons()
+            return
         animate = self._pet_card.isVisible() and self._pet_card.width() > 40
         if animate and before_pm is None:
             before_pm = self._pet_card.grab()
@@ -1613,6 +1664,19 @@ class TaskListPage(PaperCanvas):
         if animate and before_pm is not None:
             play_slide_transition(self._pet_card, before_pm, direction="up", duration_ms=220)
         self._pet_widget.trigger_bounce()
+
+    def focus_card(self) -> FocusOverviewCard:
+        return self._focus_card
+
+    def set_ui_mode(self, mode: str | None) -> None:
+        um = normalize_ui_mode(mode)
+        if um == self._ui_mode:
+            return
+        self._ui_mode = um
+        self._build_layout_shell()
+        self._apply_current_scale_dims()
+        self._refresh_all()
+        self.update()
 
     def set_energy_mode(self, mode: str) -> None:
         self._energy_mode = str(mode or "normal")
@@ -1627,15 +1691,22 @@ class TaskListPage(PaperCanvas):
         new_co = co if co in ("vertical", "horizontal") else "vertical"
         new_to = to if to in ("vertical", "horizontal") else "vertical"
         new_lp = lp if lp in ("balanced", "compact", "companion_left", "focus_wide") else "balanced"
+        new_um = normalize_ui_mode(prefs.get("ui_mode"))
+        new_df = int(prefs.get("daily_focus_minutes") or self._daily_focus_minutes)
+        new_mb = int(prefs.get("max_block_minutes") or self._max_block_minutes)
         new_pins = list(prefs.get("pinned_avatars") or [])
-        need_rebuild = (new_co != self._cal_orient) or (new_lp != self._layout_preset)
+        need_rebuild = (new_co != self._cal_orient) or (new_lp != self._layout_preset) or (new_um != self._ui_mode)
         week_changed = need_rebuild or (new_ws != self._week_start)
         tt_changed = need_rebuild or (new_to != self._tt_orient)
         pins_changed = need_rebuild or (new_pins != self._pinned_avatars)
+        rhythm_changed = need_rebuild or (new_df != self._daily_focus_minutes) or (new_mb != self._max_block_minutes)
         self._week_start = new_ws
         self._cal_orient = new_co
         self._tt_orient = new_to
         self._layout_preset = new_lp
+        self._ui_mode = new_um
+        self._daily_focus_minutes = new_df
+        self._max_block_minutes = new_mb
         self._pinned_avatars = new_pins
         if need_rebuild:
             self._build_layout_shell()
@@ -1644,6 +1715,8 @@ class TaskListPage(PaperCanvas):
             self._render_week_strip()
         if tt_changed:
             self._render_center_timetable()
+        if rhythm_changed:
+            self._render_focus_card()
         if need_rebuild:
             self._render_companion_panel()
             self._sync_status_buttons()
@@ -1661,14 +1734,25 @@ class TaskListPage(PaperCanvas):
         self._screen_tier = tier
         self._apply_current_scale_dims()
 
+    def _is_horiz_cal(self) -> bool:
+        if self._ui_mode == "standard":
+            return self._layout_preset != "compact"
+        return (self._cal_orient == "horizontal") or (self._layout_preset == "focus_wide")
+
     def _apply_current_scale_dims(self) -> None:
+        if self._ui_mode == "standard":
+            wk_w, rc1_w = (158, 336) if self._screen_tier == "2k" else ((148, 316) if self._screen_tier == "1k" else (140, 296))
+            if not self._is_horiz_cal():
+                self._week_frame.setFixedWidth(wk_w)
+            self._right_col.setFixedWidth(rc1_w)
+            return
         if self._screen_tier == "2k":
             wk_w, rc1_w, pet_sz, rc2_w = 168, 296, 248, 240
         elif self._screen_tier == "1k":
             wk_w, rc1_w, pet_sz, rc2_w = 154, 272, 224, 224
         else:
             wk_w, rc1_w, pet_sz, rc2_w = 144, 252, 204, 210
-        if self._cal_orient != "horizontal" and self._layout_preset != "focus_wide":
+        if not self._is_horiz_cal():
             self._week_frame.setFixedWidth(wk_w)
         self._right_col.setFixedWidth(rc1_w)
         self._pet_widget.setFixedSize(pet_sz, pet_sz)
@@ -1697,8 +1781,10 @@ class TaskListPage(PaperCanvas):
     # ------------------------------------------------------------------ Adaptive Shell
     def _build_layout_shell(self) -> None:
         clear_layout(self._shell_lay)
+        std = self._ui_mode == "standard"
+        horiz_cal = self._is_horiz_cal()
 
-        # 1. Week strip container: exact 10% Prev-Week blank | 80% Middle 7 Days | 10% Next-Week blank
+        # 1. Week strip container
         self._week_frame = QFrame(self._shell_host)
         self._week_frame.setObjectName("WeekStrip")
         self._week_frame.setStyleSheet(
@@ -1706,24 +1792,21 @@ class TaskListPage(PaperCanvas):
             f" border-bottom: 4px solid {COLORS['depth']}; border-radius: 18px; }}"
             "QLabel { border: none; background: transparent; }"
         )
-        horiz_cal = (self._cal_orient == "horizontal") or (self._layout_preset == "focus_wide")
         wf_lay: QHBoxLayout | QVBoxLayout = QHBoxLayout(self._week_frame) if horiz_cal else QVBoxLayout(self._week_frame)
         wf_lay.setContentsMargins(8, 6, 8, 6)
-        wf_lay.setSpacing(5)
+        wf_lay.setSpacing(6 if std else 5)
 
-        # Top (or Left) 10% blank clickable zone -> Previous Week
         self._prev_wk_zone = _WeekEdgeZone("", self._week_frame)
         self._prev_wk_zone.clicked.connect(lambda: self._shift_week(-7))
 
-        # Middle 80% date strip container (centered month label + 7 day cells)
         self._mid_week_box = QWidget(self._week_frame)
         self._mid_week_box.setObjectName("Transparent")
-        mid_lay = QVBoxLayout(self._mid_week_box)
+        mid_lay: QHBoxLayout | QVBoxLayout = QHBoxLayout(self._mid_week_box) if (std and horiz_cal) else QVBoxLayout(self._mid_week_box)
         mid_lay.setContentsMargins(0, 0, 0, 0)
-        mid_lay.setSpacing(5)
+        mid_lay.setSpacing(8 if (std and horiz_cal) else 5)
 
-        wk_head = QHBoxLayout()
-        wk_head.setSpacing(4)
+        wk_head = QVBoxLayout() if (std and horiz_cal) else QHBoxLayout()
+        wk_head.setSpacing(2 if (std and horiz_cal) else 4)
         self._wk_title = QLabel("", self._mid_week_box)
         self._wk_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._wk_title.setStyleSheet(f"color: {COLORS['ink']}; font-size: 11.5px; font-weight: 900;")
@@ -1736,43 +1819,65 @@ class TaskListPage(PaperCanvas):
         )
         self._today_jump_btn.clicked.connect(lambda: self.select_date(now_local().date()))
         install_motion(self._today_jump_btn, rest_y=1.0, hover_y=3.5, press_y=0.0)
-        wk_head.addWidget(self._wk_title, 1)
-        wk_head.addWidget(self._today_jump_btn)
-        mid_lay.addLayout(wk_head)
+        if std and horiz_cal:
+            wk_meta = QWidget(self._mid_week_box)
+            wk_meta.setObjectName("Transparent")
+            wk_meta.setFixedWidth(98)
+            wk_head.setContentsMargins(0, 0, 0, 0)
+            wk_head.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignHCenter)
+            wk_head.addWidget(self._wk_title)
+            wk_head.addWidget(self._today_jump_btn, 0, Qt.AlignmentFlag.AlignHCenter)
+            wk_meta.setLayout(wk_head)
+            mid_lay.addWidget(wk_meta)
+        else:
+            wk_head.addWidget(self._wk_title, 1)
+            wk_head.addWidget(self._today_jump_btn)
+            mid_lay.addLayout(wk_head)
 
         self._days_host = QWidget(self._mid_week_box)
         self._days_host.setObjectName("Transparent")
         if horiz_cal:
             self._days_lay: QHBoxLayout | QVBoxLayout = QHBoxLayout(self._days_host)
-            self._days_lay.setSpacing(7)
+            self._days_lay.setSpacing(6 if std else 7)
             self._week_frame.setMinimumWidth(0)
             self._week_frame.setMaximumWidth(16777215)
             self._week_frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         else:
             self._days_lay = QVBoxLayout(self._days_host)
-            self._days_lay.setSpacing(6)
-            self._week_frame.setFixedWidth(154)
+            self._days_lay.setSpacing(5 if std else 6)
+            self._week_frame.setFixedWidth(148 if std else 154)
             self._week_frame.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
         self._days_lay.setContentsMargins(0, 0, 0, 0)
         mid_lay.addWidget(self._days_host, 1)
 
-        # Bottom (or Right) 10% blank clickable zone -> Next Week
         self._next_wk_zone = _WeekEdgeZone("", self._week_frame)
         self._next_wk_zone.clicked.connect(lambda: self._shift_week(7))
 
-        # Exact 10% / 80% / 10% stretch ratio!
-        wf_lay.addWidget(self._prev_wk_zone, 1)
-        wf_lay.addWidget(self._mid_week_box, 8)
-        wf_lay.addWidget(self._next_wk_zone, 1)
+        if std and horiz_cal:
+            self._prev_wk_zone.setFixedWidth(34)
+            self._next_wk_zone.setFixedWidth(34)
+            wf_lay.addWidget(self._prev_wk_zone)
+            wf_lay.addWidget(self._mid_week_box, 1)
+            wf_lay.addWidget(self._next_wk_zone)
+        elif std:
+            self._prev_wk_zone.setFixedHeight(28)
+            self._next_wk_zone.setFixedHeight(28)
+            wf_lay.addWidget(self._prev_wk_zone)
+            wf_lay.addWidget(self._mid_week_box, 1)
+            wf_lay.addWidget(self._next_wk_zone)
+        else:
+            # Exact 10% / 80% / 10% stretch ratio in Companion mode
+            wf_lay.addWidget(self._prev_wk_zone, 1)
+            wf_lay.addWidget(self._mid_week_box, 8)
+            wf_lay.addWidget(self._next_wk_zone, 1)
 
-        # 2. Giant Center Focal Day Timetable Card
+        # 2. Center Focal Day Timetable Card
         self._center_card = _NotebookCenterCard(self._shell_host)
         self._center_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         cc_lay = QVBoxLayout(self._center_card)
         cc_lay.setContentsMargins(16, 14, 16, 14)
         cc_lay.setSpacing(10)
 
-        # Center Header (2 clean, breathable rows — never clips date text)
         ch1 = QHBoxLayout()
         ch1.setSpacing(8)
         self._center_date_lbl = QLabel("", self._center_card)
@@ -1783,26 +1888,10 @@ class TaskListPage(PaperCanvas):
         ch1.addWidget(self._center_today_pill)
         ch1.addStretch(1)
 
-        self._schedule_btn = make_button("", "SecondaryButton", icon="sparkle", icon_color=COLORS["brand"], icon_size=15)
-        self._schedule_btn.clicked.connect(lambda: self.auto_schedule_requested.emit())
-        install_motion(self._schedule_btn, rest_y=1.5, hover_y=4.8, press_y=0.0, shadow_color=COLORS["line"])
-        ch1.addWidget(self._schedule_btn)
-        self._add_btn = make_button("", "PrimaryButton", icon="plus", icon_size=14)
-        self._add_btn.clicked.connect(lambda: self._open_create_dialog(None))
-        install_motion(self._add_btn, rest_y=1.5, hover_y=4.8, press_y=0.0, shadow_color=COLORS["line"])
-        ch1.addWidget(self._add_btn)
-        cc_lay.addLayout(ch1)
-
-        ch2 = QHBoxLayout()
-        ch2.setSpacing(6)
-        # Inline Vertical / Horizontal Timetable toggle
         self._tt_toggle_btn = make_button("", "ChipButton", icon="calendar", icon_size=14)
         self._tt_toggle_btn.clicked.connect(self._toggle_timetable_orientation)
         install_motion(self._tt_toggle_btn, rest_y=1.2, hover_y=4.0, press_y=0.0)
-        ch2.addWidget(self._tt_toggle_btn)
-        ch2.addStretch(1)
 
-        # Filter pills (All / Open / Done)
         self._filter_btns: dict[str, QPushButton] = {}
         for fk in ("all", "open", "done"):
             fb = QPushButton("", self._center_card)
@@ -1811,8 +1900,32 @@ class TaskListPage(PaperCanvas):
             fb.clicked.connect(lambda _=False, k=fk: self._set_status_filter(k))
             install_motion(fb, rest_y=1.0, hover_y=3.5, press_y=0.0)
             self._filter_btns[fk] = fb
-            ch2.addWidget(fb)
-        cc_lay.addLayout(ch2)
+
+        self._schedule_btn = make_button("", "SecondaryButton", icon="sparkle", icon_color=COLORS["brand"], icon_size=15)
+        self._schedule_btn.clicked.connect(lambda: self.auto_schedule_requested.emit())
+        install_motion(self._schedule_btn, rest_y=1.5, hover_y=4.8, press_y=0.0, shadow_color=COLORS["line"])
+        self._add_btn = make_button("", "PrimaryButton", icon="plus", icon_size=14)
+        self._add_btn.clicked.connect(lambda: self._open_create_dialog(None))
+        install_motion(self._add_btn, rest_y=1.5, hover_y=4.8, press_y=0.0, shadow_color=COLORS["line"])
+
+        if std:
+            for fk in ("all", "open", "done"):
+                ch1.addWidget(self._filter_btns[fk])
+            ch1.addWidget(self._tt_toggle_btn)
+            ch1.addWidget(self._schedule_btn)
+            ch1.addWidget(self._add_btn)
+            cc_lay.addLayout(ch1)
+        else:
+            ch1.addWidget(self._schedule_btn)
+            ch1.addWidget(self._add_btn)
+            cc_lay.addLayout(ch1)
+            ch2 = QHBoxLayout()
+            ch2.setSpacing(6)
+            ch2.addWidget(self._tt_toggle_btn)
+            ch2.addStretch(1)
+            for fk in ("all", "open", "done"):
+                ch2.addWidget(self._filter_btns[fk])
+            cc_lay.addLayout(ch2)
 
         # Scrollable Timetable Body
         self._tt_scroll = QScrollArea(self._center_card)
@@ -1828,13 +1941,36 @@ class TaskListPage(PaperCanvas):
         self._tt_scroll.setWidget(self._tt_body)
         cc_lay.addWidget(self._tt_scroll, 1)
 
-        # 3. Right Rail 1: Bigger HD 2D AI-chan Companion + SUPER PROMINENT "一键告诉 XXX" Buttons
+        # 3. Right Sidebar (Standard: unified Overview/Focus + Quick Replan + Upcoming + Assistants; Companion: AI-chan stage)
         self._right_col = QWidget(self._shell_host)
         self._right_col.setObjectName("Transparent")
-        self._right_col.setFixedWidth(272)
-        rc_lay = QVBoxLayout(self._right_col)
-        rc_lay.setContentsMargins(0, 0, 0, 0)
-        rc_lay.setSpacing(10)
+        self._right_col.setFixedWidth(316 if std else 272)
+        if std:
+            outer_rc = QVBoxLayout(self._right_col)
+            outer_rc.setContentsMargins(0, 0, 0, 0)
+            outer_rc.setSpacing(0)
+            rc_scroll = QScrollArea(self._right_col)
+            rc_scroll.setWidgetResizable(True)
+            rc_scroll.setFrameShape(QFrame.Shape.NoFrame)
+            rc_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            rc_inner = QWidget()
+            rc_inner.setObjectName("ScrollContent")
+            rc_lay = QVBoxLayout(rc_inner)
+            rc_lay.setContentsMargins(0, 0, 2, 0)
+            rc_lay.setSpacing(10)
+            rc_scroll.setWidget(rc_inner)
+            outer_rc.addWidget(rc_scroll)
+        else:
+            rc_lay = QVBoxLayout(self._right_col)
+            rc_lay.setContentsMargins(0, 0, 0, 0)
+            rc_lay.setSpacing(10)
+
+        self._focus_card = FocusOverviewCard(lang=self._lang, parent=self._right_col)
+        self._focus_card.focus_started.connect(self._on_focus_timer_started)
+        self._focus_card.focus_completed.connect(self._on_focus_timer_completed)
+        self._focus_card.setVisible(std)
+        if std:
+            rc_lay.addWidget(self._focus_card)
 
         # Top Companion Card
         self._pet_card = QFrame(self._right_col)
@@ -1929,9 +2065,11 @@ class TaskListPage(PaperCanvas):
         install_motion(self._pet_cta_btn, rest_y=1.2, hover_y=4.0, press_y=0.0)
         pc_lay.addWidget(self._pet_cta_btn)
 
-        rc_lay.addWidget(self._pet_card)
+        self._pet_card.setVisible(not std)
+        if not std:
+            rc_lay.addWidget(self._pet_card)
 
-        # Bottom SUPER PROMINENT Status Buttons Card ("一键告诉 DeepSeek / Claude / ...")
+        # Status / Quick Replan Card
         self._status_card = QFrame(self._right_col)
         self._status_card.setObjectName("ProminentStatusCard")
         self._status_card.setStyleSheet(
@@ -1940,27 +2078,30 @@ class TaskListPage(PaperCanvas):
             "QLabel { border: none; background: transparent; }"
         )
         sc_lay = QVBoxLayout(self._status_card)
-        sc_lay.setContentsMargins(11, 11, 11, 11)
-        sc_lay.setSpacing(8)
+        sc_lay.setContentsMargins(12 if std else 11, 11, 12 if std else 11, 11)
+        sc_lay.setSpacing(7 if std else 8)
 
         self._status_head = QLabel("", self._status_card)
         self._status_head.setStyleSheet(f"color: {COLORS['ink']}; font-size: 13.5px; font-weight: 900;")
         self._status_sub = QLabel("", self._status_card)
         self._status_sub.setStyleSheet(f"color: {COLORS['muted']}; font-size: 10.5px; font-weight: 700;")
         sc_lay.addWidget(self._status_head)
-        sc_lay.addWidget(self._status_sub)
+        if not std:
+            sc_lay.addWidget(self._status_sub)
+        else:
+            self._status_sub.hide()
 
-        # Big Prominent Button 1: 晚了 45 分钟 (+ minute picker)
+        btn_h = 40 if std else 46
         late_row = QHBoxLayout()
         late_row.setSpacing(5)
         self._late_btn = QPushButton("", self._status_card)
-        self._late_btn.setFixedHeight(46)
+        self._late_btn.setFixedHeight(btn_h)
         self._late_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._late_btn.setIcon(make_icon("clock", "#FFFFFF", 17))
-        self._late_btn.setIconSize(QSize(17, 17))
+        self._late_btn.setIcon(make_icon("clock", "#FFFFFF", 16 if std else 17))
+        self._late_btn.setIconSize(QSize(16 if std else 17, 16 if std else 17))
         self._late_btn.setStyleSheet(
             f"QPushButton {{ background: {COLORS['late']}; color: #FFFFFF; border: 2px solid {COLORS['line']};"
-            f" border-bottom: 4px solid {COLORS['line']}; border-radius: 13px; font-size: 13.5px; font-weight: 900; padding: 0 8px; }}"
+            f" border-bottom: 4px solid {COLORS['line']}; border-radius: 13px; font-size: 13px; font-weight: 900; padding: 0 8px; }}"
             f"QPushButton:hover {{ background: {COLORS['late_hover']}; }}"
         )
         self._late_btn.clicked.connect(
@@ -1968,7 +2109,7 @@ class TaskListPage(PaperCanvas):
         )
         install_motion(self._late_btn, rest_y=2.0, hover_y=5.5, press_y=0.0, shadow_color=COLORS["line"])
         self._late_menu_btn = QPushButton("▾", self._status_card)
-        self._late_menu_btn.setFixedSize(32, 46)
+        self._late_menu_btn.setFixedSize(32, btn_h)
         self._late_menu_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._late_menu_btn.setStyleSheet(
             f"QPushButton {{ background: {COLORS['late_soft']}; color: {COLORS['ink']}; border: 2px solid {COLORS['line']};"
@@ -1981,25 +2122,23 @@ class TaskListPage(PaperCanvas):
         late_row.addWidget(self._late_menu_btn)
         sc_lay.addLayout(late_row)
 
-        # Big Prominent Button 2: 有点累了
         self._tired_btn = QPushButton("", self._status_card)
-        self._tired_btn.setFixedHeight(46)
+        self._tired_btn.setFixedHeight(btn_h)
         self._tired_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._tired_btn.setIcon(make_icon("moon", "#FFFFFF", 17))
-        self._tired_btn.setIconSize(QSize(17, 17))
+        self._tired_btn.setIcon(make_icon("moon", "#FFFFFF", 16 if std else 17))
+        self._tired_btn.setIconSize(QSize(16 if std else 17, 16 if std else 17))
         self._tired_btn.clicked.connect(lambda: self.quick_signal_triggered.emit("low_energy", {}))
         install_motion(self._tired_btn, rest_y=2.0, hover_y=5.5, press_y=0.0, shadow_color=COLORS["line"])
         sc_lay.addWidget(self._tired_btn)
 
-        # Big Prominent Button 3: 紧急插入
         self._urgent_btn = QPushButton("", self._status_card)
-        self._urgent_btn.setFixedHeight(44)
+        self._urgent_btn.setFixedHeight(40 if std else 44)
         self._urgent_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._urgent_btn.setIcon(make_icon("bolt", "#FFFFFF", 17))
-        self._urgent_btn.setIconSize(QSize(17, 17))
+        self._urgent_btn.setIcon(make_icon("bolt", "#FFFFFF", 16 if std else 17))
+        self._urgent_btn.setIconSize(QSize(16 if std else 17, 16 if std else 17))
         self._urgent_btn.setStyleSheet(
             f"QPushButton {{ background: {COLORS['coral']}; color: #FFFFFF; border: 2px solid {COLORS['line']};"
-            f" border-bottom: 4px solid {COLORS['line']}; border-radius: 13px; font-size: 13.5px; font-weight: 900; }}"
+            f" border-bottom: 4px solid {COLORS['line']}; border-radius: 13px; font-size: 13px; font-weight: 900; }}"
             f"QPushButton:hover {{ background: {COLORS['coral_hover']}; }}"
         )
         self._urgent_btn.clicked.connect(self._open_urgent_dialog)
@@ -2007,9 +2146,10 @@ class TaskListPage(PaperCanvas):
         sc_lay.addWidget(self._urgent_btn)
 
         rc_lay.addWidget(self._status_card)
-        rc_lay.addStretch(1)
+        if not std:
+            rc_lay.addStretch(1)
 
-        # 4. Right Rail 2: Pinned ZipZipPipe AI-chan Wall + Upcoming DDL Radar & Active Agent
+        # 4. Right Rail 2 (Companion mode: separate column; Standard mode: hidden, cards live inside unified sidebar)
         self._right_rail2 = QWidget(self._shell_host)
         self._right_rail2.setObjectName("Transparent")
         self._right_rail2.setFixedWidth(224)
@@ -2017,8 +2157,8 @@ class TaskListPage(PaperCanvas):
         r2_lay.setContentsMargins(0, 0, 0, 0)
         r2_lay.setSpacing(10)
 
-        # Rail 2 Top Card: 10 ZipZipPipe AI-chan Quick Switcher
-        self._avatar_wall_card = QFrame(self._right_rail2)
+        card_parent = self._right_col if std else self._right_rail2
+        self._avatar_wall_card = QFrame(card_parent)
         self._avatar_wall_card.setObjectName("AvatarWallCard")
         self._avatar_wall_card.setStyleSheet(
             f"QFrame#AvatarWallCard {{ background: {COLORS['surface']}; border: 2px solid {COLORS['line']};"
@@ -2026,27 +2166,46 @@ class TaskListPage(PaperCanvas):
             "QLabel { border: none; background: transparent; }"
         )
         aw_lay = QVBoxLayout(self._avatar_wall_card)
-        aw_lay.setContentsMargins(10, 9, 10, 10)
-        aw_lay.setSpacing(5)
+        aw_lay.setContentsMargins(12 if std else 10, 10 if std else 9, 12 if std else 10, 11 if std else 10)
+        aw_lay.setSpacing(6 if std else 5)
 
         self._rail2_av_title = QLabel("", self._avatar_wall_card)
-        self._rail2_av_title.setStyleSheet(f"color: {COLORS['ink']}; font-size: 12px; font-weight: 900;")
+        self._rail2_av_title.setStyleSheet(f"color: {COLORS['ink']}; font-size: 12.5px; font-weight: 900;")
         self._rail2_av_hint = QLabel("", self._avatar_wall_card)
         self._rail2_av_hint.setStyleSheet(f"color: {COLORS['muted']}; font-size: 10px; font-weight: 700;")
-        aw_lay.addWidget(self._rail2_av_title)
-        aw_lay.addWidget(self._rail2_av_hint)
+
+        self._rail2_agent_lbl = ElidedLabel("", "Subtle", self._avatar_wall_card if std else None)
+        self._rail2_agent_lbl.setStyleSheet(f"color: {COLORS['brand_text']}; font-size: 10.5px; font-weight: 800;")
+        self._rail2_agent_btn = make_button(
+            "", "ChipButton",
+            icon=None if std else "shield",
+            icon_color=None if std else COLORS["brand"],
+            icon_size=13,
+        )
+        self._rail2_agent_btn.clicked.connect(self.open_agents_requested.emit)
+        install_motion(self._rail2_agent_btn, rest_y=1.2, hover_y=4.2, press_y=0.0)
+
+        if std:
+            aw_head = QHBoxLayout()
+            aw_head.setSpacing(6)
+            aw_head.addWidget(self._rail2_av_title)
+            aw_head.addWidget(self._rail2_agent_lbl, 1)
+            aw_head.addWidget(self._rail2_agent_btn)
+            aw_lay.addLayout(aw_head)
+            self._rail2_av_hint.hide()
+        else:
+            aw_lay.addWidget(self._rail2_av_title)
+            aw_lay.addWidget(self._rail2_av_hint)
 
         self._avatar_grid_host = QWidget(self._avatar_wall_card)
         self._avatar_grid_host.setObjectName("Transparent")
         self._avatar_grid = QGridLayout(self._avatar_grid_host)
         self._avatar_grid.setContentsMargins(0, 2, 0, 0)
         self._avatar_grid.setHorizontalSpacing(6)
-        self._avatar_grid.setVerticalSpacing(5)
+        self._avatar_grid.setVerticalSpacing(6 if std else 5)
         aw_lay.addWidget(self._avatar_grid_host)
-        r2_lay.addWidget(self._avatar_wall_card)
 
-        # Rail 2 Bottom Card: Upcoming DDL Radar + Connected Agent Card
-        self._radar_card = QFrame(self._right_rail2)
+        self._radar_card = QFrame(card_parent)
         self._radar_card.setObjectName("DdlRadarCard")
         self._radar_card.setStyleSheet(
             f"QFrame#DdlRadarCard {{ background: {COLORS['surface']}; border: 2px solid {COLORS['line']};"
@@ -2054,13 +2213,13 @@ class TaskListPage(PaperCanvas):
             "QLabel { border: none; background: transparent; }"
         )
         rd_lay = QVBoxLayout(self._radar_card)
-        rd_lay.setContentsMargins(10, 9, 10, 10)
+        rd_lay.setContentsMargins(12 if std else 10, 10 if std else 9, 12 if std else 10, 11 if std else 10)
         rd_lay.setSpacing(6)
 
         rd_head = QHBoxLayout()
         rd_head.setSpacing(5)
         self._rail2_radar_title = QLabel("", self._radar_card)
-        self._rail2_radar_title.setStyleSheet(f"color: {COLORS['ink']}; font-size: 12px; font-weight: 900;")
+        self._rail2_radar_title.setStyleSheet(f"color: {COLORS['ink']}; font-size: 12.5px; font-weight: 900;")
         self._rail2_radar_badge = make_badge("0", "peach")
         rd_head.addWidget(self._rail2_radar_title, 1)
         rd_head.addWidget(self._rail2_radar_badge)
@@ -2073,59 +2232,81 @@ class TaskListPage(PaperCanvas):
         self._radar_list_lay.setSpacing(5)
         rd_lay.addWidget(self._radar_list_host, 1)
 
-        sep = QFrame(self._radar_card)
-        sep.setFixedHeight(1)
-        sep.setStyleSheet("background: #E8D9CB;")
-        rd_lay.addWidget(sep)
-
-        self._rail2_agent_lbl = ElidedLabel("", "Subtle", self._radar_card)
-        self._rail2_agent_lbl.setStyleSheet(f"color: {COLORS['brand_text']}; font-size: 10.5px; font-weight: 800;")
-        rd_lay.addWidget(self._rail2_agent_lbl)
-
-        self._rail2_agent_btn = make_button("", "ChipButton", icon="shield", icon_color=COLORS["brand"], icon_size=13)
-        self._rail2_agent_btn.clicked.connect(self.open_agents_requested.emit)
-        install_motion(self._rail2_agent_btn, rest_y=1.2, hover_y=4.2, press_y=0.0)
-        rd_lay.addWidget(self._rail2_agent_btn)
-
-        r2_lay.addWidget(self._radar_card, 1)
-
-        # Assemble according to layout_preset & calendar_orientation
-        show_rail2 = self._layout_preset in ("balanced", "companion_left")
-        self._right_rail2.setVisible(show_rail2)
-        if horiz_cal:
-            self._shell_lay.addWidget(self._week_frame)
-            bottom_row = QHBoxLayout()
-            bottom_row.setSpacing(10)
-            if self._layout_preset == "companion_left":
-                bottom_row.addWidget(self._right_col)
-                bottom_row.addWidget(self._center_card, 1)
-                if show_rail2:
-                    bottom_row.addWidget(self._right_rail2)
-            else:
-                bottom_row.addWidget(self._center_card, 1)
-                bottom_row.addWidget(self._right_col)
-                if show_rail2:
-                    bottom_row.addWidget(self._right_rail2)
-            self._shell_lay.addLayout(bottom_row, 1)
+        if std:
+            rc_lay.addWidget(self._avatar_wall_card)
+            rc_lay.addWidget(self._radar_card)
+            rc_lay.addStretch(1)
         else:
-            main_row = QHBoxLayout()
-            main_row.setSpacing(10)
-            if self._layout_preset == "companion_left":
-                main_row.addWidget(self._right_col)
-                main_row.addWidget(self._center_card, 1)
-                main_row.addWidget(self._week_frame)
-                if show_rail2:
-                    main_row.addWidget(self._right_rail2)
-            elif self._layout_preset == "compact":
-                main_row.addWidget(self._week_frame)
-                main_row.addWidget(self._center_card, 1)
-                main_row.addWidget(self._right_col)
+            sep = QFrame(self._radar_card)
+            sep.setFixedHeight(1)
+            sep.setStyleSheet("background: #E8D9CB;")
+            rd_lay.addWidget(sep)
+            rd_lay.addWidget(self._rail2_agent_lbl)
+            rd_lay.addWidget(self._rail2_agent_btn)
+            r2_lay.addWidget(self._avatar_wall_card)
+            r2_lay.addWidget(self._radar_card, 1)
+
+        # Assemble according to ui_mode & layout_preset
+        if std:
+            show_sidebar = self._layout_preset != "focus_wide"
+            self._right_col.setVisible(show_sidebar)
+            self._right_rail2.setVisible(False)
+            if horiz_cal:
+                self._shell_lay.addWidget(self._week_frame)
+                body = QHBoxLayout()
+                body.setSpacing(12)
+                if self._layout_preset == "companion_left":
+                    body.addWidget(self._right_col)
+                    body.addWidget(self._center_card, 1)
+                else:
+                    body.addWidget(self._center_card, 1)
+                    if show_sidebar:
+                        body.addWidget(self._right_col)
+                self._shell_lay.addLayout(body, 1)
             else:
-                main_row.addWidget(self._week_frame)
-                main_row.addWidget(self._center_card, 1)
-                main_row.addWidget(self._right_col)
-                main_row.addWidget(self._right_rail2)
-            self._shell_lay.addLayout(main_row, 1)
+                body = QHBoxLayout()
+                body.setSpacing(12)
+                body.addWidget(self._week_frame)
+                body.addWidget(self._center_card, 1)
+                body.addWidget(self._right_col)
+                self._shell_lay.addLayout(body, 1)
+        else:
+            show_rail2 = self._layout_preset in ("balanced", "companion_left")
+            self._right_rail2.setVisible(show_rail2)
+            if horiz_cal:
+                self._shell_lay.addWidget(self._week_frame)
+                bottom_row = QHBoxLayout()
+                bottom_row.setSpacing(10)
+                if self._layout_preset == "companion_left":
+                    bottom_row.addWidget(self._right_col)
+                    bottom_row.addWidget(self._center_card, 1)
+                    if show_rail2:
+                        bottom_row.addWidget(self._right_rail2)
+                else:
+                    bottom_row.addWidget(self._center_card, 1)
+                    bottom_row.addWidget(self._right_col)
+                    if show_rail2:
+                        bottom_row.addWidget(self._right_rail2)
+                self._shell_lay.addLayout(bottom_row, 1)
+            else:
+                main_row = QHBoxLayout()
+                main_row.setSpacing(10)
+                if self._layout_preset == "companion_left":
+                    main_row.addWidget(self._right_col)
+                    main_row.addWidget(self._center_card, 1)
+                    main_row.addWidget(self._week_frame)
+                    if show_rail2:
+                        main_row.addWidget(self._right_rail2)
+                elif self._layout_preset == "compact":
+                    main_row.addWidget(self._week_frame)
+                    main_row.addWidget(self._center_card, 1)
+                    main_row.addWidget(self._right_col)
+                else:
+                    main_row.addWidget(self._week_frame)
+                    main_row.addWidget(self._center_card, 1)
+                    main_row.addWidget(self._right_col)
+                    main_row.addWidget(self._right_rail2)
+                self._shell_lay.addLayout(main_row, 1)
         if self._is_busy:
             self.set_busy(True)
 
@@ -2133,9 +2314,29 @@ class TaskListPage(PaperCanvas):
     def _refresh_all(self) -> None:
         self._render_week_strip()
         self._render_center_timetable()
+        self._render_focus_card()
         self._render_companion_panel()
         self._render_right_rail2()
         self._sync_status_buttons()
+
+    def _render_focus_card(self) -> None:
+        if hasattr(self, "_focus_card"):
+            self._focus_card.set_state(
+                self._tasks,
+                self._pet,
+                daily_focus_minutes=self._daily_focus_minutes,
+                max_block_minutes=self._max_block_minutes,
+                lang=self._lang,
+            )
+
+    def _on_focus_timer_started(self, task_id: str) -> None:
+        if task_id:
+            self.pet_action_clicked.emit({"action_type": "focus_next", "payload": {"task_id": task_id, "_from_timer": True}})
+        else:
+            self.pet_action_clicked.emit({"action_type": "focus_next", "payload": {"_from_timer": True}})
+
+    def _on_focus_timer_completed(self, _task_id: str) -> None:
+        self.pet_action_clicked.emit({"action_type": "focus_end", "payload": {}})
 
     def _week_days(self) -> list[date]:
         d = self._selected_date
@@ -2164,9 +2365,14 @@ class TaskListPage(PaperCanvas):
         days = self._week_days()
         mid = days[3]
         week_num = (mid.day - 1) // 7 + 1
-        horiz = (self._cal_orient == "horizontal") or (self._layout_preset == "focus_wide")
-        self._prev_wk_zone.set_hint(_t("prev_week_h" if horiz else "prev_week", lang))
-        self._next_wk_zone.set_hint(_t("next_week_h" if horiz else "next_week", lang))
+        horiz = self._is_horiz_cal()
+        std = self._ui_mode == "standard"
+        if std and horiz:
+            self._prev_wk_zone.set_hint("‹")
+            self._next_wk_zone.set_hint("›")
+        else:
+            self._prev_wk_zone.set_hint(_t("prev_week_h" if horiz else "prev_week", lang))
+            self._next_wk_zone.set_hint(_t("next_week_h" if horiz else "next_week", lang))
         self._wk_title.setText(
             _t("week_fmt", lang, m=mid.month, mon=_MONTH_EN[mid.month], w=week_num)
         )
@@ -2212,6 +2418,7 @@ class TaskListPage(PaperCanvas):
         self.set_scheduling(self._scheduling)
         self._schedule_btn.setToolTip(_t("schedule_hint", lang))
 
+        std = self._ui_mode == "standard"
         for fk, fb in self._filter_btns.items():
             on = fk == self._status_filter
             fb.setChecked(on)
@@ -2285,7 +2492,7 @@ class TaskListPage(PaperCanvas):
         self._tt_body_lay.addWidget(container, 1 if horiz_tt else 0)
 
         if not day_tasks:
-            tip = QLabel(_t("empty_day_tip", lang), self._tt_body)
+            tip = QLabel(_t("empty_day_tip_std" if std else "empty_day_tip", lang), self._tt_body)
             tip.setWordWrap(True)
             tip.setAlignment(Qt.AlignmentFlag.AlignCenter)
             tip.setStyleSheet(
@@ -2341,24 +2548,30 @@ class TaskListPage(PaperCanvas):
 
     def _rail2_key(self) -> tuple:
         ag_name = str(self._active_agent.get("name") or "") if isinstance(self._active_agent, dict) else ""
-        return (self._lang, active_avatar(), active_avatar_style(), tuple(self._pinned_avatars), ag_name)
+        return (self._lang, self._ui_mode, active_avatar(), active_avatar_style(), tuple(self._pinned_avatars), ag_name)
 
     def _render_right_rail2(self) -> None:
         lang = self._lang
+        std = self._ui_mode == "standard"
         cur_aid, _ = active_avatar()
         self._rail2_sig = self._rail2_key()
 
-        # 1. User-selected ZipZipPipe AI-chans shown on the front layer
         pinned_set = set(self._pinned_avatars)
         visible_catalog = [m for m in AVATAR_CATALOG if m["id"] in pinned_set]
         tile_h = 62 if len(visible_catalog) <= 6 else 54
 
-        self._rail2_av_title.setText(_t("rail2_avatars", lang, n=len(visible_catalog)))
+        self._rail2_av_title.setText(
+            _t("rail2_agents_std", lang) if std else _t("rail2_avatars", lang, n=len(visible_catalog))
+        )
         self._rail2_av_hint.setText(_t("rail2_auto_hint", lang))
         clear_layout(self._avatar_grid)
-        self._rail2_av_hint.setVisible(bool(visible_catalog))
+        self._rail2_av_hint.setVisible((not std) and bool(visible_catalog))
         if not visible_catalog:
-            connect = make_button("Connect an agent" if lang == "en" else "接入 Agent 解锁形象", "SecondaryButton")
+            connect = make_button(
+                ("Connect an assistant" if lang == "en" else "接入 AI 助手") if std
+                else ("Connect an agent" if lang == "en" else "接入 Agent 解锁形象"),
+                "SecondaryButton",
+            )
             connect.clicked.connect(self.open_agents_requested.emit)
             self._avatar_grid.addWidget(connect, 0, 0, 1, 2)
         for idx, meta in enumerate(visible_catalog):
@@ -2374,19 +2587,21 @@ class TaskListPage(PaperCanvas):
 
         self._render_radar()
 
-        # 3. Connected Agent badge + quick switch button
         ag = self._active_agent
         ag_name = str(ag.get("name") or "") if isinstance(ag, dict) else ""
         if ag_name:
             self._rail2_agent_lbl.set_full_text(f"● {ag_name}")
         else:
-            self._rail2_agent_lbl.set_full_text("No agent connected" if lang == "en" else "未接入 Agent")
-        self._rail2_agent_btn.setText(_t("rail2_agent_btn", lang))
+            self._rail2_agent_lbl.set_full_text(
+                ("Not connected" if lang == "en" else "未接入") if std
+                else ("No agent connected" if lang == "en" else "未接入 Agent")
+            )
+        self._rail2_agent_btn.setText(_t("rail2_agent_btn_std" if std else "rail2_agent_btn", lang))
 
     def _render_radar(self) -> None:
         lang = self._lang
-        # 2. Upcoming DDL Radar (up to 4 earliest open tasks across all dates)
-        self._rail2_radar_title.setText(_t("rail2_radar", lang))
+        std = self._ui_mode == "standard"
+        self._rail2_radar_title.setText(_t("rail2_radar_std" if std else "rail2_radar", lang))
         today = now_local().date()
         open_tasks = [t for t in self._tasks if t.get("status") in ("todo", "in_progress")]
         open_tasks.sort(
@@ -2397,9 +2612,16 @@ class TaskListPage(PaperCanvas):
             )
         )
         set_badge(self._rail2_radar_badge, str(len(open_tasks)), "peach" if open_tasks else "mint")
+        if std:
+            style_pill(
+                self._rail2_radar_badge,
+                "#B9600F" if open_tasks else "#0F6E57",
+                "#FFF4E4" if open_tasks else "#E8F7F3",
+                bold=True,
+            )
 
         clear_layout(self._radar_list_lay)
-        max_items = 2 if self._cal_orient == "horizontal" else 4
+        max_items = 4 if std else (2 if self._cal_orient == "horizontal" else 4)
         if open_tasks:
             for t in open_tasks[:max_items]:
                 td = _task_day(t, today)
@@ -2420,18 +2642,22 @@ class TaskListPage(PaperCanvas):
 
     def _sync_status_buttons(self) -> None:
         lang = self._lang
+        std = self._ui_mode == "standard"
         persona = self._persona_en if lang == "en" else self._persona_zh
-        self._status_head.setText(_t("status_heading", lang, name=persona))
+        self._status_head.setText(_t("status_heading_std", lang) if std else _t("status_heading", lang, name=persona))
         self._status_sub.setText(_t("status_sub", lang))
         self._late_btn.setText(_t("btn_late", lang, m=self._late_minutes))
         self._urgent_btn.setText(_t("btn_urgent", lang))
 
         low = self._energy_mode == "low_energy"
-        self._tired_btn.setText(_t("btn_tired_on" if low else "btn_tired", lang))
+        if std:
+            self._tired_btn.setText(_t("btn_tired_on_std" if low else "btn_tired_std", lang))
+        else:
+            self._tired_btn.setText(_t("btn_tired_on" if low else "btn_tired", lang))
         bg = "#6C4CE6" if low else COLORS["lavender"]
         self._tired_btn.setStyleSheet(
             f"QPushButton {{ background: {bg}; color: #FFFFFF; border: 2px solid {COLORS['line']};"
-            f" border-bottom: 4px solid {COLORS['line']}; border-radius: 13px; font-size: 13.5px; font-weight: 900; }}"
+            f" border-bottom: 4px solid {COLORS['line']}; border-radius: 13px; font-size: 13px; font-weight: 900; }}"
             f"QPushButton:hover {{ background: {COLORS['lavender_hover']}; }}"
         )
 
@@ -2458,6 +2684,8 @@ class TaskListPage(PaperCanvas):
 
     def set_pet_expression(self, expr: str | None, *, hold_seconds: float | None = 3.8) -> None:
         """Drive the AI-chan's real hand-drawn facial expression from app events or user clicks."""
+        if self._ui_mode == "standard":
+            return
         self._pet_widget.set_expression(expr, hold_seconds=hold_seconds, animate=True)
         self._sync_pet_expr_buttons(self._pet_widget.expression())
 

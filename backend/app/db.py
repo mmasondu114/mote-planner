@@ -169,7 +169,7 @@ def planning_signature(task_list, prefs):
         "active_agent_id", "onboarding_seconds", "onboarding_completed",
         "week_start", "calendar_orientation", "timetable_orientation", "layout_preset",
         "avatar_id", "avatar_style", "custom_avatar_path",
-        "click_effect", "click_effect_intensity", "pinned_avatars",
+        "click_effect", "click_effect_intensity", "pinned_avatars", "ui_mode",
     })
     payload = [[task.model_dump(mode="json") for task in task_list], rhythm]
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
