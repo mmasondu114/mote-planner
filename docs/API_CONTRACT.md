@@ -184,11 +184,12 @@ When a fixed appointment conflicts in a batch preview, `suggested_start` is the 
   "batch_start": null,
   "replaced_by": null,
   "stale": false,
+  "refreshable": false,
   "created_at": "2026-11-28T14:10:00+08:00"
 }
 ```
 
-For local batch previews, `compliance` is null. `batch_start` records the selected start time, which may precede the first free slot. `onboarding` holds any reviewed focus settings. Bootstrap and chat history compute `stale` for pending local previews from the current tasks and scheduling preferences. The apply endpoint checks the saved baseline again and returns HTTP 409 if it has changed.
+For local batch previews, `compliance` is null. `batch_start` records the selected start time, which may precede the first free slot. `onboarding` holds any reviewed focus settings. Bootstrap and chat history compute `stale` for every pending preview from the current tasks and scheduling preferences. The apply endpoint checks the saved baseline again and returns HTTP 409 if it has changed.
 
 ### ChatMessage
 ```json
@@ -250,14 +251,14 @@ For local batch previews, `compliance` is null. `batch_start` records the select
 
 ### Health & Bootstrap
 - `GET /api/health` -> `{ "status": "ok", "version": "1.0.0", "protocol": "MACP/1.0" }`
-- `GET /api/bootstrap` -> `{ "tasks": Task[], "preferences": UserPreferences, "pet": PetState, "messages": ChatMessage[], "agents": AgentConfig[], "can_undo": boolean }`
+- `GET /api/bootstrap` -> `{ "tasks": Task[], "preferences": UserPreferences, "pet": PetState, "messages": ChatMessage[], "agents": AgentConfig[], "can_undo": boolean, "undoable_proposal_id": string | null }`
 - `POST /api/demo/reset` body: `{ "mode": "fresh_onboarding" | "realistic_week" }` -> same shape as `/api/bootstrap`
 
 ### Tasks
 - `GET /api/tasks?sort=priority|deadline|scheduled&status=all|open|done` -> `{ "tasks": Task[] }`
 - `POST /api/tasks` body: `{ "title", "notes?", "category?", "priority?", "deadline?", "estimated_minutes?", "energy_required?", "locked?", "scheduled_start?", "source?" }` -> `Task`
 - `PATCH /api/tasks/{task_id}` -> `Task`
-- `PATCH /api/tasks/{task_id}?include_state=true` returns the updated `task`, `pet` and `can_undo` from the same transaction.
+- `PATCH /api/tasks/{task_id}?include_state=true` returns the updated `task`, `pet`, `can_undo` and `undoable_proposal_id` from the same transaction.
 - `POST /api/tasks/batch/preview` accepts `drafts: TaskDraft[]`, optional `start`, `source` (text, voice or image), `language` and optional `onboarding` rhythm settings. It returns an assistant message with a pending proposal. This local preview has null `compliance`. Applying, dismissing and undoing use the existing proposal endpoints. Task rows and onboarding preferences change together on apply.
 - `DELETE /api/tasks/{task_id}` -> `{ "deleted": true, "id": string }`
 - `POST /api/tasks/{task_id}/complete` -> `{ "task": Task, "pet": PetState }`
@@ -274,12 +275,15 @@ For local batch previews, `compliance` is null. `batch_start` records the select
 - `POST /api/proposals/{proposal_id}/replan?language=zh` -> `{ "proposal": ScheduleProposal }`. Accepts `zh` or `en`. Recalculates a pending local batch or onboarding preview using its original create operations, start and source. This appends a pending preview to chat and dismisses the old one with `replaced_by` set to the new ID in the same transaction. A retry on the old ID returns that replacement. Agent proposals, other closed previews and cleared chats return HTTP 409. No tasks, settings or undo snapshots change until apply.
 - Pass `preview_only=true` for a read-only trial. Its proposal ID cannot be applied. Send the same edits without that flag to save a new preview against the latest calendar. The optional JSON body maps original task IDs to timing edits, for example `{"tsk_01":{"priority":"P0","estimated_minutes":45,"deadline":null,"fixed_start":"2029-04-03T10:15:00+08:00"}}`. The first three fields are required. Omit `fixed_start` to preserve the requested start or send null to return the task to flexible scheduling. Unrecognized IDs and split remainder IDs return HTTP 422. Conflicting edits on an already replaced preview return HTTP 409.
 - The recalculated `diffs` group split blocks by original task ID. Only changed slots have a nonempty `before_summary`. For older batch entries without a saved start, the scheduler uses the earliest previous slot if available, otherwise the current focus window.
-- `POST /api/proposals/{proposal_id}/apply` -> `{ "proposal": ScheduleProposal, "tasks": Task[], "pet": PetState, "can_undo": boolean }`
+- `POST /api/proposals/{proposal_id}/refresh` returns a new pending preview for a pending chat or quick proposal with `refreshable=true`. It uses the original request and agent against the latest calendar. Confirmation is still required. A superseded proposal, cleared conversation, missing task or changed set of target tasks returns HTTP 409. Older proposals without a saved request require a new message.
+- `POST /api/proposals/{proposal_id}/apply` -> `{ "proposal": ScheduleProposal, "tasks": Task[], "pet": PetState, "can_undo": boolean, "undoable_proposal_id": string | null }`
 - `POST /api/proposals/{proposal_id}/dismiss` -> `{ "proposal": ScheduleProposal }`
-- `POST /api/schedule/undo` -> `{ "undone": boolean, "tasks": Task[], "pet": PetState, "can_undo": boolean }`
+- Each card sends `{"expected_proposal_id":"prop_..."}` when undoing. The ID must match the latest snapshot inside the transaction. HTTP 409 leaves the stack unchanged on mismatch or replay. The toolbar can still call without a body to undo the latest batch. An empty stack then returns `undone=false`.
+- `POST /api/schedule/undo` -> `{ "undone": boolean, "tasks": Task[], "pet": PetState, "can_undo": boolean, "undoable_proposal_id": string | null }`
 
 ### AI Chat
 - `GET /api/chat/messages` -> `{ "messages": ChatMessage[] }`
+- Explicit additions can apply immediately if they only affect newly created tasks. Any edits to existing tasks keep the entire proposal pending, including additions in the same request. A pending preview does not create a snapshot. Deletion uses `change_type="deleted"` and the original task summary. Older deletion rows can be identified by a matching `DELETE_TASK` and task ID.
 - `POST /api/chat/send` body: `{ "content": string, "input_mode?": "text" | "voice" | "image" | "quick_signal", "agent_id?": string, "language?": "zh" | "en" }` -> `{ "user_message": ChatMessage, "assistant_message": ChatMessage, "proposal": ScheduleProposal | null, "pet": PetState }`
 - `DELETE /api/chat/messages` -> `{ "cleared": true }`
 

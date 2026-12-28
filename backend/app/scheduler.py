@@ -518,7 +518,7 @@ def compute_proposal_diffs(tasks, prefs, operations, now=None):
         elif old is None:
             change = "added"
         elif new is None:
-            change = "updated"
+            change = "deleted"
         elif task_id in splits:
             change = "split"
         elif old.status != new.status and new.status == "done":
@@ -527,7 +527,8 @@ def compute_proposal_diffs(tasks, prefs, operations, now=None):
             change = "rescheduled"
         else:
             change = "updated"
-        before_text, after_text = _task_summary(old), _task_summary(new)
+        before_text = _task_summary(old) if old else ""
+        after_text = _task_summary(new) if new else ""
         if old and new and change == "updated":
             fields = ("title", "notes", "category", "priority", "deadline", "estimated_minutes", "energy_required")
             changes = [key for key in fields if getattr(old, key) != getattr(new, key)]
@@ -537,6 +538,7 @@ def compute_proposal_diffs(tasks, prefs, operations, now=None):
             elif before_text == after_text:
                 continue
         diffs.append(ProposalDiffItem(task_id=task_id, title=(new or old).title, change_type=change,
+            before_title=old.title if old and new and old.title != new.title else None,
             before_summary=before_text, after_summary=after_text, risk_flag=new.risk_flag if new else "none"))
     if new_prefs.energy_mode != prefs.energy_mode:
         diffs.append(ProposalDiffItem(task_id="preferences", title="Energy mode", change_type="updated",
@@ -573,12 +575,14 @@ def apply_operations_with_snapshot(conn, proposal: ScheduleProposal, now=None, *
     return applied
 
 
-def undo_last_snapshot(conn):
+def undo_last_snapshot(conn, expected_proposal_id=None):
     from . import db
 
     row = conn.execute(
         "SELECT id, proposal_id, tasks_json, preferences_json FROM snapshots ORDER BY id DESC LIMIT 1"
     ).fetchone()
+    if expected_proposal_id is not None and (row is None or row[1] != expected_proposal_id):
+        raise db.StateChanged("The latest undoable proposal changed. Refresh before undoing.")
     if row is None:
         return False
     version, proposal_id, tasks_json, prefs_json = row

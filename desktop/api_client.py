@@ -199,8 +199,12 @@ class MoteApiClient:
     def auto_schedule(self) -> dict[str, Any]:
         return self._request("POST", "/api/schedule/auto", read_timeout=90)
 
-    def undo_schedule(self) -> dict[str, Any]:
-        return self._request("POST", "/api/schedule/undo")
+    def refresh_proposal(self, proposal_id: str) -> dict[str, Any]:
+        return self._request("POST", f"/api/proposals/{proposal_id}/refresh", read_timeout=210)
+
+    def undo_schedule(self, expected_proposal_id: str | None = None) -> dict[str, Any]:
+        body = {"expected_proposal_id": expected_proposal_id} if expected_proposal_id else None
+        return self._request("POST", "/api/schedule/undo", json=body)
 
     # AI Chat
     def list_messages(self) -> dict[str, Any]:

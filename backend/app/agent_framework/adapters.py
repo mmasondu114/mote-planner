@@ -66,17 +66,76 @@ def _summary(key, request):
     return SUMMARIES[key][int(request.get("language") == "en")]
 
 
+def _chat_matches(tasks, content):
+    text = content.casefold()
+    ids = [t for t in tasks if re.search(r"(?<![a-z0-9_])" + re.escape(t.id.casefold()) + r"(?![a-z0-9_])", text)]
+    if ids:
+        return ids
+    # Match the named object, not a shorter title somewhere inside it or in a second clause.
+    named = re.search(r"(?:把|将)([^，。；,;]+?)(?:推到明天|挪到明天|推到后面|往后挪|改名为|重命名为)", text)
+    if not named:
+        named = re.fullmatch(r"(?:请帮我|请|帮我|please\s+)?(?:删除|删掉|移除|delete\b|remove\b)\s*"
+                             r"(?:(?:the\s+)?task\s+|任务)?(.+?)\s*[。.!！]?", text.strip())
+    if not named:
+        named = re.fullmatch(r"(?:please\s+)?(?:push|move|defer)\s+(.+?)\s+(?:to\s+)?(?:tomorrow|later)[.!]?",
+                             text.strip())
+    if named:
+        name = named[1].strip(" '\"「」")
+        return [t for t in tasks if t.title.casefold() == name]
+    return [t for t in tasks if t.title.casefold() in text]
+
+
 def _chat_target(tasks, content):
-    matches = [t for t in tasks if t.id.casefold() in content.casefold()
-               or t.title.casefold() in content.casefold()]
+    matches = _chat_matches(tasks, content)
     return matches[0] if len(matches) == 1 else None
+
+
+def chat_change_guard(tasks, content, en=False, operations=None):
+    """Never treat a missing named target as a global quick signal."""
+    moving = any(re.search(SIGNALS[k], content, re.I) for k in ("push_tomorrow", "push_later"))
+    deleting = re.match(r"^(?:请帮我|请|帮我|please\s+)?(?:删除|删掉|移除|delete\b|remove\b)", content.strip(), re.I)
+    renaming = re.search(r"改名为|重命名为|\brename\b", content, re.I)
+    targeted = moving or deleting or renaming
+    if chat_blocks_tasks(content) and (targeted or operations or re.search(
+            r"延后|推迟|改期|改到|删除|提前完成|重新安排|插单|晚了|累了|\b(?:move|delete|defer|delay)\b", content, re.I)):
+        return "No calendar changes made." if en else "日历未改动。"
+    if operations is not None and re.search(r"添加|新增|\badd\b", content, re.I) and (
+            targeted or re.search(r"改期|改到|修改|删除|重排|\b(?:reschedule|edit|delete)\b", content, re.I)):
+        existing = {t.id for t in tasks}
+        if not (any(op.op == "CREATE_TASK" for op in operations)
+                and any(op.task_id in existing for op in operations)):
+            return ("I couldn't prepare both changes. Nothing changed." if en else
+                    "没能同时完成新增和修改的预览，请补充任务名称和操作。日历未改动。")
+    if not targeted:
+        return None
+    matches = _chat_matches(tasks, content)
+    if not matches:
+        return ("Which task? Send its full name or ID. Nothing changed." if en else
+                "没找到明确的任务，请提供完整任务名或任务 ID。日历未改动。")
+    if len(matches) != 1:
+        choices = []
+        for t in matches[:5]:
+            slot = t.scheduled_start.strftime("%m-%d %H:%M") if t.scheduled_start else ("To-do" if en else "待办")
+            choices.append(f"{t.title} · {slot} · {t.id}")
+        return (("Multiple matches. Please select a task by ID." if en else "匹配到多项任务，请用任务 ID 选择一项。")
+                + "\n" + "\n".join(choices))
+    target = matches[0]
+    if target.locked:
+        return ("This task is locked. Unlock it first." if en else "该任务已锁定，请先解锁。日历未改动。")
+    if operations is not None:
+        existing = {t.id for t in tasks}
+        touched = {op.task_id for op in operations if op.task_id in existing}
+        if touched != {target.id}:
+            return ("I couldn't verify the requested changes. Nothing changed." if en else
+                    "无法核对要修改的任务，请分别说明操作。日历未改动。")
+    return None
 
 
 def explicit_delete(request, task, tasks):
     text = request.get("content", "")
     if request.get("kind") != "chat" or not task:
         return False
-    target = re.fullmatch(r"(?:please\s+)?(?:delete\b|remove\b|删除|删掉|移除)\s*"
+    target = re.fullmatch(r"(?:请帮我|请|帮我|please\s+)?(?:delete\b|remove\b|删除|删掉|移除)\s*"
                           r"(?:(?:the\s+)?task\s+|任务)?(.+?)\s*[。.!！]?", text.strip(), re.I)
     return bool(target and target[1].strip(" '\"「」").casefold() in (task.id.casefold(), task.title.casefold())
                 and _chat_target(tasks, text) == task)
@@ -173,7 +232,11 @@ def asks_for_new_plan(content: str) -> bool:
 
 
 def chat_blocks_tasks(content: str) -> bool:
-    """True when the user explicitly declines adding tasks or asks a read-only question."""
+    """True when the user declines changes or asks a read-only question."""
+    if re.search(r"(?:不要|不用|别|不需要|不想|先不|禁止).{0,50}?(?:推到|推迟|延后|挪到|往后|改期|改到|改名|删除|删掉|移除|取消|标记|完成|重排|插单|合并)"
+                 r"|\b(?:don't|do not|never|no need to)\s+(?:move|push|defer|delete|remove|rename|reschedule|complete)\b"
+                 r"|[?？]\s*$|^(?:能否|能不能|可不可以|是否|(?:could|can|would) (?:i|we|you)\b)", content.strip(), re.I):
+        return True
     if re.search(
         r"(?:不要|不用|别|不(?:需要|想))(?:帮我?|给我?)?(?:添?加|新建|新增|记[下到]?|写[入到]?|排[期入]?|安排|放进|列入|创建)"
         r"|仅供(?:参考|查看)|只(?:是|想)?(?:聊|问|看|参考)|先不(?:加|写|排|要)"
@@ -208,6 +271,22 @@ def reference_plan(context, request) -> AgentActionPlan:
     en = request.get("language") == "en"
     signal = request.get("signal")
     if kind == "chat":
+        clarification = chat_change_guard(tasks, content, en)
+        if clarification:
+            return _local_plan(clarification, [], en)
+        rename = re.fullmatch(r"(?:请|帮我)?(?:把|将)?(.+?)(?:改名为|重命名为)([^，,；;。]+)"
+                              r"(?:[，,；;]\s*(?:并|再|同时)?(?:添加|新增)(.+?))?[。]?", content.strip())
+        if rename:
+            target = _chat_target(tasks, rename[1])
+            if not target or target.locked:
+                return _local_plan("Check the task name or lock." if en else "请核对任务名和锁定状态。", [], en)
+            ops = [AgentOperation(op="UPDATE_TASK", task_id=target.id, title=rename[2].strip(),
+                                  reason="Requested rename.")]
+            if rename[3]:
+                drafts = parse_tasks(rename[3], request.get("language"), now, chat=True)
+                ops.extend(AgentOperation(op="CREATE_TASK", **d.model_dump(exclude={"confidence"}),
+                                          reason="Requested addition.") for d in drafts)
+            return _local_plan("Review changes." if en else "请核对变更。", ops, en)
         signal = next((s for s, pattern in SIGNALS.items() if re.search(pattern, content, re.I)), None)
         # If the user just casually says "好累啊 / tired" when there are no open tasks, chat empathetically instead of robotic replan!
         if signal == "low_energy" and not any(t.status in scheduler.OPEN for t in tasks):
@@ -215,6 +294,8 @@ def reference_plan(context, request) -> AgentActionPlan:
         if signal:
             delta = re.search(r"(\d+)\s*(?:min(?:ute)?s?|m\b|分钟)", content, re.I)
             target = _chat_target(tasks, content)
+            if signal in {"push_tomorrow", "push_later"} and not target:
+                return _local_plan("Select a task first." if en else "请先指定一项任务。", [], en)
             request = {**request, "signal": signal, "task_id": target.id if target else None}
             if delta:
                 request["minutes_delta"] = int(delta[1])
@@ -248,6 +329,12 @@ def reference_plan(context, request) -> AgentActionPlan:
 
     if signal:
         ops = scheduler.quick_operations(tasks, prefs, request, now)
+        if kind == "chat" and signal in {"push_tomorrow", "push_later"} and ops:
+            extra = re.search(r"(?:添加|新增)(.+?)(?:(?:[，,；;]|顺便|同时|并)(?:再)?(?:把|将)|$)", content)
+            if extra:
+                drafts = parse_tasks(extra[1], request.get("language"), now, chat=True)
+                ops.extend(AgentOperation(op="CREATE_TASK", **d.model_dump(exclude={"confidence"}),
+                                          reason="Requested addition.") for d in drafts)
         key = signal
     elif kind == "intake":
         drafts = [TaskDraft.model_validate(d) for d in request.get("drafts", [])]
@@ -449,7 +536,8 @@ def _build_local_cli_chat_prompt(context, request, feedback=None) -> str:
         "Include fixed_start with timezone-aware ISO 8601 only for explicit start times or ranges (from the latest message or confirmed in recent history), deadline for due dates. "
         "For edits use UPDATE_TASK, COMPLETE_TASK, DELETE_TASK or RESCHEDULE_TASK with existing task_id and reason. "
         "When merging split parts (e.g. '不要拆开'), update the main task with the combined estimated_minutes, delete the '(part N)' sibling, and keep the full duration intact unless asked to split. "
-        "When the user confirms a pending edit (e.g. '写入'), emit the operations directly using the confirmed date/time from recent history. "
+        "Only the preview card confirms existing edits. Never report that they were applied. "
+        "For a bare confirmation like '写入', direct the user to that card instead of regenerating operations. "
         "Do not add extra keys (such as locked) inside operations. "
         "Data:\n" + json.dumps(payload, ensure_ascii=False, default=str)
     )

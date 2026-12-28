@@ -17,7 +17,8 @@ from starlette.datastructures import UploadFile
 from . import db, intake, pet_engine, scheduler
 from . import schemas as s
 from .agent_framework.adapters import (
-    AgentError, _parse_local_cli_endpoint, chat_blocks_tasks, check_connection, reset_agy_session, warm_agy_session,
+    AgentError, _parse_local_cli_endpoint, chat_change_guard, chat_wants_tasks, check_connection,
+    reset_agy_session, warm_agy_session,
 )
 from .agent_framework.benchmark import run_benchmark
 from .agent_framework.enforcer import plan, suggested_starts
@@ -35,7 +36,13 @@ def visible_tasks(conn):
 def bootstrap(conn):
     return s.Bootstrap(tasks=visible_tasks(conn), preferences=db.preferences(conn),
                        pet=pet_engine.get_pet_state(conn), messages=db.messages(conn),
-                       agents=db.agents(conn), can_undo=db.can_undo(conn))
+                       agents=db.agents(conn), **db.undo_state(conn))
+
+
+def _existing_targets(proposal):
+    return {d.task_id for d in proposal.diffs if d.change_type != "added" and d.task_id != "preferences"} - {
+        op.task_id for op in proposal.operations if op.op == "CREATE_TASK"
+    }
 
 
 def _require_verified(agent):
@@ -201,7 +208,7 @@ def create_app(db_path=None, *, auth_token: str | None = None):
         with database.transaction(write=True) as conn:
             task = apply_task_patch(conn, db.get_task(conn, task_id), body.model_dump(exclude_unset=True))
             if include_state:
-                return s.TaskEditResponse(task=task, pet=pet_engine.get_pet_state(conn), can_undo=db.can_undo(conn))
+                return s.TaskEditResponse(task=task, pet=pet_engine.get_pet_state(conn), **db.undo_state(conn))
             return task
 
     @app.delete("/api/tasks/{task_id}")
@@ -346,24 +353,37 @@ def create_app(db_path=None, *, auth_token: str | None = None):
                 agent, key = db.agent_with_key(conn, "agent_builtin")
             return db.tasks(conn), db.preferences(conn), agent, key
 
-    async def conversation(context, request, content, mode, *, propose=True, attachment=None, outgoing=None):
+    async def conversation(context, request, content, mode, *, propose=True, attachment=None, outgoing=None,
+                           refresh=None):
         tasks, prefs, agent, key = context
         baseline = db.planning_signature(tasks, prefs)
         now = s.local_now()
         proposal = None
-        auto_add = False
         auto_apply = False
-        if propose:
+        chat = request["kind"] == "chat"
+        en = request.get("language") == "en"
+        guard = chat_change_guard(tasks, content, en) if chat else None
+        if chat and content.strip().casefold() in {"写入", "确认写入", "确认应用", "apply", "confirm"}:
+            summary = ("Use the confirmation button on the preview you want to apply." if en else
+                       "请在对应的预览卡片上确认，日历未改动。")
+        elif guard:
+            summary = guard
+        elif propose:
             summary, operations, report = await plan(agent, key, tasks, prefs, request, now=now)
+            if chat and not operations and any(v.severity == "blocked" for v in report.violations):
+                summary = ("I couldn't verify the change. Nothing was applied." if en else "无法核对这次变更，日历未改动。")
+            if chat and operations:
+                guard = chat_change_guard(tasks, content, en, operations)
+                if guard:
+                    summary, operations = guard, []
             if operations or request["kind"] == "quick":
                 operations = scheduler.ensure_operation_ids(operations)
                 creates = [op for op in operations if op.op == "CREATE_TASK"]
                 existing_ids = {task.id for task in tasks}
                 auto_add = bool(creates) and (request.get("from_chat") or (
-                    request["kind"] == "chat" and not chat_blocks_tasks(content))) and all(
+                    chat and chat_wants_tasks(content))) and all(
                     op.op in {"CREATE_TASK", "RESCHEDULE_TASK", "SPLIT_TASK", "FLAG_CONFLICT"}
                     and op.task_id not in existing_ids for op in operations)
-                auto_apply = auto_add or (request["kind"] == "chat" and bool(operations))
                 if auto_add:
                     # Refit just the additions. Already scheduled items stay put, including flexible ones.
                     occupied = [task.model_copy(update={"locked": True}) for task in tasks]
@@ -377,6 +397,11 @@ def create_app(db_path=None, *, auth_token: str | None = None):
                                                            order=[op.task_id for op in creates],
                                                            split_blocks=want_split)
                     diffs = scheduler.batch_diffs(operations, None, prefs, now, request.get("language"), tasks)
+                    # Check the refitted result too. Secondary scheduling operations on new IDs are fine.
+                    projected, projected_prefs = scheduler.project_operations(tasks, prefs, operations, now)
+                    after = {t.id: t for t in projected}
+                    auto_apply = (not refresh and projected_prefs == prefs and
+                                  all(after.get(t.id) == t for t in tasks))
                     pending = sum(d.risk_flag == "conflict" for d in diffs)
                     if request.get("language") == "en":
                         summary = f"Added {len(creates)} to your to-do list. " + (
@@ -386,8 +411,20 @@ def create_app(db_path=None, *, auth_token: str | None = None):
                             f"还有 {pending} 项待安排。" if pending else "已排入日历。")
                 else:
                     diffs = scheduler.compute_proposal_diffs(tasks, prefs, operations, now)
-                proposal = s.ScheduleProposal(summary=summary, operations=operations, compliance=report,
-                                              diffs=diffs, created_at=now)
+                if chat and not diffs:
+                    summary = "No changes needed." if en else "任务没有变化，日历未改动。"
+                else:
+                    if not auto_apply and (chat or request["kind"] == "quick"):
+                        removed = sum(d.change_type == "deleted" for d in diffs)
+                        if removed:
+                            summary = (f"Review {len(diffs)} changes including {removed} to delete." if en else
+                                       f"请核对 {len(diffs)} 项变更，其中将删除 {removed} 项。")
+                        else:
+                            summary = (f"Review {len(diffs)} proposed changes." if en else
+                                       f"请核对以下 {len(diffs)} 项变更。")
+                    proposal = s.ScheduleProposal(summary=summary, operations=operations, compliance=report,
+                                                  diffs=diffs, created_at=now,
+                                                  refreshable=not auto_apply and request["kind"] in {"chat", "quick"})
         elif request.get("language") == "en":
             summary = f"Found {len(request['drafts'])} tasks to review."
         else:
@@ -396,6 +433,15 @@ def create_app(db_path=None, *, auth_token: str | None = None):
         with database.transaction(write=True) as conn:
             if proposal and db.planning_signature(db.tasks(conn), db.preferences(conn)) != baseline:
                 raise db.StateChanged("Tasks or scheduling preferences changed. Please request a new plan.")
+            if refresh:
+                original_id, original_user = refresh
+                old = db.get_proposal(conn, original_id)
+                if old.status != "pending" or not proposal or not proposal.diffs:
+                    raise db.StateChanged("This preview is no longer applicable. Send a new request.")
+                db.preview_request(conn, original_id)  # Reject if chat was cleared while the provider ran.
+                if _existing_targets(old) != _existing_targets(proposal):
+                    raise db.StateChanged("The requested tasks have changed. Select them again.")
+                db.put_proposal(conn, old.model_copy(update={"status": "dismissed", "replaced_by": proposal.id}))
             if proposal:
                 db.put_proposal(conn, proposal, baseline, mode)
                 if auto_apply:
@@ -407,7 +453,12 @@ def create_app(db_path=None, *, auth_token: str | None = None):
                                    pet_mood=pet.mood,
                                    agent_name=agent.name if propose else None,
                                    model_name=agent.model_name if propose else None)
-            db.finish_chat(conn, outgoing, user)
+            if refresh:
+                user = original_user
+            else:
+                db.finish_chat(conn, outgoing, user)
+            if proposal and proposal.refreshable:
+                db.save_preview_request(conn, proposal.id, user, request, agent.id)
             db.put_message(conn, answer)
             return s.ChatResponse(user_message=user, assistant_message=answer, proposal=proposal, pet=pet)
 
@@ -503,11 +554,30 @@ def create_app(db_path=None, *, auth_token: str | None = None):
         return s.QuickResponse(user_message=result.user_message, assistant_message=result.assistant_message,
                                proposal=result.proposal, pet=result.pet)
 
+    @app.post("/api/proposals/{proposal_id}/refresh")
+    async def refresh_proposal(proposal_id: str) -> s.ProposalResponse:
+        # Replay the original typed/quick request with a fresh baseline. Never auto-apply a refresh.
+        with database.transaction() as conn:
+            old = db.get_proposal(conn, proposal_id)
+            if old.status != "pending" or not old.refreshable:
+                raise db.StateChanged("Only chat or quick previews can be refreshed here.")
+            user, request = db.preview_request(conn, proposal_id)
+            if request["kind"] == "quick":
+                payload = s.QuickRequest.model_validate({k: v for k, v in request.items() if k != "kind"})
+                request = {"kind": "quick", **payload.model_dump(exclude_none=True)}
+        context = read_planner_context(request.get("agent_id"))
+        if not _existing_targets(old).issubset({t.id for t in context[0]}):
+            raise db.StateChanged("The original task is gone. Select a task again.")
+        result = await conversation(context, request, user.content, user.input_mode, refresh=(proposal_id, user))
+        return s.ProposalResponse(proposal=result.proposal)
+
     @app.post("/api/proposals/{proposal_id}/apply")
     def apply(proposal_id: str) -> s.ApplyResponse:
         with database.transaction(write=True) as conn:
             proposal = db.get_proposal(conn, proposal_id)
             if proposal.status == "pending":
+                if not proposal.diffs and not proposal.onboarding:
+                    raise db.StateChanged("Nothing to apply.")
                 row = conn.execute("SELECT baseline, source FROM proposals WHERE id=?", (proposal_id,)).fetchone()
                 if row["baseline"] != db.planning_signature(db.tasks(conn), db.preferences(conn)):
                     raise db.StateChanged("This proposal is stale. Request a new preview before applying.")
@@ -515,7 +585,7 @@ def create_app(db_path=None, *, auth_token: str | None = None):
             elif proposal.status != "applied":
                 raise db.StateChanged(f"The proposal is {proposal.status}.")
             return s.ApplyResponse(proposal=proposal, tasks=visible_tasks(conn), pet=pet_engine.get_pet_state(conn),
-                                   can_undo=db.can_undo(conn))
+                                   **db.undo_state(conn))
 
     @app.post("/api/proposals/{proposal_id}/dismiss")
     def dismiss(proposal_id: str) -> s.ProposalResponse:
@@ -557,11 +627,11 @@ def create_app(db_path=None, *, auth_token: str | None = None):
                 first_task_id=first.task_id if first else None)
 
     @app.post("/api/schedule/undo")
-    def undo() -> s.UndoResponse:
+    def undo(body: s.UndoRequest | None = None) -> s.UndoResponse:
         with database.transaction(write=True) as conn:
-            undone = scheduler.undo_last_snapshot(conn)
+            undone = scheduler.undo_last_snapshot(conn, body.expected_proposal_id if body else None)
             return s.UndoResponse(undone=undone, tasks=visible_tasks(conn), pet=pet_engine.get_pet_state(conn),
-                                  can_undo=db.can_undo(conn))
+                                  **db.undo_state(conn))
 
     @app.get("/api/pet/state")
     def pet_state() -> s.PetState:

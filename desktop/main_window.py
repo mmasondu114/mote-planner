@@ -74,7 +74,7 @@ _NAV_T: dict[str, tuple[str, str]] = {
     "clear_chat_detail": ("将删除全部对话记录。日历任务会保留。", "Delete all conversation history? Your calendar tasks will be kept."),
     "cancel": ("取消", "Cancel"),
     "lang_btn": ("EN", "中文"),
-    "toast_applied": ("已应用排期提案，随时可点击顶部「撤销」回退。", "Proposal applied. Use Undo anytime to revert."),
+    "toast_applied": ("已应用变更，可撤销最近一批。", "Changes applied. You can undo the latest batch."),
     "toast_dismissed": ("已忽略该提案。", "Proposal dismissed."),
     "toast_no_undo": ("没有可撤销的排期调整。", "No schedule changes left to undo."),
     "toast_undone": ("已撤销上一次排期调整，任务已恢复。", "Reverted last schedule change."),
@@ -263,7 +263,7 @@ class MoteMainWindow(QMainWindow):
 
         self._undo_btn = make_button("", "GhostButton", icon="chevron_left", icon_color=COLORS["muted"], icon_size=14)
         self._undo_btn.setEnabled(False)
-        self._undo_btn.clicked.connect(self._on_undo)
+        self._undo_btn.clicked.connect(lambda: self._on_undo())
 
         self._demo_btn = make_button("", "GhostButton")
         self._demo_menu = QMenu(self)
@@ -377,6 +377,8 @@ class MoteMainWindow(QMainWindow):
         self.chat_page.image_attached.connect(self._on_chat_image)
         self.chat_page.quick_signal_clicked.connect(self._on_quick_signal)
         self.chat_page.proposal_apply_clicked.connect(self._on_proposal_apply)
+        self.chat_page.proposal_undo_clicked.connect(self._on_undo)
+        self.chat_page.proposal_refresh_clicked.connect(self._on_proposal_refresh)
         self.chat_page.proposal_dismiss_clicked.connect(self._on_proposal_dismiss)
         self.chat_page.proposal_replan_clicked.connect(self._on_proposal_replan)
         self.chat_page.open_agents_requested.connect(self.open_agent_hub)
@@ -618,6 +620,7 @@ class MoteMainWindow(QMainWindow):
         self._messages = list(messages.values())
         self._agents = list(data.get("agents") or [])
         self._can_undo = bool(data.get("can_undo", False))
+        self.chat_page.set_undo_target(data.get("undoable_proposal_id"))
 
         self._apply_ui_mode(self._preferences.get("ui_mode"))
         self._sync_persona_from_agent()
@@ -830,9 +833,10 @@ class MoteMainWindow(QMainWindow):
                     self._tasks[index] = task
                     self.task_page.update_task(task)
                     if old["updated_at"] != task["updated_at"]:
-                        self._mark_batch_previews_stale()
+                        self._mark_previews_stale()
                     break
             self._can_undo = result["can_undo"]
+            self.chat_page.set_undo_target(result.get("undoable_proposal_id"))
             self._undo_btn.setEnabled(self._can_undo and not self._busy_requests)
             self._sync_pet(result["pet"])
             self.show_toast(_tr("toast_task_updated", self._lang))
@@ -879,38 +883,35 @@ class MoteMainWindow(QMainWindow):
         self._run_api(_run, _done)
 
     def _on_task_push_tomorrow(self, task_id: str) -> None:
-        """Per-task '推到明天': proposes & applies atomically with 1-click Undo enabled."""
-        def _run() -> dict[str, Any]:
-            res = self.api.quick_replan("push_tomorrow", extra={"task_id": task_id}, language=self._lang)
-            prop = res.get("proposal")
-            if isinstance(prop, dict) and prop.get("id") and prop.get("status") == "pending":
-                self.api.apply_proposal(prop["id"])
-            return self.api.bootstrap()
-
-        def _done(boot: dict[str, Any]) -> None:
-            self._apply_bootstrap_payload(boot)
-            self.show_toast(_tr("toast_pushed_tomorrow", self._lang))
-
-        self._run_api(_run, _done, thinking_pet=True)
+        self._move_task(task_id, "push_tomorrow", "toast_pushed_tomorrow")
 
     def _on_task_push_later(self, task_id: str) -> None:
-        """Per-task '推到后面': pushes task to a later open slot with 1-click Undo enabled."""
-        def _run() -> dict[str, Any]:
-            res = self.api.quick_replan(
-                "push_later",
-                extra={"task_id": task_id, "minutes_delta": 60},
-                language=self._lang,
-            )
-            prop = res.get("proposal")
-            if isinstance(prop, dict) and prop.get("id") and prop.get("status") == "pending":
+        self._move_task(task_id, "push_later", "toast_pushed_later")
+
+    def _move_task(self, task_id: str, signal: str, toast: str) -> None:
+        """A direct calendar action may move just the selected task to a valid slot."""
+        extra = {"task_id": task_id}
+        if signal == "push_later":
+            extra["minutes_delta"] = 60
+
+        def _run():
+            prop = self.api.quick_replan(signal, extra=extra, language=self._lang)["proposal"]
+            ops = prop["operations"]
+            safe = (prop["status"] == "pending" and len(ops) == 1 and ops[0]["op"] == "RESCHEDULE_TASK"
+                    and ops[0]["task_id"] == task_id and bool(ops[0].get("scheduled_start"))
+                    and len(prop["diffs"]) == 1 and prop["diffs"][0]["risk_flag"] == "none")
+            if safe:
                 self.api.apply_proposal(prop["id"])
-            return self.api.bootstrap()
+            return self.api.bootstrap(), safe
 
-        def _done(boot: dict[str, Any]) -> None:
+        def _done(result):
+            boot, applied = result
             self._apply_bootstrap_payload(boot)
-            self.show_toast(_tr("toast_pushed_later", self._lang))
+            if not applied:
+                self.switch_page(1)
+            self.show_toast(_tr(toast if applied else "toast_replan_ready", self._lang))
 
-        self._run_api(_run, _done, thinking_pet=True)
+        self._run_api(_run, _done, on_error=self._on_proposal_error, thinking_pet=True)
 
     def _on_task_lock_toggle(self, task_id: str) -> None:
         self._run_api(lambda: self.api.toggle_lock(task_id), lambda _: self._refresh_all_state())
@@ -996,11 +997,10 @@ class MoteMainWindow(QMainWindow):
             thinking_pet=True,
         )
 
-    def _mark_batch_previews_stale(self) -> None:
+    def _mark_previews_stale(self) -> None:
         for message in self._messages:
             proposal = message.get("proposal")
-            if (proposal and proposal["status"] == "pending" and not proposal.get("stale")
-                    and proposal.get("compliance") is None):
+            if proposal and proposal["status"] == "pending" and not proposal.get("stale"):
                 proposal["stale"] = True
                 self.chat_page.update_proposal(proposal)
 
@@ -1037,10 +1037,18 @@ class MoteMainWindow(QMainWindow):
 
         self._run_api(refresh, self._apply_bootstrap_payload, on_error=failed)
 
+    def _on_proposal_refresh(self, proposal_id: str) -> None:
+        def _refresh():
+            self.api.refresh_proposal(proposal_id)
+            return self.api.bootstrap()
+
+        self._run_api(_refresh, self._apply_bootstrap_payload, on_error=self._on_proposal_error, thinking_pet=True)
+
     def _on_proposal_apply(self, proposal_id: str) -> None:
         def _done(res: dict[str, Any]) -> None:
             self._tasks = list(res.get("tasks") or [])
             self._can_undo = bool(res.get("can_undo", False))
+            self.chat_page.set_undo_target(res.get("undoable_proposal_id"))
             self._undo_btn.setEnabled(self._can_undo and not self._busy_requests)
             updated_prop = res.get("proposal")
             if updated_prop:
@@ -1077,13 +1085,14 @@ class MoteMainWindow(QMainWindow):
             return
         self._on_undo()
 
-    def _on_undo(self) -> None:
+    def _on_undo(self, proposal_id: str | None = None) -> None:
         if not self._can_undo or self._busy_requests:
             return
 
         def _done(res: dict[str, Any]) -> None:
             self._tasks = list(res.get("tasks") or [])
             self._can_undo = bool(res.get("can_undo", False))
+            self.chat_page.set_undo_target(res.get("undoable_proposal_id"))
             self._undo_btn.setEnabled(self._can_undo and not self._busy_requests)
             self.task_page.set_tasks(self._tasks)
             if res.get("pet"):
@@ -1091,7 +1100,7 @@ class MoteMainWindow(QMainWindow):
             self.show_toast(_tr("toast_undone" if res["undone"] else "toast_no_undo", self._lang))
             self._refresh_all_state()
 
-        self._run_api(self.api.undo_schedule, _done)
+        self._run_api(lambda: self.api.undo_schedule(proposal_id), _done, on_error=self._on_proposal_error)
 
     # ------------------------------------------------------------------ Page 2: Multimodal AI Chat
     def _open_chat_task(self, task_id: str) -> None:
