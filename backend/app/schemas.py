@@ -232,7 +232,8 @@ class AgentOperation(Model):
 class ProposalDiffItem(Model):
     task_id: str
     title: str
-    change_type: Literal["added", "rescheduled", "updated", "completed", "split", "conflict_flagged"]
+    before_title: str | None = None
+    change_type: Literal["added", "rescheduled", "updated", "deleted", "completed", "split", "conflict_flagged"]
     before_summary: str
     after_summary: str
     risk_flag: RiskFlag = "none"
@@ -269,6 +270,7 @@ class ScheduleProposal(Model):
     batch_start: Timestamp | None = None
     replaced_by: str | None = None
     stale: bool = False
+    refreshable: bool = False
     created_at: Timestamp = Field(default_factory=local_now)
 
 
@@ -405,6 +407,7 @@ class Bootstrap(PetPreferences, TaskList):
     messages: list[ChatMessage]
     agents: list[AgentConfig]
     can_undo: bool
+    undoable_proposal_id: str | None = None
 
 
 class AutoScheduleResponse(Model):
@@ -444,11 +447,17 @@ class ProposalResponse(Model):
 class ApplyResponse(TaskList, ProposalResponse):
     pet: PetState
     can_undo: bool
+    undoable_proposal_id: str | None = None
+
+
+class UndoRequest(Model):
+    expected_proposal_id: Nonblank | None = None
 
 
 class UndoResponse(TaskList):
     pet: PetState
     can_undo: bool
+    undoable_proposal_id: str | None = None
     undone: bool
 
 
@@ -462,6 +471,7 @@ class CompleteResponse(TaskResponse):
 
 class TaskEditResponse(CompleteResponse):
     can_undo: bool
+    undoable_proposal_id: str | None = None
 
 
 class DeletedResponse(Model):

@@ -167,8 +167,8 @@ _T: dict[str, tuple[str, str]] = {
     "act_surprised": ("惊慌", "Shock"),
     # Per-task inline buttons
     "btn_early": ("提前完成", "Done Early"),
-    "btn_tomorrow": ("推到明天", "Tomorrow"),
-    "btn_later": ("推到后面", "Later"),
+    "btn_tomorrow": ("直接顺延一天", "Move a day"),
+    "btn_later": ("直接往后推", "Move later"),
     "locked_badge": ("已锁定", "Locked"),
     "del_title": ("删除任务", "Delete Task"),
     "del_msg": ("确定要删除「{title}」吗？", "Delete “{title}”?"),
@@ -1063,8 +1063,11 @@ class TaskCardWidget(QFrame):
         box = QMessageBox(self)
         box.setWindowTitle(_t("del_title", self._lang))
         box.setText(_t("del_msg", self._lang, title=self._task.get("title", "")))
+        box.setInformativeText("This clears scheduling undo history. You cannot undo this deletion."
+                               if self._lang == "en" else "手动删除会清空排期撤销记录，删除后无法撤销。")
         ok = box.addButton(_t("delete", self._lang), QMessageBox.ButtonRole.DestructiveRole)
-        box.addButton(_t("cancel", self._lang), QMessageBox.ButtonRole.RejectRole)
+        cancel = box.addButton(_t("cancel", self._lang), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
         box.exec()
         if box.clickedButton() is ok:
             self.delete_clicked.emit(self.task_id())

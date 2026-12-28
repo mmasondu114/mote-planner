@@ -24,6 +24,11 @@ CREATE TABLE IF NOT EXISTS proposals (
 CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY, data TEXT NOT NULL, proposal_id TEXT REFERENCES proposals(id)
 );
+CREATE TABLE IF NOT EXISTS preview_requests (
+    proposal_id TEXT PRIMARY KEY REFERENCES proposals(id) ON DELETE CASCADE,
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    options TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS chat_outbox (
     message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
     attempt TEXT NOT NULL, error TEXT
@@ -268,7 +273,7 @@ def messages(conn, limit=None):
             message.reply_error = error or ""
         if proposal_json:
             proposal = ScheduleProposal.model_validate_json(proposal_json)
-            if proposal.status == "pending" and proposal.compliance is None:
+            if proposal.status == "pending":
                 if signature is None:
                     signature = planning_signature(tasks(conn), preferences(conn))
                 proposal.stale = baseline != signature
@@ -277,8 +282,43 @@ def messages(conn, limit=None):
     return history
 
 
+def undo_target(conn):
+    row = conn.execute("SELECT proposal_id FROM snapshots ORDER BY id DESC LIMIT 1").fetchone()
+    return row[0] if row else None
+
+
+def undo_state(conn):
+    latest = undo_target(conn)
+    return {"can_undo": latest is not None, "undoable_proposal_id": latest}
+
+
 def can_undo(conn):
-    return bool(conn.execute("SELECT 1 FROM snapshots LIMIT 1").fetchone())
+    return undo_target(conn) is not None
+
+
+def save_preview_request(conn, proposal_id, user, request, agent_id):
+    # Reference the original message. Never copy the prompt, history or provider credentials.
+    options = {k: v for k, v in request.items() if k not in {"history", "content", "note"}}
+    options["agent_id"] = agent_id
+    if request["kind"] == "quick" and request.get("note"):
+        options["has_note"] = True
+    conn.execute("INSERT INTO preview_requests VALUES (?,?,?)",
+                 (proposal_id, user.id, json.dumps(options, default=str)))
+
+
+def preview_request(conn, proposal_id):
+    row = conn.execute("""SELECT m.data, r.options FROM preview_requests r
+                          JOIN messages m ON m.id=r.message_id WHERE r.proposal_id=?""",
+                       (proposal_id,)).fetchone()
+    if not row:
+        raise StateChanged("Original request unavailable. Send a new request.")
+    user = ChatMessage.model_validate_json(row[0])
+    options = json.loads(row[1])
+    if options["kind"] == "chat":
+        options["content"] = user.content
+    elif options.pop("has_note", False):
+        options["note"] = user.content
+    return user, options
 
 
 def seed(conn, mode):

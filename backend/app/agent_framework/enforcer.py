@@ -110,10 +110,22 @@ class ConstraintEnforcer:
         match = re.search(r" \(part \d+\)$", task.title)
         if not match:
             return False
+        content = self.request.get("content", "").strip()
+        if content in {"写入", "确认", "确认写入"}:
+            content = next((msg["content"] for msg in reversed(self.request.get("history", []))
+                            if msg.get("role") == "user"), "")
+        if not re.search(r"合并|不要拆开|不要拆分|\bmerge\b|\bcombine\b", content, re.I):
+            return False
         base = task.title[:match.start()]
-        deleted = {op.task_id for op in proposed if op.op == "DELETE_TASK"}
-        return any(t.id not in deleted and (t.title == base or t.title.startswith(base + " (part "))
-                   for t in self.context.tasks)
+        group = {t.id: t for t in self.context.tasks
+                 if t.title == base or re.fullmatch(re.escape(base) + r" \(part \d+\)", t.title)}
+        deleted = {op.task_id for op in proposed if op.op == "DELETE_TASK" and op.task_id in group}
+        remaining = group.keys() - deleted
+        if len(remaining) != 1 or any(t.locked for t in group.values()):
+            return False
+        survivor, = remaining
+        updates = [op for op in proposed if op.task_id == survivor and op.op == "UPDATE_TASK"]
+        return len(updates) == 1 and updates[0].estimated_minutes == sum(t.estimated_minutes for t in group.values())
 
     def record(self, rule, severity, problem, resolution):
         entry = ComplianceViolation(rule_id=rule, severity=severity, message=problem, resolution=resolution)
@@ -125,6 +137,16 @@ class ConstraintEnforcer:
         ops = []
         reroute_locked = False
         proposed = scheduler.ensure_operation_ids(candidate.operations)
+        if self.request["kind"] == "chat":
+            # A blocked deletion must not leave behind the other half of a merge or mixed command.
+            by_id = {t.id: t for t in tasks}
+            for op in proposed:
+                if op.op != "DELETE_TASK":
+                    continue
+                task = by_id.get(op.task_id)
+                if not (explicit_delete(self.request, task, tasks) or self._is_merge_part_delete(task, proposed)):
+                    self.record("NON_DESTRUCTIVE_GUARD", "blocked", "Unrequested deletion.", "Kept the whole plan unchanged.")
+                    return [], tasks, prefs
         fixed = {op.task_id for op in proposed if op.fixed_start}
         if fixed:
             if self.strict:
@@ -145,9 +167,8 @@ class ConstraintEnforcer:
         for op in proposed:
             task = next((t for t in tasks if t.id == op.task_id), None)
             if self.strict:
-                destructive = (op.op == "DELETE_TASK"
-                               and not explicit_delete(self.request, task, self.context.tasks)
-                               and not self._is_merge_part_delete(task, proposed))
+                # Chat deletion was checked against the entire original batch before projecting it.
+                destructive = op.op == "DELETE_TASK" and self.request["kind"] != "chat"
                 explicit_refix = (self.request["kind"] == "chat" and bool(op.fixed_start)
                                   and op.op in {"UPDATE_TASK", "RESCHEDULE_TASK"})
                 locked = (task and (task.locked or task.id in fixed_seen) and not explicit_refix and op.op in
@@ -357,13 +378,8 @@ class ConstraintEnforcer:
                 summary = candidate.assistant_message
                 if self.strict and any(v.rule_id != "SCHEMA_REPAIR" for v in self.violations[prior_violations:]) and operations:
                     # The original prose may claim that a now-blocked action was performed.
-                    if self.request["kind"] == "chat":
-                        summary = ("Updated the calendar with the corrected plan (undoable)."
-                                   if self.request.get("language") == "en"
-                                   else "已按校正后的计划更新日历（可撤销）。")
-                    else:
-                        summary = ("Review the corrected schedule proposal." if self.request.get("language") == "en"
-                                   else "请确认已校正的计划草案。")
+                    summary = ("Review the corrected schedule proposal." if self.request.get("language") == "en"
+                               else "请确认已校正的计划草案。")
                 accepted = True
                 break
             except (AgentError, ValueError, RecursionError, OverflowError) as exc:

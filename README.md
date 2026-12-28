@@ -21,7 +21,7 @@ Mote Planner is an interactive scheduling and deadline-management desktop applic
   - **Right Rail 2**: User-customizable front-layer **ZipZipPipe AI-chan** quick-switch wall (pick which characters appear in Settings), **Upcoming DDL Radar**, and active Agent quick-switcher.
   - **4 Workspace Layout Presets**: Switch freely in Settings between **`经典四栏` (`balanced`)**, **`三栏精简` (`compact`)**, **`AI 娘在左侧` (`companion_left`)**, and **`顶栏周历宽屏` (`focus_wide`)**.
   - **Full Tactile Motion & Selectable Click Particles**: 60fps hover-lift + click squish-rebound (`HoverPressMotion`), **6 click particle styles × 3 intensity levels (`少 / 中 / 多`)** in Settings with instant live preview, and directional slide/fade transitions across every view switch.
-- **Page 2 — AI Chat (`AI 对话`)**: Multimodal composer (Text + Voice + Image/Clipboard Paste/Drag-Drop), dynamic `{品牌} 助手` persona synced with the connected Agent, immediate outgoing messages and a reply indicator. New chat plans go to the calendar and to-do list together. Edits to existing tasks remain reviewable.
+- **Page 2 — AI Chat (`AI 对话`)**: Multimodal composer (Text + Voice + Image/Clipboard Paste/Drag-Drop), dynamic `{品牌} 助手` persona synced with the connected Agent, immediate outgoing messages and a reply indicator. Explicit new tasks go straight to the to-do list without moving existing appointments. A chat change to an existing task, including deletion, requires review of the entire batch. Undo the most recent change from its card or the toolbar.
 - **Unified Normal Task Creation (`新建任务`)**: Merges **Single Task** and **Quick-Add (`文字 / 语音 / 拍照速建`)** inside the same regular task dialog — zero redundant top-bar wizards.
 - **Agent Hub** shows detected tools and verified connections. ChatGPT and Codex share one entry. A successful CLI, API or MACP webhook probe unlocks the matching avatar. Desktop-only apps have an Open action.
 - **Auxiliary Modals**:
@@ -72,11 +72,13 @@ flowchart LR
 - **新建任务**默认不指定时段。填好名称、截止时间和所需精力后点“加入待办”。耗时默认 45 分钟，可在“更多选项”里调整。未排期的待办显示在截止日的“待定时间”下，没有截止时间的显示在今天。
 - **AI 排期**会在主日历上为所有未锁定、未指定时间的待办寻找空档，保留已有日程。接入了模型时，应用会请求它建议开始时间，再按截止时间、精力、专注时段和休息间隔校验。没有接入模型或建议不可用时，应用会提示使用本地排期。结果直接写入日历，点“撤销”可恢复。
 - **手动编辑**只提交用户改过的字段。后端重新计算受影响的时间与风险。手动修改会清除旧排期快照，防止撤销旧提案时覆盖新编辑。
-- **Agent 排期**先基于当前任务和偏好生成提案。应用时后端再次核对状态，在同一笔 SQLite 事务里保存快照、写入任务并标记提案已应用。同一提案重复应用只生效一次。任务卡上的快捷顺延可以自动应用提案。
+- **Agent 排期**先基于当前任务和偏好生成提案。应用时后端再次核对状态，在同一笔 SQLite 事务里保存快照、写入任务并标记提案已应用。同一提案重复应用只生效一次。日历任务卡上的直接顺延只在单项改期且没有风险时自动应用。遇到冲突会切到聊天预览。聊天栏里的快捷按钮仍先预览。
 - **Agent 接入**时，中心只列出本机识别的工具和验证通过的连接。ChatGPT 与 Codex 共用一个入口。仅检测到桌面应用时可以直接打开，CLI、环境变量里的 API Key 和手动填写的 API 或 MACP Webhook 会先发送测试请求。接入成功后解锁对应形象。旧版未验证的配置需在本机发现页重新接入。
 - **选择轻量模型**可以在 Agent 中心首次接入时选，也可以在聊天页右上角切换。闪电图标标记 Sol、Flash、Mini 和低推理档。Codex 从本机 `models_cache.json` 读取可见型号，Sol 在本应用内使用低推理档。已有默认模型保持不变。
 - **Gemini** 合并 `agy models` 和 `gemini --list-models` 返回的选项，列表缓存 5 分钟。下拉框注明调用来源，两套 CLI 需要分别登录。切换时先验证所选模型，失败会保留原来的模型和调用来源。
-- **聊天计划**由接入的模型输出任务，MACP 校验后由本地排程器安排时段。新增待办、聊天记录和撤销快照一起保存。遇到时间冲突时保留待办，已有日程保持原位。点“查看日历”可跳到第一个已安排的时段。修改或删除已有任务仍需确认。未接入时，内置规则支持明确的新增指令，例如“添加明天上午九点到十点开会”。
+- **聊天新增**支持文字和语音转写。明确新增且不影响已有任务时直接写入，例如“添加明天上午九点到十点开会”。新时段被占用时保留待办，不挪动已有日程。
+- **修改与删除**先核对任务和变更。只要涉及已有任务，整条消息一起预览，包括同时新增的项目。点“应用方案”或“确认删除”才生效。选择“暂不需要”不写任务或快照。目标不清时请按提示补充任务名或 ID。日历变化后，点“重新预览”并再次确认。
+- **撤销**可通过顶部按钮逐批回退，也可以在最近一批结果卡上点“撤销本次”。手动新增、删除或实际修改任务会清空原有的排期快照。日历垃圾桶属于手动删除，确认后不能用排期撤销恢复。参见[聊天确认与撤销流程图](docs/chat-review-flow.svg)。
 - **批量速建与首次引导**共用本地排期预览。已有日程和指定的固定时段优先保留。其余任务从所选开始时间之后找空档，优先排 P0，优先级相同的按录入顺序排。当天排满后按专注偏好继续跨日安排。引导中的节奏设置随任务一起提交，撤销时保留之后另行修改的设置。
 - **连接测试**只发送固定的测试文本，不携带任务和聊天历史。切换模型或密钥时先验证再保存。本地 CLI 用于聊天和生成计划，快捷信号与批量预览由本地排程器处理。
 - **单项编辑**由同一笔请求返回任务、伙伴状态与撤销状态。普通改名只替换该任务卡并更新截止日期列表。改变日期或排序时会重排相应视图，聊天草稿和聊天历史无需重新加载。

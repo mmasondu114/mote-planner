@@ -41,7 +41,7 @@ def seeded_week(client):
 def test_bootstrap_seed_and_reset(client):
     assert client.get("/api/health").json() == {"status": "ok", "version": "1.0.0", "protocol": "MACP/1.0"}
     data = state(client)
-    assert set(data) == {"tasks", "preferences", "pet", "messages", "agents", "can_undo"}
+    assert set(data) == {"tasks", "preferences", "pet", "messages", "agents", "can_undo", "undoable_proposal_id"}
     # Default boot starts clean with zero example tasks.
     assert data["tasks"] == [] and not data["preferences"]["onboarding_completed"]
     assert data["preferences"]["week_start"] == "sunday"
@@ -936,7 +936,7 @@ def test_auth_token_trust_boundaries_half_interval_and_custom_avatar(tmp_path, m
         assert prefs["active_agent_id"] == ok_agent["id"] and prefs["avatar_id"] == "custom" and prefs["custom_avatar_path"] == "C:/my.png"
 
 
-def test_chat_auto_add_keeps_existing_edits_and_casual_survives_409(client, monkeypatch):
+def test_chat_reviews_mixed_edits_and_casual_survives_409(client, monkeypatch):
     from backend.app import db, schemas
 
     rep = schemas.ComplianceReport(agent_id="a", agent_name="a", raw_valid_json=True, repair_attempts=0, fallback_used=False, score=100, latency_ms=1)
@@ -951,7 +951,12 @@ def test_chat_auto_add_keeps_existing_edits_and_casual_survives_409(client, monk
     with monkeypatch.context() as mp:
         mp.setattr("backend.app.main.plan", mixed_plan)
         resp = post(client, "chat/send", {"content": "添加一个New任务顺便把Old往后挪"})
-        assert resp["proposal"]["status"] == "applied" and len(resp["proposal"]["operations"]) == 2
+        assert resp["proposal"]["status"] == "pending" and len(resp["proposal"]["operations"]) == 2
+        preview = state(client)
+        assert preview["tasks"] == [old] and not preview["can_undo"]
+        after = post(client, "proposals/" + resp["proposal"]["id"] + "/apply")
+        assert after["undoable_proposal_id"] == resp["proposal"]["id"]
+        assert {t["title"] for t in after["tasks"]} == {"Old", "New"}
         assert stamp(next(t for t in state(client)["tasks"] if t["id"] == old["id"])["scheduled_start"]) == stamp("2026-12-21T18:00:00+08:00")
         assert resp["assistant_message"]["model_name"] == "mote-deterministic-v1"
         assert state(client)["messages"][-1]["model_name"] == "mote-deterministic-v1"
@@ -959,7 +964,7 @@ def test_chat_auto_add_keeps_existing_edits_and_casual_survives_409(client, monk
             raw_doc = conn.execute("SELECT data FROM messages WHERE id=?", (resp["assistant_message"]["id"],)).fetchone()[0]
             assert "model_name" not in raw_doc and "agent_name" not in raw_doc
         post(client, "schedule/undo")
-        assert next(t for t in state(client)["tasks"] if t["id"] == old["id"])["scheduled_start"] == old["scheduled_start"]
+        assert state(client)["tasks"] == [old] and not state(client)["can_undo"]
 
     # Default chat scheduling keeps a 60m task intact (no auto-split), honors '明天' + '下午', and leaves existing unlocked tasks put.
     fresh(client)
