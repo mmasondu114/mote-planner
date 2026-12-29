@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QByteArray, QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
 from .theme import COLORS, asset_root
 
 _RENDERER_CACHE: dict[str, QSvgRenderer] = {}
 _PIXMAP_CACHE: dict[tuple, QPixmap] = {}
-_MOTE_PNG_CACHE: QPixmap | None = None
 
 # Subtle brand metadata for standard-mode badges: (accent, tint_bg)
 VENDOR_META: dict[str, tuple[str, str]] = {
@@ -147,39 +146,21 @@ def _renderer_for(brand_id: str) -> QSvgRenderer | None:
 
 
 def app_logo_pixmap(size: int = 32, dpr: float = 2.0) -> QPixmap:
-    """Crisp MotePlanner application icon pixmap loaded from ``assets/mote.png``."""
-    global _MOTE_PNG_CACHE
+    """Use the same scalable mark as the Windows application icon."""
     key = ("__app_logo__", size, round(dpr, 2))
     cached = _PIXMAP_CACHE.get(key)
     if cached is not None:
         return cached
-    if _MOTE_PNG_CACHE is None:
-        path = asset_root() / "mote.png"
-        _MOTE_PNG_CACHE = QPixmap(str(path)) if path.is_file() else QPixmap()
     px = max(8, int(round(size * dpr)))
-    if not _MOTE_PNG_CACHE.isNull():
-        pm = _MOTE_PNG_CACHE.scaled(px, px, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-        pm.setDevicePixelRatio(dpr)
-        _PIXMAP_CACHE[key] = pm
-        return pm
-    # Minimal fallback if assets/mote.png is absent
     pm = QPixmap(px, px)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor("#16363D"))
-    p.drawRoundedRect(QRectF(0, 0, px, px), px * 0.24, px * 0.24)
-    pen = QPen(QColor("#FFFFFF"), px * 0.12)
-    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-    p.setPen(pen)
-    path = QPainterPath(QPointF(px * 0.28, px * 0.72))
-    path.lineTo(px * 0.28, px * 0.30)
-    path.lineTo(px * 0.50, px * 0.56)
-    path.lineTo(px * 0.72, px * 0.30)
-    path.lineTo(px * 0.72, px * 0.72)
-    p.drawPath(path)
+    source = QSvgRenderer(str(asset_root() / "mote-paper.svg"))
+    if source.isValid():
+        source.render(p, QRectF(0, 0, px, px))
+    else:
+        p.drawPixmap(0, 0, px, px, QPixmap(str(asset_root() / "mote.png")))
     p.end()
     pm.setDevicePixelRatio(dpr)
     _PIXMAP_CACHE[key] = pm

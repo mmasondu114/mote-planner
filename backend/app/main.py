@@ -418,7 +418,8 @@ def create_app(db_path=None, *, auth_token: str | None = None):
         result = await conversation(context, {"kind": "intake", "drafts": drafts, "source": mode, "from_chat": from_chat,
                                     "language": language}, content, mode, propose=propose, attachment=attachment,
                                     outgoing=outgoing)
-        return s.IntakeResponse(extracted_tasks=drafts, message=result.assistant_message,
+        estimates = [i for i, draft in enumerate(drafts) if draft._estimated_clock]
+        return s.IntakeResponse(extracted_tasks=drafts, verify_deadlines=estimates, message=result.assistant_message,
                                 proposal=result.proposal, pet=result.pet)
 
     @app.post("/api/intake/text")
@@ -498,8 +499,18 @@ def create_app(db_path=None, *, auth_token: str | None = None):
         context = read_planner_context(body.agent_id)
         if body.task_id and not any(task.id == body.task_id for task in context[0]):
             raise db.MissingRecord("Task not found")
+        en = body.language == "en"
+        delay = body.minutes_delta or 45
+        description = {
+            "running_late": f"Running {delay} minutes late" if en else f"进度晚了 {delay} 分钟",
+            "low_energy": "Low energy" if en else "精力不足，想先做轻松的任务",
+            "urgent_dropin": "Urgent task" if en else "临时插入紧急任务",
+            "push_tomorrow": "Move to tomorrow" if en else "推到明天",
+            "push_later": "Move to later" if en else "推到后面",
+            "finished_early": "Finished early" if en else "提前完成",
+        }[body.signal]
         result = await conversation(context, {"kind": "quick", **body.model_dump(exclude_none=True)},
-                                    body.note or body.urgent_title or body.signal, "quick_signal")
+                                    body.note or body.urgent_title or description, "quick_signal")
         return s.QuickResponse(user_message=result.user_message, assistant_message=result.assistant_message,
                                proposal=result.proposal, pet=result.pet)
 

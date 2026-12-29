@@ -28,14 +28,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .theme import COLORS, heart_path, sparkle_path
+from .theme import COLORS, heart_path, sparkle_path, reduced_motion
 
 
 # ---------------------------------------------------------------------------
-# 1. Per-widget Hover Lift + Click Squish-Rebound (2D Hard Sticker Depth)
+# 1. Hover and press elevation
 # ---------------------------------------------------------------------------
 class HoverPressMotion(QObject):
-    """Animates a crisp 2D offset shadow on hover (lift) and click (press squish -> spring pop).
+    """Soft hover elevation for native form controls.
 
     Never alters layout geometry so sibling widgets never jitter.
     """
@@ -52,17 +52,18 @@ class HoverPressMotion(QObject):
     ) -> None:
         super().__init__(target)
         self._target = target
-        self._rest = rest_y
-        self._hover = hover_y
+        self._rest = 0.
+        self._hover = min(2.0, hover_y * .45)
         self._press = press_y
-        self._blur_hover = blur_hover
+        self._blur_hover = blur_hover or 9.
         self._hovered = False
         self._pressed = False
 
         self._effect = QGraphicsDropShadowEffect(target)
         self._effect.setBlurRadius(0.0)
-        self._effect.setOffset(0.0, rest_y)
-        self._effect.setColor(QColor(shadow_color or COLORS["depth"]))
+        self._effect.setOffset(0., 0.)
+        self._effect.setColor(QColor(0, 0, 0, 26))
+        self._effect.setEnabled(False)
         target.setGraphicsEffect(self._effect)
 
         self._anim = QVariantAnimation(self)
@@ -72,6 +73,7 @@ class HoverPressMotion(QObject):
     def _apply_val(self, val: float) -> None:
         try:
             y = float(val)
+            self._effect.setEnabled(y > 0.01)
             self._effect.setOffset(0.0, max(0.0, y))
             if self._blur_hover > 0:
                 ratio = max(0.0, min(1.0, (y - self._rest) / max(0.5, self._hover - self._rest)))
@@ -92,7 +94,7 @@ class HoverPressMotion(QObject):
         self._anim.start()
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
-        if obj is self._target and self._target.isEnabled():
+        if obj is self._target and self._target.isEnabled() and not reduced_motion():
             et = event.type()
             if et == QEvent.Type.Enter:
                 self._hovered = True
@@ -139,17 +141,17 @@ def install_motion(
 # 2. Global Click-Through 2D Particle Overlay (User-Selectable Styles in Settings)
 # ---------------------------------------------------------------------------
 CLICK_EFFECT_CATALOG: list[dict] = [
-    {"id": "sparkle", "zh": "✦ 漫画星光", "en": "✦ Comic Sparkles"},
-    {"id": "hearts", "zh": "♥ 元气爱心", "en": "♥ Cute Hearts"},
-    {"id": "petals", "zh": "✿ 樱花花瓣", "en": "✿ Sakura Petals"},
-    {"id": "bubbles", "zh": "○ 蓝鲸泡泡", "en": "○ Whale Bubbles"},
-    {"id": "confetti", "zh": "◆ 手账彩纸", "en": "◆ Pastel Confetti"},
-    {"id": "none", "zh": "✕ 关闭特效", "en": "✕ Off"},
+    {"id": "sparkle", "zh": "玻璃微光", "en": "Glint"},
+    {"id": "hearts", "zh": "元气爱心", "en": "Cute Hearts"},
+    {"id": "petals", "zh": "樱花花瓣", "en": "Sakura Petals"},
+    {"id": "bubbles", "zh": "蓝鲸泡泡", "en": "Whale Bubbles"},
+    {"id": "confetti", "zh": "手账彩纸", "en": "Pastel Confetti"},
+    {"id": "none", "zh": "关闭特效", "en": "Off"},
 ]
 CLICK_INTENSITY_CATALOG: list[dict] = [
-    {"id": "low", "zh": "少（轻盈克制）", "en": "Low (Subtle)"},
-    {"id": "medium", "zh": "中（推荐默认）", "en": "Medium (Balanced)"},
-    {"id": "high", "zh": "多（华丽爆发）", "en": "High (Burst)"},
+    {"id": "low", "zh": "轻", "en": "Low"},
+    {"id": "medium", "zh": "中", "en": "Medium"},
+    {"id": "high", "zh": "强", "en": "High"},
 ]
 _VALID_CLICK_EFFECTS = {item["id"] for item in CLICK_EFFECT_CATALOG}
 _VALID_INTENSITIES = {item["id"] for item in CLICK_INTENSITY_CATALOG}
@@ -181,7 +183,7 @@ class ClickSparkleOverlay(QWidget):
     """Transparent click-through overlay painting selectable 2D anime click particles."""
 
     _PALETTES = {
-        "sparkle": ("#2EB897", "#FF9838", "#FF5E7E", "#4B9EFF", "#8B6EFF", "#FFD84D"),
+        "sparkle": ("#A7B6C5", "#C9D7E9", "#FFFFFF"),
         "hearts": ("#FF5E7E", "#FF85A1", "#FFB3C6", "#FF7A59", "#FFD166"),
         "petals": ("#FFB7C5", "#FF9EB5", "#FFD6E0", "#FFC4D6", "#FFF0F5"),
         "bubbles": ("#4B9EFF", "#7CC4FF", "#A8DCFF", "#6ED8C0", "#C9F0FF"),
@@ -213,10 +215,8 @@ class ClickSparkleOverlay(QWidget):
         self._timer.setInterval(16)
         self._timer.timeout.connect(self._tick)
 
-        host_window.installEventFilter(self)
-        app = QApplication.instance()
-        if app is not None:
-            app.installEventFilter(self)
+        # One application filter observes clicks on nested widgets and host resizes.
+        QApplication.instance().installEventFilter(self)
 
     def effect_style(self) -> str:
         return self._effect_override if self._effect_override is not None else _ACTIVE_CLICK_EFFECT
@@ -232,7 +232,7 @@ class ClickSparkleOverlay(QWidget):
 
     def spawn_at(self, local_pos: QPoint, style: str | None = None, intensity: str | None = None) -> None:
         kind = style or self.effect_style()
-        if kind == "none":
+        if kind == "none" or reduced_motion():
             return
         if kind not in self._PALETTES:
             kind = "sparkle"
@@ -259,6 +259,13 @@ class ClickSparkleOverlay(QWidget):
             sz_lo, sz_hi = 4.0, 6.6
             ring_max, alpha_mul = 22.0, 0.78
 
+        if kind == "sparkle":
+            # The existing default preference now gives a small local glint.
+            count = {"low": 1, "medium": 2, "high": 3}[lvl]
+            ring_max, alpha_mul = ring_max * .55, alpha_mul * .34
+            dist_lo, dist_hi = 6., ring_max + 3.
+            sz_lo, sz_hi = 1.6, 3.
+            color = "#8994A8"
         particles = []
         base_ang = self._rng.uniform(0, math.tau)
         for i in range(count):
@@ -281,7 +288,7 @@ class ClickSparkleOverlay(QWidget):
                 "x": float(local_pos.x()),
                 "y": float(local_pos.y()),
                 "t0": t0,
-                "life": 0.46 if lvl == "high" else (0.30 if lvl == "low" else 0.38),
+                "life": .23 if kind == "sparkle" else {"low": .3, "medium": .38, "high": .46}[lvl],
                 "ring_max": ring_max,
                 "alpha_mul": alpha_mul,
                 "color": color,
@@ -315,7 +322,9 @@ class ClickSparkleOverlay(QWidget):
                         self.spawn_at(lpos)
                 except Exception:
                     pass
-        return super().eventFilter(obj, event)
+        # This observer never consumes events. Forwarding transient layout wrappers
+        # back through the PySide QObject API during reconstruction can raise TypeError.
+        return False
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         if not self._bursts:
@@ -337,7 +346,7 @@ class ClickSparkleOverlay(QWidget):
             p.setPen(QPen(c, max(1.2, 2.6 * (1.0 - u))))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawEllipse(QPointF(b["x"], b["y"]), ring_r, ring_r)
-            if b.get("lvl") == "high":
+            if b.get("lvl") == "high" and kind != "sparkle":
                 c2 = QColor(b["color"])
                 c2.setAlphaF(alpha * 0.45)
                 p.setPen(QPen(c2, 1.5))
@@ -351,7 +360,7 @@ class ClickSparkleOverlay(QWidget):
                 p.setOpacity(alpha)
                 p.translate(sx, sy)
                 if kind == "sparkle":
-                    p.setPen(QPen(ink, 0.9))
+                    p.setPen(QPen(QColor(255, 255, 255, 220), .65))
                     p.setBrush(QColor(pt["color"]))
                     p.drawPath(sparkle_path(0.0, 0.0, sz, 0.24))
                 elif kind == "hearts":
@@ -428,6 +437,9 @@ class _SlideOverlay(QWidget):
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         u = self._progress
         r = QRectF(self.rect())
+        # Hide the live layer for the brief crossfade. Otherwise moving ink
+        # is superimposed on the stationary labels underneath.
+        p.fillRect(r, Qt.GlobalColor.white)
 
         # Outgoing slides slightly out & fades
         p.setOpacity(max(0.0, 1.0 - u))
@@ -447,7 +459,7 @@ def play_slide_transition(
     duration_ms: int = 220,
 ) -> None:
     """Cross-fade + slide ``widget`` from ``before_pm`` into its current painted state."""
-    if not widget.isVisible() or widget.width() < 20 or widget.height() < 20 or before_pm.isNull():
+    if reduced_motion() or not widget.isVisible() or widget.width() < 20 or widget.height() < 20 or before_pm.isNull():
         return
     # Remove any in-flight overlay on this widget
     for child in widget.findChildren(_SlideOverlay):
@@ -474,7 +486,7 @@ class AnimatedStackedWidget(QStackedWidget):
         if index == cur or index < 0 or index >= self.count():
             self.setCurrentIndex(index)
             return
-        if not self.isVisible() or self.width() < 40:
+        if reduced_motion() or not self.isVisible() or self.width() < 40:
             self.setCurrentIndex(index)
             return
         before_pm = self.grab()

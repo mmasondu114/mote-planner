@@ -4,11 +4,12 @@ multimodal composer (text / voice / photo, drag-drop + Ctrl+V image paste) and t
 from __future__ import annotations
 
 import base64
+import math
 import os
 from datetime import timedelta
 
-from PySide6.QtCore import QBuffer, QByteArray, QDateTime, QElapsedTimer, QIODevice, QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QBuffer, QDateTime, QElapsedTimer, QIODevice, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPainterPath, QPen, QPixmap, QTextBlockFormat, QTextCursor, QTextOption
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -21,25 +22,26 @@ from PySide6.QtWidgets import (
     QLabel,
     QPlainTextEdit,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
     QSpinBox,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
-from .animations import install_motion
+from .glass import GlassMenu, OverlayScrollArea
+from .voice_ui import DictationButton, MessageField
+from .today_panel import TodayPanel
 from .model_picker import ModelPicker
-from .pet_widget import MoteOrbAvatar, MotePetWidget, active_ui_mode, detect_agent_persona
+from .pet_widget import MoteOrbAvatar, active_ui_mode, detect_agent_persona
 from .task_widgets import UrgentDropInDialog
-from .vendor_icons import vendor_id_for_message
+from .vendor_icons import vendor_id_for_message, vendor_pixmap
 from .theme import (
     COLORS,
-    MOOD_PALETTES,
+    MONO_STACK,
     ElidedLabel,
     FlowLayout,
     TypingDots,
-    apply_shadow,
     clear_layout,
     icon_pixmap,
     make_badge,
@@ -48,12 +50,11 @@ from .theme import (
     make_icon_button,
     make_label,
     normalize_lang,
+    pick,
     parse_iso,
     preset_deadline,
     now_local,
-    scroll_to_bottom_later,
     set_badge,
-    style_pill,
     to_iso,
 )
 
@@ -125,45 +126,35 @@ _T: dict[str, tuple[str, str]] = {
     "you": ("你", "You"),
     "image_attached": ("已附加图片", "Image attached"),
     # composer
-    "ph": ("随便聊聊，或者说说你的日程安排…（Enter 发送，Shift+Enter 换行，可粘贴或拖入图片）",
-           "Chat freely or tell me what changed… (Enter to send, Shift+Enter for newline, paste or drop an image)"),
-    "ph_busy": ("正在回复你，你可以先写下一句…", "Replying — feel free to type your next message…"),
+    "ph": ("发消息，或点麦克风说话", "Message or click the mic to talk"),
+    "ph_tip": ("Enter 发送，Shift+Enter 换行，可拖入图片或 WAV 录音。",
+               "Enter to send, Shift+Enter for a new line. Drop an image or a WAV recording."),
     "ph_image": ("给这张图片加一句说明（可选），例如：这是第 12 周的课表",
                  "Add a hint for this image (optional), e.g. Week 12 syllabus"),
+    "p_chat": ("聊聊天", "Just chat"),
+    "p_chat_text": ("你好，想和你聊一会儿。", "Hi, I’d like to chat for a bit."),
     "p_plan": ("帮我排今天", "Plan my day"),
     "p_plan_text": ("帮我把今天剩下的任务排一下，优先保证最近的截止。", "Please plan the rest of my day, protecting the nearest deadlines first."),
     "p_next": ("下一步做什么？", "What's next?"),
-    "p_next_text": ("我现在有 30 分钟，最适合做哪件事？", "I have 30 minutes right now — what's the best thing to do?"),
+    "p_next_text": ("我现在有 30 分钟，下一步做什么？", "I have 30 minutes. What should I do next?"),
     "p_split": ("拆分大任务", "Split a big task"),
     "p_split_text": ("帮我把最大的那个任务拆成几个 30 分钟的小块。", "Help me split my biggest task into 30-minute chunks."),
-    "voice_sample": ("示例语音", "Voice sample"),
-    "voice_sample_tip": ("插入一段示例语音转写，体验语音输入", "Insert a sample voice transcript to try voice input"),
     "q_late": ("晚了 45 分钟", "45m late"),
     "q_low": ("有点累", "Low energy"),
     "q_urgent": ("紧急插入", "Urgent"),
     "q_early": ("提前完成", "Done early"),
     "q_tomorrow": ("推到明天", "Push to tomorrow"),
-    "photo": ("上传图片（课表、作业单、截图）", "Attach a photo (syllabus, worksheet, screenshot)"),
-    "mic": ("语音输入", "Voice input"),
-    "mic_stop": ("结束录音", "Stop recording"),
+    "photo": ("添加图片或录音…", "Add a photo or recording…"),
     "send": ("发送", "Send"),
-    "listening": ("正在聆听… 再次点击麦克风结束", "Listening… tap the mic again to stop"),
-    "use_sample": ("改用示例语音", "Use sample instead"),
     "remove": ("移除图片", "Remove image"),
-    "pick_title": ("选择图片", "Choose an image"),
-    "pick_filter": ("图片 (*.png *.jpg *.jpeg *.webp)", "Images (*.png *.jpg *.jpeg *.webp)"),
+    "pick_title": ("添加图片或录音", "Add a photo or recording"),
+    "pick_filter": ("图片或 WAV 录音 (*.png *.jpg *.jpeg *.webp *.wav)", "Image or WAV recording (*.png *.jpg *.jpeg *.webp *.wav)"),
     # page
-    "page_title": ("Mote 助手", "Mote Assistant"),
-    "page_sub": ("平时正常聊天就行，需要改日程时直接说。", "Chat normally anytime—just say the word when plans change."),
-    "agent_none": ("选择 Agent", "Choose agent"),
-    "agents": ("Agent 中心", "Agent hub"),
-    "strict": ("日程护盾开", "Schedule Guard"),
-    "loose": ("自由聊天", "Relaxed"),
+    "agent_none": ("本地助手", "Local assistant"),
+    "agents": ("连接或切换 AI 助手", "Connect or switch assistants"),
     "clear": ("清空对话", "Clear chat"),
     "thinking": ("正在回复…", "Thinking…"),
-    "empty_title": ("随时可以聊点什么", "What's on your mind?"),
-    "empty_body": ("平时正常聊天就行；需要记任务、发截图或临时改计划时直接说。",
-                   "Chat naturally anytime—or drop tasks, screenshots, and schedule changes whenever needed."),
+    "empty_title": ("今天想聊点什么？", "What’s on your mind?"),
     "model_tip": ("闪电标记为轻量或低推理选项。选择或输入模型 ID，验证成功后切换。", "The bolt marks lightweight or low-effort models. Changes are tested before saving."),
 }
 
@@ -172,7 +163,6 @@ _CHANGE_TONES = {
     "split": "violet", "conflict_flagged": "danger",
 }
 _SEVERITY_TONES = {"blocked": "danger", "repaired": "brand", "warning": "warning", "info": "slate"}
-_MODE_ICONS = {"text": "text", "voice": "mic", "image": "image", "quick_signal": "bolt"}
 _IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
 
 
@@ -228,12 +218,24 @@ def _preview_name(preview) -> str:
 class RoundedImage(QWidget):
     """Pixmap thumbnail with rounded corners and a hairline border."""
 
-    def __init__(self, pixmap: QPixmap, max_w: int = 240, max_h: int = 170, radius: float = 12,
-                 parent: QWidget | None = None):
+    def __init__(
+        self,
+        pixmap: QPixmap,
+        max_w: int = 240,
+        max_h: int = 170,
+        radius: float = 12,
+        parent: QWidget | None = None,
+    ):
         super().__init__(parent)
         self._radius = radius
         self._pm = pixmap
-        size = pixmap.size().scaled(QSize(max_w, max_h), Qt.AspectRatioMode.KeepAspectRatio)
+        self._max_w, self._max_h = max_w, max_h
+        self.fit_width(max_w)
+
+    def fit_width(self, width):
+        size = self._pm.size().scaled(
+            QSize(min(self._max_w, width), self._max_h), Qt.AspectRatioMode.KeepAspectRatio
+        )
         self.setFixedSize(max(24, size.width()), max(24, size.height()))
 
     def paintEvent(self, _event) -> None:  # noqa: N802
@@ -244,8 +246,11 @@ class RoundedImage(QWidget):
         path = QPainterPath()
         path.addRoundedRect(rect, self._radius, self._radius)
         p.setClipPath(path)
-        scaled = self._pm.scaled(self.size() * self.devicePixelRatioF(), Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                                 Qt.TransformationMode.SmoothTransformation)
+        scaled = self._pm.scaled(
+            self.size() * self.devicePixelRatioF(),
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation,
+        )
         scaled.setDevicePixelRatio(self.devicePixelRatioF())
         p.drawPixmap(0, 0, scaled)
         p.setClipping(False)
@@ -265,9 +270,12 @@ class ProposalDiffCard(QFrame):
     reveal_requested = Signal(QWidget)
     editing_changed = Signal(bool)
 
-    def __init__(self, proposal: dict, lang: str = "zh", parent: QWidget | None = None, *, edits=None):
+    def __init__(
+        self, proposal: dict, lang: str = "zh", parent: QWidget | None = None, *, edits=None, compact=False
+    ):
         super().__init__(parent)
         self.setObjectName("Card")
+        self._compact = compact
         self._proposal = dict(proposal or {})
         self._lang = normalize_lang(lang)
         self._violations_open: bool | None = None
@@ -275,12 +283,17 @@ class ProposalDiffCard(QFrame):
         self._active_draft = None
         self._trial_timer = QTimer(self)
         self._trial_timer.setSingleShot(True)
-        self._trial_timer.timeout.connect(lambda: self.replan_clicked.emit(self.proposal_id, self.edits(), True))
+        self._trial_timer.timeout.connect(
+            lambda: self.replan_clicked.emit(self.proposal_id, self.edits(), True)
+        )
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         self._root = QVBoxLayout(self)
-        self._root.setContentsMargins(16, 14, 16, 14)
-        self._root.setSpacing(10)
         self._render()
+
+    def set_compact(self, compact: bool) -> None:
+        if self._compact != compact:
+            self._compact = compact
+            self._render()
 
     @property
     def proposal_id(self) -> str:
@@ -303,6 +316,9 @@ class ProposalDiffCard(QFrame):
         self._trial_labels = {}
         self._trial_tags = {}
         clear_layout(self._root)
+        pad = 10 if self._compact else 16
+        self._root.setContentsMargins(pad, pad, pad, pad)
+        self._root.setSpacing(8)
         lang, prop = self._lang, self._proposal
         status = prop.get("status") or "pending"
         stale = status == "pending" and prop.get("stale")
@@ -312,36 +328,46 @@ class ProposalDiffCard(QFrame):
             self._editing.clear()
         self.editing_changed.emit(bool(self._editing))
 
-        head = QHBoxLayout()
-        head.setSpacing(10)
-        icon = QLabel()
-        icon.setFixedSize(30, 30)
-        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon.setPixmap(icon_pixmap("sparkle", COLORS["brand"], 16))
-        icon.setStyleSheet(f"background: {COLORS['brand_soft']}; border-radius: 10px;")
-        head.addWidget(icon)
-        head.addWidget(make_label(_t("proposal", lang), "H3"))
-        head.addStretch(1)
-        tone = {"pending": "warning", "applied": "brand", "dismissed": "slate", "undone": "slate"}.get(status, "slate")
+        tone = {"pending": "warning", "applied": "brand", "dismissed": "slate", "undone": "slate"}.get(
+            status, "slate"
+        )
         badge = "st_editing" if self._editing else "st_stale" if stale else f"st_{status}"
-        head.addWidget(make_badge(_t(badge, lang), tone))
-        self._root.addLayout(head)
+        if self._compact:
+            heading = pick(lang, "方案", "Plan") + "  ·  " + _t(badge, lang)
+            self._root.addWidget(make_label(heading, "H3", wrap=True))
+        else:
+            head = QHBoxLayout()
+            head.setSpacing(10)
+            icon = QLabel()
+            icon.setFixedSize(30, 30)
+            icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            icon.setPixmap(icon_pixmap("calendar", COLORS["brand"], 16))
+            icon.setStyleSheet(f"background: {COLORS['brand_soft']}; border-radius: 10px;")
+            head.addWidget(icon)
+            head.addWidget(make_label(_t("proposal", lang), "H3"))
+            head.addStretch(1)
+            head.addWidget(make_badge(_t(badge, lang), tone))
+            self._root.addLayout(head)
 
         if stale and not self._editing:
             self._root.addWidget(make_label(_t("stale_hint", lang), "Body", wrap=True))
 
-
         diffs = prop.get("diffs") or []
         if diffs:
             box = QFrame()
-            box.setObjectName("SoftCard")
+            box.setObjectName("Transparent" if self._compact else "SoftCard")
             bl = QVBoxLayout(box)
-            bl.setContentsMargins(12, 8, 12, 8)
+            bl.setContentsMargins(*((0, 0, 0, 0) if self._compact else (12, 8, 12, 8)))
             bl.setSpacing(0)
-            drafts = {op["task_id"]: op for op in prop.get("operations", [])
-                      if op["op"] == "CREATE_TASK" and prop.get("compliance") is None}
-            self._original = {key: {k: draft.get(k) for k in ("priority", "estimated_minutes", "deadline", "fixed_start")}
-                              for key, draft in drafts.items()}
+            drafts = {
+                op["task_id"]: op
+                for op in prop.get("operations", [])
+                if op["op"] == "CREATE_TASK" and prop.get("compliance") is None
+            }
+            self._original = {
+                key: {k: draft.get(k) for k in ("priority", "estimated_minutes", "deadline", "fixed_start")}
+                for key, draft in drafts.items()
+            }
             if self._editing:
                 self._root.addWidget(make_label(_t("edit_hint", lang), "Muted", wrap=True))
             for i, diff in enumerate(diffs):
@@ -356,7 +382,7 @@ class ProposalDiffCard(QFrame):
                     self._active_row = row
             self._root.addWidget(box)
         elif not prop.get("onboarding"):
-            self._root.addWidget(make_label(_t("no_changes", lang), "Subtle"))
+            self._root.addWidget(make_label(_t("no_changes", lang), "Subtle", wrap=True))
 
         compliance = prop.get("compliance")
         # MACP compliance shield stays enabled by default in the backend and hidden from the UI.
@@ -364,35 +390,54 @@ class ProposalDiffCard(QFrame):
         if status in ("replaced", "undone"):
             return
         if status == "applied":
-            first = next((op["task_id"] for op in prop.get("operations", []) if op.get("scheduled_start")), None)
+            first = next((d["task_id"] for d in diffs if d["task_id"] != "preferences"), None)
             if first:
-                go = make_button("View on calendar" if lang == "en" else "查看日历", "SecondaryButton", icon="calendar")
+                go = make_button(
+                    "View on calendar" if lang == "en" else "查看日历",
+                    "LinkButton",
+                    icon="calendar",
+                    icon_color=COLORS["brand_text"],
+                )
                 go.clicked.connect(lambda: self.calendar_requested.emit(first))
                 self._root.addWidget(go, 0, Qt.AlignmentFlag.AlignRight)
             return
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
-        actions.addStretch(1)
+        actions = QVBoxLayout() if self._compact else QHBoxLayout()
+        actions.setSpacing(4 if self._compact else 8)
+        if self._compact:
+            secondary = QHBoxLayout()
+            secondary.setSpacing(2)
+            actions.addLayout(secondary)
+        else:
+            actions.addStretch(1)
+            secondary = actions
         if self._editing:
             cancel = make_button(_t("cancel_edit", lang), "GhostButton")
             cancel.clicked.connect(self._cancel_edits)
             actions.addWidget(cancel)
             self._update_preview = make_button(_t("update_preview", lang), "PrimaryButton")
-            self._update_preview.clicked.connect(lambda: self.replan_clicked.emit(self.proposal_id, self.edits(), False))
+            self._update_preview.clicked.connect(
+                lambda: self.replan_clicked.emit(self.proposal_id, self.edits(), False)
+            )
             actions.addWidget(self._update_preview)
             self._root.addLayout(actions)
             self._queue_trial()
             return
         pending = status == "pending"
-        dismiss = make_button(_t("dismissed_btn" if status == "dismissed" else "dismiss", lang), "GhostButton")
+        dismiss = make_button(
+            _t("dismissed_btn" if status == "dismissed" else "dismiss", lang), "GhostButton"
+        )
         dismiss.setEnabled(pending)
         dismiss.clicked.connect(lambda: self.dismiss_clicked.emit(self.proposal_id))
-        actions.addWidget(dismiss)
+        if self._compact:
+            dismiss.setStyleSheet("padding:4px; font-size:12px;")
+        secondary.addWidget(dismiss)
         if pending and compliance is None:
             replan = make_button(_t("replan", lang), "PrimaryButton" if stale else "SecondaryButton")
             replan.clicked.connect(lambda: self.replan_clicked.emit(self.proposal_id, {}, False))
-            actions.addWidget(replan)
-        if not stale and status != "dismissed":
+            if self._compact:
+                replan.setStyleSheet("padding:4px; font-size:12px;")
+            secondary.addWidget(replan)
+        if not stale and status != "dismissed" and (diffs or prop.get("onboarding")):
             apply = make_button(_t("apply", lang), "PrimaryButton", icon="check", icon_size=14)
             apply.setEnabled(pending)
             apply.clicked.connect(lambda: self.apply_clicked.emit(self.proposal_id))
@@ -452,22 +497,28 @@ class ProposalDiffCard(QFrame):
             text = diff["after_summary"] if changed else _t("trial_same", self._lang)
             conflict = diff["risk_flag"] in ("conflict", "overdue")
             if changed or key in edits:
-                set_badge(self._trial_tags[key], _t("ct_conflict_flagged" if conflict else "trial_ok", self._lang),
-                          "danger" if conflict else "brand")
+                set_badge(
+                    self._trial_tags[key],
+                    _t("ct_conflict_flagged" if conflict else "trial_ok", self._lang),
+                    "danger" if conflict else "brand",
+                )
             color = COLORS["coral_text"] if conflict else COLORS["brand_text"]
             label.setStyleSheet(f"color: {color}; font-weight: 600;")
             label.setText(f"{_t('trial_time', self._lang)} · {text}")
         if self._active_draft in edits:
             last = proposal["diffs"][-1]["task_id"] == self._active_draft
-            self.reveal_requested.emit(self._update_preview if last else self._trial_labels[self._active_draft])
+            self.reveal_requested.emit(
+                self._update_preview if last else self._trial_labels[self._active_draft]
+            )
 
     def _timing_editor(self, key: str) -> QGridLayout:
         timing = self._editing[key]
         lang = self._lang
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
-        grid.setColumnStretch(1, 1)
-        grid.setColumnStretch(3, 1)
+        if not self._compact:
+            grid.setColumnStretch(1, 1)
+            grid.setColumnStretch(3, 1)
         priority = QComboBox()
         priority.addItems(["P0", "P1", "P2", "P3"])
         priority.setCurrentText(timing["priority"])
@@ -479,13 +530,25 @@ class ProposalDiffCard(QFrame):
         minutes.setValue(timing["estimated_minutes"])
         for i, (name, field) in enumerate((("priority", priority), ("duration", minutes))):
             field.setAccessibleName(_t(name, lang))
-            grid.addWidget(make_label(_t(name, lang), "Muted"), 0, i * 2)
-            grid.addWidget(field, 0, i * 2 + 1)
-        start = next((parse_iso(op["scheduled_start"]) for op in self._proposal["operations"]
-                      if op["task_id"] == key and op.get("scheduled_start")), None)
+            if self._compact:
+                grid.addWidget(make_label(_t(name, lang), "Muted"), 2 * i, 0)
+                grid.addWidget(field, 2 * i + 1, 0)
+            else:
+                grid.addWidget(make_label(_t(name, lang), "Muted"), 0, i * 2)
+                grid.addWidget(field, 0, i * 2 + 1)
+        start = next(
+            (
+                parse_iso(op["scheduled_start"])
+                for op in self._proposal["operations"]
+                if op["task_id"] == key and op.get("scheduled_start")
+            ),
+            None,
+        )
         start = start or parse_iso(self._proposal.get("batch_start"))
-        defaults = {"deadline": start.replace(hour=23, minute=59) if start else preset_deadline("tomorrow"),
-                    "fixed_start": start or now_local().replace(minute=0) + timedelta(hours=1)}
+        defaults = {
+            "deadline": start.replace(hour=23, minute=59) if start else preset_deadline("tomorrow"),
+            "fixed_start": start or now_local().replace(minute=0) + timedelta(hours=1),
+        }
         dates = {}
         for i, (name, default) in enumerate(defaults.items(), 1):
             enabled = QCheckBox(_t(name, lang))
@@ -498,8 +561,16 @@ class ProposalDiffCard(QFrame):
             field.setDateTime(QDateTime(date.replace(tzinfo=None)))
             field.setEnabled(enabled.isChecked())
             enabled.toggled.connect(field.setEnabled)
-            grid.addWidget(enabled, i, 0, 1, 2)
-            grid.addWidget(field, i, 2, 1, 2)
+            if self._compact:
+                field.setStyleSheet(
+                    "QDateTimeEdit {font-size:12px; padding:4px 16px 4px 3px;} QDateTimeEdit::drop-down {width:17px;}"
+                )
+                field.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+                grid.addWidget(enabled, 2 * i + 2, 0)
+                grid.addWidget(field, 2 * i + 3, 0)
+            else:
+                grid.addWidget(enabled, i, 0, 1, 2)
+                grid.addWidget(field, i, 2, 1, 2)
             dates[name] = enabled, field
 
         def changed():
@@ -527,32 +598,47 @@ class ProposalDiffCard(QFrame):
         lang = self._lang
         row = QWidget()
         row.setObjectName("Transparent")
-        lay = QHBoxLayout(row)
+        lay = QVBoxLayout(row) if self._compact else QHBoxLayout(row)
         lay.setContentsMargins(0, 8, 0, 8)
-        lay.setSpacing(10)
+        lay.setSpacing(4 if self._compact else 10)
         ctype = diff.get("change_type") or "updated"
         key = f"ct_{ctype}"
         tag = make_badge(_t(key, lang) if key in _T else ctype, _CHANGE_TONES.get(ctype, "slate"))
         tag.setMinimumWidth(44)
         tag.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lay.addWidget(tag, 0, Qt.AlignmentFlag.AlignTop)
+        lay.addWidget(tag, 0, Qt.AlignmentFlag.AlignLeft if self._compact else Qt.AlignmentFlag.AlignTop)
 
         col = QVBoxLayout()
         col.setSpacing(3)
-        title = ElidedLabel(str(diff.get("title") or diff.get("task_id") or ""), "H3")
+        text = str(diff.get("title") or diff.get("task_id") or "")
+        title = make_label(text, "H3", wrap=True) if self._compact else ElidedLabel(text, "H3")
+        title.setTextFormat(Qt.TextFormat.PlainText)
         if draft:
             task_id = draft["task_id"]
             heading = QHBoxLayout()
-            heading.addWidget(title, 1)
+            if self._compact:
+                col.addWidget(title)
+            else:
+                heading.addWidget(title, 1)
             unit = "分钟" if lang == "zh" else "min"
             prefix = _t("was", lang) + " " if task_id in self._editing else ""
             if draft.get("fixed_start"):
                 prefix += _t("fixed", lang) + " · "
-            heading.addWidget(make_label(f"{prefix}{draft['priority']} · {draft['estimated_minutes']} {unit}", "Muted"))
+            heading.addWidget(
+                make_label(
+                    f"{prefix}{draft['priority']} · {draft['estimated_minutes']} {unit}",
+                    "Muted",
+                    wrap=self._compact,
+                )
+            )
+            if self._compact:
+                heading.addStretch()
             if self._proposal["status"] == "pending":
                 conflict = diff.get("risk_flag") in ("conflict", "overdue")
                 action = "fix_conflict" if conflict and not self._editing else "edit_draft"
-                edit = make_button(_t("reset_draft" if task_id in self._editing else action, lang), "ChipButton")
+                edit = make_button(
+                    _t("reset_draft" if task_id in self._editing else action, lang), "ChipButton"
+                )
                 edit.setAccessibleName(f"{edit.text()} {draft['title']}")
                 edit.clicked.connect(lambda: self._toggle_draft(task_id))
                 heading.addWidget(edit)
@@ -561,7 +647,9 @@ class ProposalDiffCard(QFrame):
             if task_id in self._editing:
                 col.addLayout(self._timing_editor(task_id))
             elif due:
-                col.addWidget(make_label(f"{_t('deadline', lang)} · {due:%Y-%m-%d %H:%M}", "Muted"))
+                col.addWidget(
+                    make_label(f"{_t('deadline', lang)} · {due:%Y-%m-%d %H:%M}", "Muted", wrap=self._compact)
+                )
         else:
             col.addWidget(title)
         before = str(diff.get("before_summary") or "").strip()
@@ -571,11 +659,31 @@ class ProposalDiffCard(QFrame):
             col.addWidget(make_label(f"{_t('old_time', lang)} · {after}", "Muted", wrap=True))
             self._trial_labels[task_id] = make_label("", "Body", wrap=True)
             col.addWidget(self._trial_labels[task_id])
-        elif draft and before:
+        elif self._compact:
+            if before:
+                old = make_label(before, "Muted", wrap=True)
+                old.setStyleSheet("font-size:12px; text-decoration:line-through;")
+                col.addWidget(old)
+            if after:
+                col.addWidget(make_label(after, "Body", wrap=True))
+        elif before and (draft or ctype in ("rescheduled", "conflict_flagged")):
+            if not draft:
+                # Keep time changes legible instead of repeating the task title and raw status.
+                def slot(summary):
+                    if " min · " not in summary:
+                        return summary
+                    when = summary.rsplit(" min · ", 1)[1]
+                    if lang == "zh":
+                        when = when.replace("Unscheduled", "待定时间")
+                    return when
+
+                before, after = slot(before), slot(after)
             slots = QGridLayout()
             slots.setHorizontalSpacing(10)
             slots.setColumnStretch(1, 1)
-            for i, (key, text, style) in enumerate((("old_time", before, "Muted"), ("new_time", after, "Body"))):
+            for i, (key, text, style) in enumerate(
+                (("old_time", before, "Muted"), ("new_time", after, "Body"))
+            ):
                 slots.addWidget(make_label(_t(key, lang), style), i, 0, Qt.AlignmentFlag.AlignTop)
                 slots.addWidget(make_label(text, style, wrap=True), i, 1)
             col.addLayout(slots)
@@ -612,8 +720,13 @@ class ProposalDiffCard(QFrame):
             line.addWidget(a, 1)
             col.addLayout(line)
         suggested = parse_iso(diff.get("suggested_start"))
-        if (draft and suggested and not self._editing and not self._proposal.get("stale")
-                and self._proposal["status"] == "pending"):
+        if (
+            draft
+            and suggested
+            and not self._editing
+            and not self._proposal.get("stale")
+            and self._proposal["status"] == "pending"
+        ):
             end = suggested + timedelta(minutes=draft["estimated_minutes"])
             slot = f"{suggested:%H:%M} – {end:%H:%M}"
             offer = make_button(_t("try_slot", lang, slot=slot), "ChipButton")
@@ -622,9 +735,17 @@ class ProposalDiffCard(QFrame):
         lay.addLayout(col, 1)
 
         risk = diff.get("risk_flag") or "none"
-        if not self._editing and risk != "none" and f"risk_{risk}" in _T and not (risk == "conflict" and ctype == "conflict_flagged"):
-            lay.addWidget(make_badge(_t(f"risk_{risk}", lang), "warning" if risk == "tight" else "danger"),
-                          0, Qt.AlignmentFlag.AlignTop)
+        if (
+            not self._editing
+            and risk != "none"
+            and f"risk_{risk}" in _T
+            and not (risk == "conflict" and ctype == "conflict_flagged")
+        ):
+            lay.addWidget(
+                make_badge(_t(f"risk_{risk}", lang), "warning" if risk == "tight" else "danger"),
+                0,
+                Qt.AlignmentFlag.AlignTop,
+            )
         return row
 
     def _shield(self, comp: dict) -> QWidget:
@@ -672,7 +793,9 @@ class ProposalDiffCard(QFrame):
         elif comp.get("raw_valid_json", True) and not comp.get("repair_attempts"):
             meta.addWidget(make_badge(_t("json_valid", lang), "brand"))
         else:
-            meta.addWidget(make_badge(_t("json_repaired", lang, n=max(1, int(comp.get("repair_attempts") or 1))), "info"))
+            meta.addWidget(
+                make_badge(_t("json_repaired", lang, n=max(1, int(comp.get("repair_attempts") or 1))), "info")
+            )
         if comp.get("latency_ms") is not None:
             meta.addWidget(make_badge(_t("latency", lang, n=comp.get("latency_ms")), "neutral"))
         lay.addWidget(meta_host)
@@ -715,8 +838,10 @@ class ProposalDiffCard(QFrame):
     def _violation_row(self, v: dict) -> QWidget:
         lang = self._lang
         row = QFrame()
-        row.setStyleSheet(f"QFrame {{ background: #FFFFFF; border: 1px solid {COLORS['border']}; border-radius: 10px; }}"
-                          " QLabel { border: none; background: transparent; }")
+        row.setStyleSheet(
+            f"QFrame {{ background: #FFFFFF; border: 1px solid {COLORS['border']}; border-radius: 10px; }}"
+            " QLabel { border: none; background: transparent; }"
+        )
         lay = QVBoxLayout(row)
         lay.setContentsMargins(10, 8, 10, 8)
         lay.setSpacing(4)
@@ -742,6 +867,48 @@ class ProposalDiffCard(QFrame):
 # ---------------------------------------------------------------------------
 # Chat bubble
 # ---------------------------------------------------------------------------
+class _MessageText(QTextEdit):
+    """Read-only selectable text that also wraps long filenames, codes and URLs."""
+
+    def __init__(self, text: str):
+        super().__init__()
+        self.setReadOnly(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setStyleSheet(
+            f"QTextEdit {{background:transparent; border:0; padding:0; font-size:14px; color:{COLORS['ink']};}}"
+        )
+        self.viewport().setAutoFillBackground(False)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.document().setDocumentMargin(0)
+        self.setPlainText(text)
+        fmt = QTextBlockFormat()
+        fmt.setLineHeight(118, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
+        cursor = QTextCursor(self.document())
+        cursor.select(QTextCursor.SelectionType.Document)
+        cursor.mergeBlockFormat(fmt)
+        self.document().documentLayout().documentSizeChanged.connect(self._sync_height)
+        self.ensurePolished()
+        fm = self.fontMetrics()
+        self.natural_width = max((fm.horizontalAdvance(line) for line in text.splitlines()), default=0) + 6
+
+    def _sync_height(self, size):
+        height = max(self.fontMetrics().height(), math.ceil(size.height()))
+        if height != self.height():
+            self.setFixedHeight(height)
+
+    def fit_width(self, width):
+        if self.document().textWidth() != width:
+            self.document().setTextWidth(width)
+        self._sync_height(self.document().size())
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
 class ChatBubbleWidget(QFrame):
     retry_requested = Signal(str)
     calendar_requested = Signal(str)
@@ -753,18 +920,19 @@ class ChatBubbleWidget(QFrame):
     _MAX_TEXT = 600
     _MAX_CARD = 760
 
-    def __init__(self, message: dict, lang: str = "zh", parent: QWidget | None = None):
+    def __init__(self, message: dict, lang: str = "zh", parent: QWidget | None = None, *, compact=False):
         super().__init__(parent)
         self.setObjectName("Transparent")
+        self._compact = compact
         self._message = dict(message or {})
         self._lang = normalize_lang(lang)
-        self._content: QLabel | None = None
+        self._content: _MessageText | None = None
         self._bubble: QFrame | None = None
         self._card: ProposalDiffCard | None = None
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Maximum)
         self._root = QHBoxLayout(self)
         self._root.setContentsMargins(0, 0, 0, 0)
-        self._root.setSpacing(10)
+        self._root.setSpacing(8)
         self._render()
 
     def message(self) -> dict:
@@ -778,15 +946,23 @@ class ChatBubbleWidget(QFrame):
         self._lang = normalize_lang(lang)
         self._render()
 
+    def set_compact(self, compact: bool):
+        self._compact = compact
+        if self._card:
+            self._card.set_compact(compact)
+        self._fit()
+
     def proposal_card(self) -> ProposalDiffCard | None:
         return self._card
 
     def _render(self) -> None:
         proposal = self._message.get("proposal")
-        edits = self._card.edits() if self._card and proposal and proposal["id"] == self._card.proposal_id else {}
+        edits = (
+            self._card.edits() if self._card and proposal and proposal["id"] == self._card.proposal_id else {}
+        )
         clear_layout(self._root)
         self._content = self._bubble = self._card = None
-        self.retry_btn = None
+        self.retry_btn = self._avatar = self._error = self._model = self._sender = self._chip = None
         msg, lang = self._message, self._lang
         role = msg.get("role") or "assistant"
         content = str(msg.get("content") or "")
@@ -795,8 +971,10 @@ class ChatBubbleWidget(QFrame):
             pill = QLabel(content)
             pill.setWordWrap(True)
             pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            pill.setStyleSheet(f"color: {COLORS['muted']}; background: {COLORS['soft']}; border-radius: 11px;"
-                               " padding: 4px 12px; font-size: 12px;")
+            pill.setStyleSheet(
+                f"color: {COLORS['muted']}; background: {COLORS['soft']}; border-radius: 11px;"
+                " padding: 4px 12px; font-size: 12px;"
+            )
             pill.setMaximumWidth(520)
             self._root.addStretch(1)
             self._root.addWidget(pill)
@@ -805,43 +983,43 @@ class ChatBubbleWidget(QFrame):
 
         user = role == "user"
         col = QVBoxLayout()
-        col.setSpacing(5)
+        col.setSpacing(6)
 
         meta = QHBoxLayout()
-        meta.setSpacing(6)
+        meta.setSpacing(8)
         agent_name = str(msg.get("agent_name") or "").strip()
         model_name = str(msg.get("model_name") or "").strip()
-        sender = _t("you", lang) if user else (agent_name or "Mote")
-        name = make_label(sender, "Caption")
+        local = agent_name == "Mote Reference Planner" and model_name == "mote-deterministic-v1"
+        sender = _t("you", lang) if user else (_t("agent_none", lang) if local else agent_name or "Mote")
+        name = self._sender = make_label(sender, "Caption")
+        if user:
+            name.hide()
+        else:
+            name.setStyleSheet("font-size:13px; font-weight:600;")
+        self._full_sender = sender
         mode = msg.get("input_mode") or "text"
-        mode_pill = QFrame()
-        ml = QHBoxLayout(mode_pill)
-        ml.setContentsMargins(6, 1, 8, 1)
-        ml.setSpacing(3)
-        mi = QLabel()
-        mi.setPixmap(icon_pixmap(_MODE_ICONS.get(mode, "text"), COLORS["subtle"], 10))
-        mt = QLabel(_t(f"mode_{mode}", lang) if f"mode_{mode}" in _T else mode)
-        mt.setStyleSheet(f"color: {COLORS['subtle']}; font-size: 10px;")
-        ml.addWidget(mi)
-        ml.addWidget(mt)
-        mode_pill.setStyleSheet(f"QFrame {{ background: {COLORS['canvas']}; border: 1px solid {COLORS['border']};"
-                                " border-radius: 8px; } QLabel { border: none; background: transparent; }")
+        # Text is the default. Reserve the extra label for photos, voice and signals.
+        mode_label = make_label(_t(f"mode_{mode}", lang) if f"mode_{mode}" in _T else mode, "Subtle")
+        if mode == "text" or (not user and mode == "voice"):
+            mode_label.hide()
         dt = parse_iso(msg.get("created_at"))
         stamp = make_label(dt.strftime("%H:%M") if dt else "", "Subtle")
-        stamp.setStyleSheet("font-size: 11px;")
+        stamp.setStyleSheet(f"font-size:11px;font-family:{MONO_STACK};")
         if user:
             meta.addStretch(1)
-            for w in (stamp, mode_pill, name):
+            for w in (stamp, mode_label, name):
                 meta.addWidget(w)
         else:
             meta.addWidget(name)
-            if model_name:
-                mp = QLabel(model_name)
-                mp.setStyleSheet(f"color: {COLORS['muted']}; background: {COLORS['soft']};"
-                                 f" border: 1px solid {COLORS['border']}; border-radius: 8px;"
-                                 " padding: 1px 7px; font-size: 10px; font-weight: 700;")
+            if local:
+                name.setToolTip(f"{agent_name} · {model_name}")
+            elif model_name:
+                mp = self._model = make_label("", "Subtle")
+                mp.setTextFormat(Qt.TextFormat.PlainText)
+                mp.setText(model_name if len(model_name) <= 36 else model_name[:35] + "…")
+                mp.setToolTip(model_name)
                 meta.addWidget(mp)
-            for w in (mode_pill, stamp):
+            for w in (mode_label, stamp):
                 meta.addWidget(w)
             meta.addStretch(1)
         col.addLayout(meta)
@@ -849,34 +1027,31 @@ class ChatBubbleWidget(QFrame):
         bubble = QFrame()
         bubble.setObjectName("UserBubble" if user else "AssistantBubble")
         bl = QVBoxLayout(bubble)
-        bl.setContentsMargins(14, 10, 14, 12)
-        bl.setSpacing(10)
+        bl.setContentsMargins(*((12, 10, 12, 10) if user else (0, 0, 0, 2)))
+        bl.setSpacing(8)
         if content:
-            label = QLabel(content)
-            label.setTextFormat(Qt.TextFormat.PlainText)
-            label.setWordWrap(True)
-            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            label.setStyleSheet(f"font-size: 14px; color: {COLORS['ink']}; line-height: 140%;")
-            bl.addWidget(label)
-            self._content = label
+            self._content = _MessageText(content)
+            bl.addWidget(self._content)
         preview = msg.get("attachment_preview")
         pm = _pixmap_from_preview(preview)
         if pm is not None and not pm.isNull():
-            bl.addWidget(RoundedImage(pm), 0, Qt.AlignmentFlag.AlignRight if user else Qt.AlignmentFlag.AlignLeft)
+            bl.addWidget(
+                RoundedImage(pm), 0, Qt.AlignmentFlag.AlignRight if user else Qt.AlignmentFlag.AlignLeft
+            )
         elif mode == "image":
-            chip = QLabel(f"  {_preview_name(preview) or _t('image_attached', lang)}")
-            chip.setStyleSheet(f"color: {COLORS['muted']}; background: rgba(255,255,255,0.7); border: 1px solid {COLORS['border']};"
-                               " border-radius: 9px; padding: 4px 10px; font-size: 12px;")
-            chip.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+            chip = self._chip = ElidedLabel(_preview_name(preview) or _t("image_attached", lang))
+            chip.setStyleSheet(
+                f"color: {COLORS['muted']}; background: rgba(255,255,255,0.7); border: 1px solid {COLORS['border']};"
+                " border-radius: 9px; padding: 4px 10px; font-size: 12px;"
+            )
             row = QHBoxLayout()
             ic = QLabel()
             ic.setPixmap(icon_pixmap("image", COLORS["brand"], 16))
             row.addWidget(ic)
-            row.addWidget(chip)
-            row.addStretch(1)
+            row.addWidget(chip, 1)
             bl.addLayout(row)
         if isinstance(proposal, dict) and proposal:
-            card = ProposalDiffCard(proposal, lang, edits=edits)
+            card = ProposalDiffCard(proposal, lang, edits=edits, compact=self._compact)
             card.calendar_requested.connect(self.calendar_requested)
             card.apply_clicked.connect(self.proposal_apply_clicked)
             card.dismiss_clicked.connect(self.proposal_dismiss_clicked)
@@ -895,7 +1070,7 @@ class ChatBubbleWidget(QFrame):
                 row = QHBoxLayout()
                 row.addStretch(1)
                 detail = msg.get("reply_error") or ("Reply interrupted" if lang == "en" else "上次回复中断")
-                error = QLabel()
+                error = self._error = QLabel()
                 error.setTextFormat(Qt.TextFormat.PlainText)
                 error.setText(detail)
                 error.setWordWrap(True)
@@ -911,9 +1086,15 @@ class ChatBubbleWidget(QFrame):
             self._root.addStretch(1)
             self._root.addLayout(col)
         else:
-            vid = vendor_id_for_message(agent_name, model_name) if active_ui_mode() == "standard" else None
-            avatar = MoteOrbAvatar(30, msg.get("pet_mood") or "calm", avatar_id=vid)
-            self._root.addWidget(avatar, 0, Qt.AlignmentFlag.AlignTop)
+            if active_ui_mode() == "standard":
+                avatar = self._avatar = QLabel()
+                avatar.setFixedSize(16, 16)
+                avatar.setPixmap(
+                    vendor_pixmap(vendor_id_for_message(agent_name, model_name), 16, 2.0, framed=False)
+                )
+            else:
+                avatar = self._avatar = MoteOrbAvatar(22, msg.get("pet_mood") or "calm")
+            meta.insertWidget(0, avatar)
             self._root.addLayout(col)
             self._root.addStretch(1)
         self._fit()
@@ -923,23 +1104,50 @@ class ChatBubbleWidget(QFrame):
         self._fit()
 
     def _fit(self) -> None:
-        """Size the bubble to its natural text width, capped to ~74% of the row."""
+        """Leave room for the sender while reflowing with the actual chat column."""
         if self._bubble is None:
             return
         row_w = self.width() if self.width() > 50 else 900
-        cap = max(220, int(row_w * 0.74) - (40 if self._message.get("role") != "user" else 0))
-        pad = 28
+        compact = row_w < 500
+        if self._avatar:
+            self._avatar.setVisible(row_w >= 172)
+        if self._error:
+            self._error.setFixedWidth(
+                min(
+                    310,
+                    max(70, row_w - 92),
+                    self._error.fontMetrics().horizontalAdvance(self._error.text()) + 4,
+                )
+            )
+        if self._model:
+            self._model.setVisible(not compact)
+        if self._sender:
+            sender = self._sender.fontMetrics().elidedText(
+                self._full_sender, Qt.TextElideMode.ElideRight, max(70, row_w - 115)
+            )
+            self._sender.setText(sender)
+        outgoing = self._message.get("role") == "user"
+        if compact:
+            cap = max(90, row_w - (16 if outgoing else 4))
+        else:
+            cap = int(row_w * (0.74 if outgoing else 0.86))
+        margins = self._bubble.layout().contentsMargins()
+        pad = margins.left() + margins.right()
         if self._card is not None:
-            self._bubble.setFixedWidth(min(self._MAX_CARD, max(cap, 320)))
-            return
-        natural = 0
-        if self._content is not None:
-            fm = self._content.fontMetrics()
-            natural = max((fm.horizontalAdvance(line) for line in self._content.text().splitlines() or [""]), default=0) + 6
-        width = min(self._MAX_TEXT, cap, max(natural, 40) + pad)
-        for child in self._bubble.findChildren(RoundedImage):
-            width = max(width, min(cap, child.width() + pad))
-        self._bubble.setFixedWidth(int(width))
+            width = min(self._MAX_CARD, max(110, row_w - (2 if self._compact else 12)))
+        else:
+            natural = self._content.natural_width if self._content else 0
+            if self._chip:
+                natural = max(
+                    natural, self._chip.fontMetrics().horizontalAdvance(self._chip.full_text()) + 50
+                )
+            width = min(self._MAX_TEXT, cap, max(natural, 40) + pad)
+            for child in self._bubble.findChildren(RoundedImage):
+                child.fit_width(cap - pad)
+                width = max(width, min(cap, child.width() + pad))
+        self._bubble.setFixedWidth(width)
+        if self._content:
+            self._content.fit_width(width - pad)
 
 
 # ---------------------------------------------------------------------------
@@ -948,6 +1156,7 @@ class ChatBubbleWidget(QFrame):
 class _ComposerEdit(QPlainTextEdit):
     submit = Signal()
     image_received = Signal(str, bytes)
+    voice_file = Signal(str)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -959,6 +1168,9 @@ class _ComposerEdit(QPlainTextEdit):
         self.document().setDocumentMargin(2)
         self._saved_placeholder = ""
         self._ime_composing = False
+        self._wrap_timer = QTimer(self)
+        self._wrap_timer.setSingleShot(True)
+        self._wrap_timer.timeout.connect(self._autosize)
         self.document().contentsChanged.connect(self._autosize)
         self.textChanged.connect(self._sync_placeholder)
         self._autosize()
@@ -990,15 +1202,35 @@ class _ComposerEdit(QPlainTextEdit):
         super().keyPressEvent(event)
 
     @staticmethod
+    def _voice_path(source):
+        if source.hasUrls():
+            for url in source.urls():
+                if url.isLocalFile() and url.toLocalFile().lower().endswith(".wav"):
+                    return url.toLocalFile()
+        return ""
+
+    @staticmethod
     def _image_urls(source) -> list[str]:
         if not source.hasUrls():
             return []
-        return [u.toLocalFile() for u in source.urls() if u.isLocalFile() and u.toLocalFile().lower().endswith(_IMAGE_EXT)]
+        return [
+            u.toLocalFile()
+            for u in source.urls()
+            if u.isLocalFile() and u.toLocalFile().lower().endswith(_IMAGE_EXT)
+        ]
 
     def canInsertFromMimeData(self, source) -> bool:  # noqa: N802
-        return source.hasImage() or bool(self._image_urls(source)) or super().canInsertFromMimeData(source)
+        return (
+            source.hasImage()
+            or bool(self._image_urls(source) or self._voice_path(source))
+            or super().canInsertFromMimeData(source)
+        )
 
     def insertFromMimeData(self, source) -> None:  # noqa: N802
+        note = self._voice_path(source)
+        if note:
+            self.voice_file.emit(note)
+            return
         files = self._image_urls(source)
         if files:
             path = files[0]
@@ -1018,148 +1250,100 @@ class _ComposerEdit(QPlainTextEdit):
         if source.hasText():
             self.insertPlainText(source.text())
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.oldSize().width() != event.size().width():
+            # QPlainTextDocumentLayout counts wrapped lines after the viewport has resized.
+            self._wrap_timer.start(0)
+
     def _autosize(self) -> None:
         lines = max(1, int(self.document().size().height()))
         line_h = self.fontMetrics().lineSpacing()
         height = min(132, max(40, lines * line_h + 26))
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded if height >= 132 else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded if height >= 132 else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
         if self.height() != height:
             self.setFixedHeight(height)
 
 
-class _MicButton(QPushButton):
-    """Round mic button; pulses with expanding rings while recording."""
-
-    def __init__(self, parent: QWidget | None = None):
-        super().__init__(parent)
-        self.setFixedSize(38, 38)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setStyleSheet("QPushButton { background: transparent; border: none; }")
-        self._recording = False
-        self._hover = False
-        self._clock = QElapsedTimer()
-        self._clock.start()
-        self._timer = QTimer(self)
-        self._timer.setInterval(16)
-        self._timer.timeout.connect(self.update)
-
-    def set_recording(self, recording: bool) -> None:
-        self._recording = bool(recording)
-        if self._recording:
-            self._clock.restart()
-            self._timer.start()
-        else:
-            self._timer.stop()
-        self.update()
-
-    def enterEvent(self, event) -> None:  # noqa: N802
-        self._hover = True
-        self.update()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event) -> None:  # noqa: N802
-        self._hover = False
-        self.update()
-        super().leaveEvent(event)
-
-    def paintEvent(self, _event) -> None:  # noqa: N802
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        c = QPointF(self.width() / 2, self.height() / 2)
-        p.setPen(Qt.PenStyle.NoPen)
-        if self._recording:
-            t = self._clock.elapsed() / 1000.0
-            for k in range(2):
-                u = (t / 1.1 + k * 0.5) % 1.0
-                col = QColor(COLORS["danger"])
-                col.setAlphaF(0.32 * (1 - u))
-                p.setBrush(col)
-                rad = 13 + 6 * u
-                p.drawEllipse(c, rad, rad)
-            p.setBrush(QColor(COLORS["danger"]))
-            p.drawEllipse(c, 15, 15)
-            p.drawPixmap(int(c.x() - 9), int(c.y() - 9), icon_pixmap("mic", "#FFFFFF", 18))
-        else:
-            p.setBrush(QColor("#E2EEEA" if self._hover else COLORS["soft"]))
-            p.drawEllipse(c, 17, 17)
-            p.drawPixmap(int(c.x() - 9), int(c.y() - 9),
-                         icon_pixmap("mic", COLORS["brand"] if self._hover else COLORS["muted"], 18))
-        if not self.isEnabled():
-            p.setBrush(QColor(255, 255, 255, 120))
-            p.drawEllipse(c, 18, 18)
-
-
 class MultimodalInputBar(QFrame):
     send_text = Signal(str)
+    send_voice = Signal(str)
+    cancel_voice = Signal()
+    voice_state_changed = Signal(str)
+    voice_file = Signal(str)
     voice_record_toggled = Signal(bool)
-    voice_sample_requested = Signal()
     image_attached = Signal(str, bytes, str)
     quick_signal_clicked = Signal(str, dict)
 
     def __init__(self, lang: str = "zh", parent: QWidget | None = None):
         super().__init__(parent)
-        self.setObjectName("Card")
+        self.setObjectName("Transparent")
         self._lang = normalize_lang(lang)
         self._busy = False
         self._recording = False
+        self._voice_stage = "idle"
+        self._waiting_turns = 0
+        self._has_dictation = False
         self._status_text = ""
+        self._elapsed = QElapsedTimer()
+        self._elapsed_timer = QTimer(self)
+        self._elapsed_timer.setInterval(200)
+        self._elapsed_timer.timeout.connect(self._update_elapsed)
         self._attachment: tuple[str, bytes] | None = None
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 10, 12, 10)
-        root.setSpacing(8)
+        root.setContentsMargins(22, 0, 22, 22)
+        root.setSpacing(10)
 
-        # quick strip
-        strip_host = QWidget(self)
-        strip_host.setObjectName("Transparent")
-        strip = FlowLayout(strip_host, 6, 6)
-        self._prompt_btns: dict[str, QPushButton] = {}
-        for key in ("p_plan", "p_next", "p_split"):
-            btn = make_button("", "ChipButton", icon="sparkle", icon_color=COLORS["brand"], icon_size=12)
-            btn.clicked.connect(lambda _=False, k=key: self.prefill_text(_t(f"{k}_text", self._lang)))
-            install_motion(btn, rest_y=1.0, hover_y=3.8, press_y=0.0)
-            self._prompt_btns[key] = btn
-            strip.addWidget(btn)
-        self._sample_btn = make_button("", "ChipButton", icon="wave", icon_color=COLORS["info"], icon_size=12)
-        self._sample_btn.clicked.connect(self.voice_sample_requested)
-        install_motion(self._sample_btn, rest_y=1.0, hover_y=3.8, press_y=0.0)
-        strip.addWidget(self._sample_btn)
-        sig_specs = [
-            ("running_late", "q_late", "clock", COLORS["warning"]),
-            ("low_energy", "q_low", "battery", COLORS["violet"]),
-            ("urgent_dropin", "q_urgent", "bolt", COLORS["danger"]),
-            ("finished_early", "q_early", "check", COLORS["brand"]),
-            ("push_tomorrow", "q_tomorrow", "moon", COLORS["info"]),
-        ]
-        self._signal_btns: dict[str, tuple[QPushButton, str]] = {}
-        for signal, key, icon, color in sig_specs:
-            btn = make_button("", "ChipButton", icon=icon, icon_color=color, icon_size=12)
-            btn.clicked.connect(lambda _=False, s=signal: self._on_signal(s))
-            install_motion(btn, rest_y=1.0, hover_y=3.8, press_y=0.0)
-            self._signal_btns[signal] = (btn, key)
-            strip.addWidget(btn)
-        root.addWidget(strip_host)
-
-        # recording status
-        self._rec_row = QFrame(self)
-        self._rec_row.setStyleSheet(f"QFrame {{ background: {COLORS['danger_soft']}; border-radius: 10px; }}"
-                                    " QLabel { background: transparent; }")
-        rl = QHBoxLayout(self._rec_row)
-        rl.setContentsMargins(10, 5, 6, 5)
-        rl.setSpacing(8)
-        dot = QLabel(self._rec_row)
-        dot.setFixedSize(8, 8)
-        dot.setStyleSheet(f"background: {COLORS['danger']}; border-radius: 4px;")
-        self._rec_label = QLabel(self._rec_row)
-        self._rec_label.setStyleSheet(f"color: #C23B33; font-size: 12px; font-weight: 600;")
-        self._rec_sample = make_button("", "LinkButton")
-        self._rec_sample.clicked.connect(self.voice_sample_requested)
-        rl.addWidget(dot)
-        rl.addWidget(self._rec_label, 1)
-        rl.addWidget(self._rec_sample)
-        self._rec_row.hide()
-        root.addWidget(self._rec_row)
+        # Keep less frequent actions under + so the microphone stays in the field.
+        self._add = make_icon_button("plus", size=21)
+        self._add.setFixedSize(40, 40)
+        self._add.setStyleSheet("""
+            QPushButton {background:transparent;border:1px solid transparent;border-radius:8px;}
+            QPushButton:focus {border-color:#A34837;}
+            QPushButton:hover {background:rgba(255,255,255,185);}
+            QPushButton:pressed {background:#F1E4D7;}
+            QPushButton:focus {border:1px solid #AB5428;}
+        """)
+        menu = self._menu = GlassMenu(self._add)
+        self._add.clicked.connect(self._show_add_menu)
+        self._attachment_action = menu.addAction(
+            make_icon("image", COLORS["ink"], 17), "", self._pick_attachment
+        )
+        menu.addSeparator()
+        self._prompts = {}
+        for key, icon in (
+            ("p_chat", "chat"),
+            ("p_next", "arrow_right"),
+            ("p_plan", "calendar"),
+            ("p_split", "steps"),
+        ):
+            action = menu.addAction(make_icon(icon, COLORS["ink"], 16), "")
+            action.triggered.connect(lambda _=False, k=key: self.prefill_text(_t(f"{k}_text", self._lang)))
+            self._prompts[key] = action
+        menu.addSeparator()
+        self._signal_btns: dict[str, tuple[QAction, str]] = {}
+        for signal, key, icon in (
+            ("running_late", "q_late", "clock"),
+            ("low_energy", "q_low", "battery"),
+            ("urgent_dropin", "q_urgent", "bolt"),
+            ("finished_early", "q_early", "check"),
+            ("push_tomorrow", "q_tomorrow", "moon"),
+        ):
+            action = menu.addAction(make_icon(icon, COLORS["ink"], 16), "")
+            action.triggered.connect(lambda _=False, s=signal: self._on_signal(s))
+            self._signal_btns[signal] = (action, key)
+        self._cancel = make_icon_button("close", size=18, color="#944824")
+        self._cancel.setFixedSize(40, 40)
+        self._cancel.clicked.connect(self.cancel_voice)
+        self._rec_time = QLabel()
+        self._rec_time.setStyleSheet(
+            f"color:{COLORS['brand_text']};font-family:{MONO_STACK};font-weight:600;background:transparent;font-size:13px;"
+        )
+        self._rec_time.setMinimumWidth(40)
 
         # attachment chip
         self._attach_row = QFrame(self)
@@ -1174,7 +1358,7 @@ class MultimodalInputBar(QFrame):
         names = QVBoxLayout()
         names.setSpacing(0)
         self._attach_name = ElidedLabel("", "H3", self._attach_row)
-        self._attach_meta = make_label("", "Subtle")
+        self._attach_meta = ElidedLabel("", "Subtle")
         names.addWidget(self._attach_name)
         names.addWidget(self._attach_meta)
         self._attach_remove = make_icon_button("close", size=14)
@@ -1186,29 +1370,33 @@ class MultimodalInputBar(QFrame):
         root.addWidget(self._attach_row)
 
         # composer row
-        row = QHBoxLayout()
-        row.setSpacing(6)
-        self._photo_btn = make_icon_button("image", size=18)
-        self._photo_btn.setFixedSize(38, 38)
-        self._photo_btn.clicked.connect(self._pick_photo)
-        self._mic_btn = _MicButton(self)
+        composer = self._field = MessageField(self)
+        self._embedded = False
+        QGridLayout(composer)
+        self._mic_btn = DictationButton(composer)
         self._mic_btn.clicked.connect(self._on_mic)
         self._edit = _ComposerEdit(self)
+        self._field.setFocusProxy(self._edit)
+        self._edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._edit.submit.connect(self._on_send)
         self._edit.image_received.connect(self._set_attachment)
+        self._edit.voice_file.connect(self.voice_file)
         self._edit.textChanged.connect(self._sync_send)
         self._send_btn = QPushButton(self)
         self._send_btn.setObjectName("SendButton")
+        self._send_btn.setFixedSize(36, 36)
         self._send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._send_btn.setIcon(make_icon("send", "#FFFFFF", 18))
         self._send_btn.setIconSize(QSize(18, 18))
+        self._send_btn.setStyleSheet("""
+            QPushButton#SendButton {background:#A34837; border:1px solid transparent; border-radius:9px;}
+            QPushButton#SendButton:hover {background:#8F3E30;}
+            QPushButton#SendButton:focus {border-color:#54231B;}
+            QPushButton#SendButton:disabled {background:#E7DBD0;}
+        """)
         self._send_btn.clicked.connect(self._on_send)
-        install_motion(self._send_btn, rest_y=1.5, hover_y=4.5, press_y=0.0, shadow_color=COLORS["line"])
-        row.addWidget(self._photo_btn, 0, Qt.AlignmentFlag.AlignBottom)
-        row.addWidget(self._mic_btn, 0, Qt.AlignmentFlag.AlignBottom)
-        row.addWidget(self._edit, 1, Qt.AlignmentFlag.AlignBottom)
-        row.addWidget(self._send_btn, 0, Qt.AlignmentFlag.AlignBottom)
-        root.addLayout(row)
+        self.set_embedded(False)
+        root.addWidget(composer)
 
         self.setAcceptDrops(True)
         self.set_language(self._lang)
@@ -1216,29 +1404,84 @@ class MultimodalInputBar(QFrame):
     # -------------------------------------------------------------- public
     def set_language(self, lang: str) -> None:
         lang = self._lang = normalize_lang(lang)
-        for key, btn in self._prompt_btns.items():
+        for key, action in self._prompts.items():
+            action.setText(_t(key, lang))
+            action.setToolTip(_t(f"{key}_text", lang))
+        self._rec_time.setAccessibleName(pick(lang, "录音时长", "Recording duration"))
+        self._edit.setAccessibleName(_t("ph", lang))
+        self._edit.setToolTip(_t("ph_tip", lang))
+        for btn, key in self._signal_btns.values():
             btn.setText(_t(key, lang))
-            btn.setToolTip(_t(f"{key}_text", lang))
-        self._sample_btn.setText(_t("voice_sample", lang))
-        self._sample_btn.setToolTip(_t("voice_sample_tip", lang))
-        for _signal, (btn, key) in self._signal_btns.items():
-            btn.setText(_t(key, lang))
-        self._photo_btn.setToolTip(_t("photo", lang))
+        self._add.setToolTip(pick(lang, "添加附件和快捷操作", "Attachments and quick actions"))
+        self._attachment_action.setText(_t("photo", lang))
         self._send_btn.setToolTip(_t("send", lang))
         self._attach_remove.setToolTip(_t("remove", lang))
-        self._rec_sample.setText(_t("use_sample", lang))
+        self._cancel.setToolTip(pick(lang, "取消录音  Esc", "Discard recording  Esc"))
+        for button in (self._add, self._send_btn, self._attach_remove, self._cancel):
+            button.setAccessibleName(button.toolTip())
         self._refresh_state()
 
-    def set_recording(self, recording: bool, status_text: str = "") -> None:
-        self._recording = bool(recording)
-        self._status_text = status_text or ""
+    def _show_add_menu(self):
+        for action in self._prompts.values():
+            action.setEnabled(not self.text().strip() and not self._attachment)
+        point = self._add.mapToGlobal(self._add.rect().topLeft())
+        point.setY(point.y() - self._menu.sizeHint().height() - 8)
+        if point.y() < self.screen().availableGeometry().top() + 6:
+            point = self._add.mapToGlobal(self._add.rect().bottomLeft())
+            point.setY(point.y() + 6)
+        self._menu.popup(point)
+
+    def set_stage(self, stage, status=""):
+        previous = self._voice_stage
+        self._voice_stage = stage
+        self._recording = stage not in ("idle", "review")
+        self._status_text = status
+        if stage != "conversation":
+            self._waiting_turns = 0
+        if stage in ("recording", "conversation") and previous != stage:
+            self._elapsed.start()
+            self._elapsed_timer.start()
+            self._update_elapsed()
+        elif stage not in ("recording", "conversation"):
+            self._elapsed_timer.stop()
         self._refresh_state()
+        self.voice_state_changed.emit(stage)
+
+    def set_waiting_turns(self, count: int):
+        if self._voice_stage == "conversation" and self._waiting_turns != count:
+            self._waiting_turns = count
+            self._refresh_state()
+
+    def _update_elapsed(self):
+        seconds = max(0, self._elapsed.elapsed() // 1000)
+        self._rec_time.setText(f"{seconds // 60:02d}:{seconds % 60:02d}")
+
+    def accept_transcript(self, text):
+        # A dictation is one undoable edit. It must not replace a typed
+        # draft, a pending attachment, or text entered while decoding.
+        text = text.strip()
+        if not text:
+            self.set_stage("idle")
+            return
+        cursor = self._edit.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        cursor.insertText((" " if self.text() and not self.text()[-1].isspace() else "") + text)
+        self._edit.setTextCursor(cursor)
+        self._has_dictation = True
+        self.set_stage("review")
+        self._edit.setFocus()
+
+    def set_recording(self, recording, status_text=""):
+        self.set_stage("recording" if recording else "idle", status_text)
 
     def set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
         self._refresh_state()
 
     def prefill_text(self, text: str) -> None:
+        self._has_dictation = False
+        if self._voice_stage == "review":
+            self.set_stage("idle")
         self._edit.setPlainText(text or "")
         cursor = self._edit.textCursor()
         cursor.movePosition(cursor.MoveOperation.End)
@@ -1261,30 +1504,92 @@ class MultimodalInputBar(QFrame):
         self._refresh_state()
 
     # ------------------------------------------------------------- private
+    def set_embedded(self, embedded: bool):
+        """A separate line for controls keeps the whole narrow column available for typing."""
+        self._embedded = embedded
+        grid = self._field.layout()
+        for _ in range(grid.count()):
+            grid.takeAt(0)
+        for i in range(6):
+            grid.setColumnStretch(i, 0)
+        if embedded:
+            grid.setContentsMargins(8, 5, 8, 7)
+            grid.setHorizontalSpacing(2)
+            grid.setVerticalSpacing(1)
+            grid.addWidget(self._edit, 0, 0, 1, 5)
+            grid.addWidget(self._add, 1, 0)
+            grid.addWidget(self._cancel, 1, 0)
+            grid.setColumnStretch(1, 1)
+            grid.addWidget(self._rec_time, 1, 2)
+            grid.addWidget(self._mic_btn, 1, 3)
+            grid.addWidget(self._send_btn, 1, 4)
+        else:
+            grid.setContentsMargins(10, 8, 10, 8)
+            grid.setSpacing(4)
+            grid.setColumnStretch(2, 1)
+            for i, widget in enumerate(
+                (self._add, self._cancel, self._edit, self._rec_time, self._mic_btn, self._send_btn)
+            ):
+                grid.addWidget(widget, 0, i)
+        self._refresh_state()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._rec_time.setVisible(
+            self._voice_stage == "conversation"
+            or (self._voice_stage == "recording" and (self.width() > 223 or not self._embedded))
+        )
+
     def _refresh_state(self) -> None:
         lang = self._lang
-        self._mic_btn.set_recording(self._recording)
-        self._mic_btn.setToolTip(_t("mic_stop" if self._recording else "mic", lang))
-        self._rec_row.setVisible(self._recording)
-        self._rec_label.setText(self._status_text or _t("listening", lang))
-        if self._busy:
-            self._edit.setPlaceholderText(_t("ph_busy", lang))
+        active = self._recording
+        live = self._voice_stage == "recording"
+        talking = self._voice_stage == "conversation"
+        self._field.set_active(active)
+        self._mic_btn.set_stage(self._voice_stage, lang)
+        color = COLORS["brand_text"] if active else COLORS["subtle"]
+        if self._edit.property("hintColor") != color:
+            self._edit.setProperty("hintColor", color)
+            self._edit.setStyleSheet("QPlainTextEdit#Composer {placeholder-text-color:" + color + ";}")
+        self._mic_btn.setEnabled(active or not self._busy)
+        self._add.setEnabled(not self._busy and not active)
+        self._add.setVisible(not live and not talking)
+        self._cancel.setVisible(live)
+        self._rec_time.setVisible(talking or (live and (self.width() > 223 or not self._embedded)))
+        if talking:
+            count = self._waiting_turns
+            if count:
+                placeholder = pick(lang, f"正在听 · {count} 句待发送", f"Listening · {count} queued")
+            else:
+                placeholder = pick(lang, "正在听，停顿后自动发送", "Listening · Auto-send")
+        elif live:
+            placeholder = pick(lang, "正在听写…", "Dictating…")
+        elif active:
+            placeholder = self._status_text or pick(lang, "正在转写…", "Transcribing…")
         elif self._attachment:
-            self._edit.setPlaceholderText(_t("ph_image", lang))
+            placeholder = _t("ph_image", lang)
         else:
-            self._edit.setPlaceholderText(_t("ph", lang))
-        for btn, _key in self._signal_btns.values():
-            btn.setEnabled(not self._busy)
-        for btn in (self._mic_btn, self._sample_btn, self._rec_sample, self._photo_btn):
-            btn.setEnabled(not self._busy)
+            placeholder = (
+                pick(lang, "给助手发消息…", "Message your assistant…") if self._embedded else _t("ph", lang)
+            )
+        self._edit.setPlaceholderText(placeholder)
+        self._edit.setAccessibleDescription(placeholder)
         self._sync_send()
 
     def _sync_send(self) -> None:
         has_content = bool(self._edit.toPlainText().strip()) or self._attachment is not None
-        self._send_btn.setEnabled(has_content and not self._busy)
+        if has_content and self._voice_stage == "conversation":
+            self.cancel_voice.emit()
+        if not self.text().strip() and self._has_dictation:
+            self._has_dictation = False
+            if self._voice_stage == "review":
+                self.set_stage("idle")
+        self._mic_btn.set_primary(not has_content)
+        self._send_btn.setVisible(has_content and not self._recording)
+        self._send_btn.setEnabled(has_content and not self._busy and not self._recording)
 
     def _on_send(self) -> None:
-        if self._busy:
+        if self._busy or self._recording:
             return
         text = self._edit.toPlainText().strip()
         if self._attachment is not None:
@@ -1294,13 +1599,17 @@ class MultimodalInputBar(QFrame):
             self.image_attached.emit(name, raw, text)
             return
         if text:
+            voice = self._has_dictation
             self._edit.clear()
-            self.send_text.emit(text)
+            if voice:
+                self.send_voice.emit(text)
+            else:
+                self.send_text.emit(text)
 
     def _on_mic(self) -> None:
-        new_state = not self._recording
-        self.set_recording(new_state)
-        self.voice_record_toggled.emit(new_state)
+        if self._busy and not self._recording:
+            return
+        self.voice_record_toggled.emit(not self._recording)
 
     def _on_signal(self, signal: str) -> None:
         if signal == "urgent_dropin":
@@ -1311,9 +1620,14 @@ class MultimodalInputBar(QFrame):
         payload = {"minutes_delta": 45} if signal == "running_late" else {}
         self.quick_signal_clicked.emit(signal, payload)
 
-    def _pick_photo(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, _t("pick_title", self._lang), "", _t("pick_filter", self._lang))
+    def _pick_attachment(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, _t("pick_title", self._lang), "", _t("pick_filter", self._lang)
+        )
         if not path:
+            return
+        if path.lower().endswith(".wav"):
+            self.voice_file.emit(path)
             return
         try:
             with open(path, "rb") as fh:
@@ -1328,10 +1642,17 @@ class MultimodalInputBar(QFrame):
         pm = QPixmap()
         if pm.loadFromData(bytes(raw)):
             dpr = self.devicePixelRatioF()
-            thumb = pm.scaled(QSize(40, 40) * dpr, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                              Qt.TransformationMode.SmoothTransformation)
-            thumb = thumb.copy(int((thumb.width() - 40 * dpr) / 2), int((thumb.height() - 40 * dpr) / 2),
-                               int(40 * dpr), int(40 * dpr))
+            thumb = pm.scaled(
+                QSize(40, 40) * dpr,
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            thumb = thumb.copy(
+                int((thumb.width() - 40 * dpr) / 2),
+                int((thumb.height() - 40 * dpr) / 2),
+                int(40 * dpr),
+                int(40 * dpr),
+            )
             thumb.setDevicePixelRatio(dpr)
             rounded = QPixmap(thumb.size())
             rounded.setDevicePixelRatio(dpr)
@@ -1351,7 +1672,7 @@ class MultimodalInputBar(QFrame):
         kb = len(raw) / 1024
         size_txt = f"{kb / 1024:.1f} MB" if kb > 1024 else f"{kb:.0f} KB"
         self._attach_name.set_full_text(self._attachment[0])
-        self._attach_meta.setText(size_txt + dims)
+        self._attach_meta.set_full_text(size_txt + dims)
         self._attach_row.show()
         self._refresh_state()
         self._edit.setFocus()
@@ -1359,14 +1680,14 @@ class MultimodalInputBar(QFrame):
     # drag & drop onto the whole bar
     def dragEnterEvent(self, event) -> None:  # noqa: N802
         md = event.mimeData()
-        if md.hasImage() or _ComposerEdit._image_urls(md):
+        if md.hasImage() or _ComposerEdit._image_urls(md) or _ComposerEdit._voice_path(md):
             event.acceptProposedAction()
         else:
             super().dragEnterEvent(event)
 
     def dropEvent(self, event) -> None:  # noqa: N802
         md = event.mimeData()
-        if md.hasImage() or _ComposerEdit._image_urls(md):
+        if md.hasImage() or _ComposerEdit._image_urls(md) or _ComposerEdit._voice_path(md):
             self._edit.insertFromMimeData(md)
             event.acceptProposedAction()
         else:
@@ -1376,12 +1697,33 @@ class MultimodalInputBar(QFrame):
 # ---------------------------------------------------------------------------
 # Chat page
 # ---------------------------------------------------------------------------
+class _MessageScrollArea(OverlayScrollArea):
+    """Keep the newest proposal in view while resizing at the end of a thread."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        bar = self.verticalScrollBar()
+        self._last_maximum = bar.maximum()
+        bar.rangeChanged.connect(self._range_changed)
+
+    def _range_changed(self, minimum, maximum):
+        # Wrapping text and laying out proposal rows may finish several
+        # layout passes after resize. Follow each pass only at the tail.
+        bar = self.verticalScrollBar()
+        at_end = bar.value() >= self._last_maximum - 3
+        self._last_maximum = maximum
+        if at_end:
+            bar.setValue(maximum)
+
+
 class AIChatPage(QWidget):
+    send_voice = Signal(str)
+    cancel_voice = Signal()
+    plan_visibility_changed = Signal()
     retry_requested = Signal(str)
     calendar_requested = Signal(str)
     send_text = Signal(str)
     voice_record_toggled = Signal(bool)
-    voice_sample_requested = Signal()
     image_attached = Signal(str, bytes, str)
     quick_signal_clicked = Signal(str, dict)
     proposal_apply_clicked = Signal(str)
@@ -1393,6 +1735,7 @@ class AIChatPage(QWidget):
 
     def __init__(self, lang: str = "zh", parent: QWidget | None = None):
         super().__init__(parent)
+        self._embedded = False
         self.setObjectName("Canvas")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._lang = normalize_lang(lang)
@@ -1408,49 +1751,67 @@ class AIChatPage(QWidget):
         self._ui_mode = active_ui_mode()
         self._busy = False
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(28, 18, 28, 18)
-        root.setSpacing(10)
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 56, 0, 0)
+        outer.setSpacing(0)
+        self._pane = QWidget(self)
+        self._pane.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        outer.addWidget(self._pane, 1)
+        self._plan_preference: bool | None = None
+        self._aside = QVBoxLayout()
+        outer.addLayout(self._aside)
 
-        header = QHBoxLayout()
-        header.setSpacing(12)
-        self.pet = MotePetWidget("compact", self)
-        header.addWidget(self.pet, 0, Qt.AlignmentFlag.AlignVCenter)
-        titles = QVBoxLayout()
-        titles.setSpacing(2)
-        self._title = make_label("", "H1")
-        self._whisper = ElidedLabel("", "Muted", self)
-        titles.addStretch(1)
-        titles.addWidget(self._title)
-        titles.addWidget(self._whisper)
-        titles.addStretch(1)
-        header.addLayout(titles, 1)
-        self._agent_btn = make_button("", "SecondaryButton", icon="nodes", icon_color=COLORS["brand"])
+        page = self._page_layout = QVBoxLayout(self._pane)
+        page.setContentsMargins(2, 0, 2, 0)
+        page.setSpacing(10)
+        root = self._conversation = QVBoxLayout()
+        root.setContentsMargins(22, 0, 22, 0)
+        root.setSpacing(0)
+        page.addLayout(root, 1)
+
+        self.toolbar = QWidget(self)
+        header = QHBoxLayout(self.toolbar)
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(8)
+        header.addStretch()
+        self._agent_btn = make_button(
+            "", "GhostButton", icon="chevron_down", icon_color=COLORS["muted"], icon_size=15
+        )
+        self._agent_btn.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        self._agent_btn.setStyleSheet("""
+            QPushButton {border:1px solid transparent; background:transparent;
+                         border-radius:7px; padding:0 6px; font-size:13px; font-weight:600;}
+            QPushButton:hover {background:#F2F0ED;}
+            QPushButton:pressed {background:#E9E6E2;}
+            QPushButton:focus {border-color:#A34837;}
+        """)
+        self._agent_btn.setFixedHeight(32)
         self._agent_btn.clicked.connect(self.open_agents_requested)
-        install_motion(self._agent_btn, rest_y=1.2, hover_y=4.2, press_y=0.0)
         self._model_combo = ModelPicker(self)
         self._model_combo.setEditable(True)
         self._model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self._model_combo.setFixedWidth(260)
-        self._model_combo.setFixedHeight(34)
+        self._model_combo.setFixedHeight(32)
+        self._model_combo.setStyleSheet("""
+            QComboBox {background:#F3F1EE; border:1px solid transparent; border-radius:7px; padding:3px 24px 3px 8px; font-size:12px;}
+            QComboBox:focus {border-color:#A34837;}
+        """)
         self._model_combo.activated.connect(self._on_model_picked)
         if self._model_combo.lineEdit() is not None:
             self._model_combo.lineEdit().returnPressed.connect(self._on_model_picked)
         self._model_combo.hide()
         self._strict_badge = make_badge("", "brand")
-        self._strict_badge.setParent(self)
+        self._strict_badge.setParent(self.toolbar)
         self._strict_badge.hide()
         self._clear_btn = make_icon_button("broom", size=18)
-        self._clear_btn.setFixedSize(38, 38)
+        self._clear_btn.setFixedSize(32, 32)
         self._clear_btn.clicked.connect(self.clear_chat_requested)
-        install_motion(self._clear_btn, rest_y=1.0, hover_y=3.5, press_y=0.0)
-        header.addWidget(self._strict_badge, 0, Qt.AlignmentFlag.AlignVCenter)
-        header.addWidget(self._model_combo, 0, Qt.AlignmentFlag.AlignVCenter)
-        header.addWidget(self._agent_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-        header.addWidget(self._clear_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-        root.addLayout(header)
+        header.addWidget(self._agent_btn)
+        header.addWidget(self._model_combo)
+        header.addStretch()
+        header.addWidget(self._clear_btn)
 
-        self._scroll = QScrollArea(self)
+        self._scroll = _MessageScrollArea(self)
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -1462,34 +1823,15 @@ class AIChatPage(QWidget):
         self._scroll.setWidget(content)
         root.addWidget(self._scroll, 1)
 
-        # empty state
-        self._empty = QWidget(content)
-        self._empty.setObjectName("Transparent")
-        el = QVBoxLayout(self._empty)
-        el.setContentsMargins(60, 40, 60, 20)
-        el.setSpacing(10)
-        self.hero_pet = MotePetWidget("hero", self._empty)
-        el.addWidget(self.hero_pet, 0, Qt.AlignmentFlag.AlignHCenter)
-        self._empty_title = make_label("", "Display")
-        self._empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._empty_body = make_label("", "Muted", wrap=True)
-        self._empty_body.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        el.addWidget(self._empty_title)
-        el.addWidget(self._empty_body)
-        sug = QHBoxLayout()
-        sug.setSpacing(8)
-        sug.addStretch(1)
-        self._empty_chips: dict[str, QPushButton] = {}
-        for key in ("p_plan", "p_next", "p_split"):
-            chip = make_button("", "ChipButton", icon="sparkle", icon_color=COLORS["brand"], icon_size=12)
-            chip.clicked.connect(lambda _=False, k=key: self.input_bar.prefill_text(_t(f"{k}_text", self._lang)))
-            install_motion(chip, rest_y=1.2, hover_y=4.2, press_y=0.0)
-            self._empty_chips[key] = chip
-            sug.addWidget(chip)
-        sug.addStretch(1)
-        el.addSpacing(6)
-        el.addLayout(sug)
+        page.addStretch(1)
+        self._intro = make_label("", "H1", parent=self._pane)
+        self._intro.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._intro.setStyleSheet("font-size:26px;font-weight:600;color:#2B2927;padding-bottom:16px;")
+        page.addWidget(self._intro)
 
+        self._empty_hint = make_label("", "Muted", wrap=True, parent=content)
+        self._empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_hint.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         # typing indicator
         self._typing = QWidget(content)
         self._typing.setObjectName("Transparent")
@@ -1512,11 +1854,17 @@ class AIChatPage(QWidget):
 
         self.input_bar = MultimodalInputBar(self._lang, self)
         self.input_bar.send_text.connect(self.send_text)
+        self.input_bar.send_voice.connect(self.send_voice)
+        self.input_bar.cancel_voice.connect(self.cancel_voice)
+        self.input_bar.voice_state_changed.connect(self._sync_voice)
         self.input_bar.voice_record_toggled.connect(self.voice_record_toggled)
-        self.input_bar.voice_sample_requested.connect(self.voice_sample_requested)
         self.input_bar.image_attached.connect(self.image_attached)
         self.input_bar.quick_signal_clicked.connect(self.quick_signal_clicked)
-        root.addWidget(self.input_bar)
+        page.addWidget(self.input_bar)
+        page.addStretch(1)
+        self.plan = TodayPanel(self)
+        self._aside.addWidget(self.plan)
+        self.plan.set_language(self._lang)
 
         self._retranslate()
         self._rebuild()
@@ -1548,10 +1896,11 @@ class AIChatPage(QWidget):
                     self._bubbles[i].update_message(new[i])
             self._messages = new
             self._signatures = sigs
-            self._detach_tail()
-            for m in new[len(old):]:
-                self._list.addWidget(self._make_bubble(m))
-            self._attach_tail()
+            if len(new) > len(old):
+                self._detach_tail()
+                for m in new[len(old) :]:
+                    self._list.addWidget(self._make_bubble(m))
+                self._attach_tail()
         else:
             self._messages, self._signatures = new, sigs
             self._rebuild()
@@ -1561,14 +1910,12 @@ class AIChatPage(QWidget):
                     bubble.retry_btn.setEnabled(False)
                 if bubble.proposal_card():
                     bubble.proposal_card().setEnabled(False)
-        scroll_to_bottom_later(self._scroll)
+        self._sync_home()
+        if len(new) > len(old):
+            self.scroll_to_bottom()
 
     def set_pet(self, pet: dict) -> None:
         self._pet = dict(pet or {})
-        mood = self._pet.get("mood") or "calm"
-        if not self._busy:
-            self.pet.set_mood(mood)
-        self.hero_pet.set_mood(mood)
         self._update_whisper()
 
     def set_active_agent(self, agent: dict | None) -> None:
@@ -1576,7 +1923,9 @@ class AIChatPage(QWidget):
         self._update_agent()
         self._update_whisper()
 
-    def set_model_catalog(self, catalog: dict[str, list[str]], endpoints: dict[str, str] | None = None) -> None:
+    def set_model_catalog(
+        self, catalog: dict[str, list[str]], endpoints: dict[str, str] | None = None
+    ) -> None:
         self._model_endpoints = endpoints or {}
         self._model_catalog = {str(k): list(v) for k, v in (catalog or {}).items()}
         self._update_agent()
@@ -1596,8 +1945,109 @@ class AIChatPage(QWidget):
         self._rebuild()
 
     def scroll_to_bottom(self) -> None:
-        """Scroll message list cleanly to the very bottom (handles deferred layout heights on page switch)."""
-        scroll_to_bottom_later(self._scroll)
+        bar = self._scroll.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._update_margins()
+
+    def set_embedded(self, embedded: bool):
+        self._embedded = embedded
+        self.setObjectName("ChatPane" if embedded else "Canvas")
+        self.setStyleSheet(
+            f"QWidget#ChatPane {{background:{COLORS['conversation']};border-left:1px solid {COLORS['hairline']};}}"
+            if embedded
+            else ""
+        )
+        self.layout().setContentsMargins(0, 104 if embedded else 56, 0, 0)
+        self._conversation.setContentsMargins(*((10, 0, 4, 0) if embedded else (24, 0, 24, 0)))
+        self._list.setContentsMargins(*((4, 8, 10, 12) if embedded else (2, 8, 10, 12)))
+        self.input_bar.set_embedded(embedded)
+        for bubble in self._bubbles:
+            bubble.set_compact(embedded)
+        self.input_bar.layout().setContentsMargins(*((10, 4, 10, 12) if embedded else (24, 0, 24, 24)))
+        self._update_margins()
+
+    def plan_visible(self):
+        return not self.plan.isHidden()
+
+    def toggle_plan(self):
+        self._plan_preference = not self.plan_visible()
+        self._update_margins()
+
+    def _update_margins(self):
+        show = self.width() >= 1080 if self._plan_preference is None else self._plan_preference
+        show = show and not self._embedded
+        changed = self.plan_visible() != show
+        self.plan.setFixedWidth(256 if self.width() < 1060 else 293)
+        self.plan.setVisible(show)
+        self._aside.setContentsMargins(0, 2, 14 if show else 0, 14)
+        self._sync_home()
+        if changed:
+            self.plan_visibility_changed.emit()
+
+    def align_toolbar(self):
+        # Center the assistant picker over the conversation. At narrow
+        # widths the flexible gaps disappear before any controls clip.
+        if self._embedded:
+            self.toolbar.setGeometry(10, 64, max(0, self.width() - 22), 32)
+        actions = 0 if self._clear_btn.isHidden() else self._clear_btn.width() + 8
+        budget = self.toolbar.width() - actions
+        custom = self._agent and self._agent.get("id") not in ("agent_builtin", "agent_noisy")
+        paired = bool(custom and (not self._embedded or budget >= 212))
+        self._model_combo.setVisible(paired)
+        name_limit = max(92, min(225, (budget - 8) // 2)) if paired else min(225, max(92, budget))
+        self._agent_btn.setMaximumWidth(name_limit)
+        self._update_agent_name()
+        group = min(self._agent_btn.sizeHint().width(), name_limit)
+        if paired:
+            self._model_combo.setFixedWidth(max(96, min(235, budget - group - 8)))
+            group += self._model_combo.width() + 8
+        if self._embedded:
+            self.toolbar.layout().setStretch(0, 0)
+            self.toolbar.layout().setStretch(3, 1)
+            return
+        free = budget - group
+        available = self.width() - (self.plan.width() + 14 if self.plan_visible() else 0)
+        center = available // 2 - self.toolbar.x()
+        left = max(1, min(free - 1, center - group // 2))
+        self.toolbar.layout().setStretch(0, left)
+        self.toolbar.layout().setStretch(3, max(1, free - left))
+
+    def focus_composer(self):
+        self.input_bar._edit.setFocus(Qt.FocusReason.ShortcutFocusReason)
+
+    def _sync_voice(self, stage):
+        for control in (self._agent_btn, self._model_combo, self._clear_btn):
+            control.setEnabled(not self.input_bar._recording and not self._busy)
+
+    def set_level(self, value):
+        self.input_bar._mic_btn.push_level(value)
+
+    def _sync_home(self):
+        # The database seeds a single greeting on first use. Retain it in
+        # history and show it with the first exchange.
+        home = not self._messages or (
+            len(self._messages) == 1
+            and self._messages[0].get("role") == "assistant"
+            and not self._messages[0].get("proposal")
+            and (self._messages[0].get("content") or "").startswith(
+                ("你好，我是 Mote。把挂心", "欢迎回来！实验报告快到期了。")
+            )
+        )
+        home = home and not self._embedded
+        self._scroll.setVisible(not home)
+        self._empty_hint.setVisible(self._embedded and not self._messages and self._typing.isHidden())
+        self._intro.setVisible(home)
+        # Empty conversations center the same field used below the transcript.
+        self._page_layout.setStretch(1, 9 if home else 0)
+        self._page_layout.setStretch(4, 11 if home else 0)
+        available = self.width() - (self.plan.width() + 14 if self.plan_visible() else 0)
+        side = max(2, (available - (706 if home else 908)) // 2)
+        self._page_layout.setContentsMargins(side, 0, side, 0)
+        self._clear_btn.setVisible(not home and bool(self._messages))
+        self.align_toolbar()
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
@@ -1606,6 +2056,7 @@ class AIChatPage(QWidget):
     def set_language(self, lang: str) -> None:
         self._lang = normalize_lang(lang)
         self.input_bar.set_language(self._lang)
+        self.plan.set_language(self._lang)
         self._retranslate()
         for b in self._bubbles:
             b.set_language(self._lang)
@@ -1622,17 +2073,14 @@ class AIChatPage(QWidget):
             if card:
                 card.setEnabled(not self._busy)
         self.input_bar.set_busy(self._busy)
-        self._agent_btn.setEnabled(not self._busy)
-        self._model_combo.setEnabled(not self._busy)
-        self._clear_btn.setEnabled(not self._busy)
-        self.pet.set_mood("thinking" if self._busy else (self._pet.get("mood") or "calm"))
-        if self._busy:
-            scroll_to_bottom_later(self._scroll)
+        self.plan.set_busy(self._busy)
+        self._sync_voice(self.input_bar._voice_stage)
 
     def set_replying(self, replying: bool) -> None:
         self._typing.setVisible(replying)
+        self._empty_hint.setVisible(self._embedded and not self._messages and not replying)
         if replying:
-            scroll_to_bottom_later(self._scroll)
+            self.scroll_to_bottom()
 
     def prefill_text(self, text: str) -> None:
         self.input_bar.prefill_text(text)
@@ -1641,20 +2089,29 @@ class AIChatPage(QWidget):
     @staticmethod
     def _signature(m: dict) -> tuple:
         prop = m.get("proposal") or {}
-        return (m.get("id"), m.get("content"), m.get("reply_status"), m.get("reply_error"),
-                m.get("agent_name"), m.get("model_name"),
-                prop.get("status"), prop.get("stale"),
-                prop.get("replaced_by"))
+        return (
+            m.get("id"),
+            m.get("content"),
+            m.get("reply_status"),
+            m.get("reply_error"),
+            m.get("agent_name"),
+            m.get("model_name"),
+            prop.get("status"),
+            prop.get("stale"),
+            prop.get("replaced_by"),
+        )
 
     def _make_bubble(self, m: dict) -> ChatBubbleWidget:
-        b = ChatBubbleWidget(m, self._lang)
+        b = ChatBubbleWidget(m, self._lang, compact=self._embedded)
         b.retry_requested.connect(self.retry_requested)
         b.calendar_requested.connect(self.calendar_requested)
         b.proposal_apply_clicked.connect(self.proposal_apply_clicked)
         b.proposal_dismiss_clicked.connect(self.proposal_dismiss_clicked)
         b.proposal_replan_clicked.connect(self.proposal_replan_clicked)
         b.reveal_requested.connect(
-            lambda widget: QTimer.singleShot(50, widget, lambda: self._scroll.ensureWidgetVisible(widget, 0, 10))
+            lambda widget: QTimer.singleShot(
+                50, widget, lambda: self._scroll.ensureWidgetVisible(widget, 0, 10)
+            )
         )
         self._bubbles.append(b)
         return b
@@ -1671,53 +2128,38 @@ class AIChatPage(QWidget):
 
     def _attach_tail(self) -> None:
         self._list.addWidget(self._typing)
-        self._list.addStretch(1)
+        if self._messages:
+            self._list.addStretch(1)
 
     def _rebuild(self) -> None:
-        # keep persistent widgets (empty state + typing row) alive while clearing bubbles
-        for w in (self._empty, self._typing):
-            idx = self._list.indexOf(w)
-            if idx >= 0:
-                self._list.takeAt(idx)
+        self._list.removeWidget(self._typing)
+        self._list.removeWidget(self._empty_hint)
         clear_layout(self._list)
+        self._list.addWidget(self._empty_hint)
         self._bubbles = []
-        self._empty.setVisible(not self._messages)
-        if not self._messages:
-            self._list.addWidget(self._empty)
         for m in self._messages:
             self._list.addWidget(self._make_bubble(m))
         self._attach_tail()
+        self._sync_home()
 
     def _retranslate(self) -> None:
         lang = self._lang
-        name = self._persona_en if lang == "en" else self._persona_zh
-        base_title = f"{name} Assistant" if lang == "en" else f"{name} 助手"
-        self._title.setText(base_title)
+        self._sync_voice(self.input_bar._voice_stage)
+        self._sync_home()
+        self._intro.setText(_t("empty_title", lang))
+        self._empty_hint.setText(_t("empty_title", lang))
         self._clear_btn.setToolTip(_t("clear", lang))
         self._typing_label.setText(_t("thinking", lang))
-        self._empty_title.setText(_t("empty_title", lang))
-        self._empty_body.setText(_t("empty_body", lang))
         self._model_combo.setToolTip(_t("model_tip", lang))
-        for key, chip in self._empty_chips.items():
-            chip.setText(_t(key, lang))
-        self.pet.setToolTip(name)
-        self._update_whisper()
+        self._clear_btn.setAccessibleName(self._clear_btn.toolTip())
+        self._model_combo.lineEdit().setPlaceholderText("Model ID" if lang == "en" else "选择或输入模型 ID")
         self._update_agent()
         self._update_whisper()
 
     def _update_whisper(self) -> None:
-        lang = self._lang
-        if self._ui_mode == "standard":
-            if self._agent:
-                model = str(self._agent.get("model_name") or "").strip()
-                name = str(self._agent.get("name") or "").strip()
-                self._whisper.set_full_text(f"{name} · {model}" if (name and model) else (model or name or _t("page_sub", lang)))
-            else:
-                self._whisper.set_full_text(_t("page_sub", lang))
-            return
-        pet = self._pet
-        whisper = pet.get("whisper_en") if lang == "en" else pet.get("whisper")
-        self._whisper.set_full_text(str(whisper or pet.get("whisper") or _t("page_sub", lang)))
+        name = self._persona_en if self._lang == "en" else self._persona_zh
+        whisper = self._pet.get("whisper_en" if self._lang == "en" else "whisper")
+        self._intro.setToolTip(f"{name} · {whisper}" if self._ui_mode == "companion" and whisper else "")
 
     def _on_model_picked(self, *_args) -> None:
         if not self._agent or not self._model_combo.isEnabled():
@@ -1727,29 +2169,43 @@ class AIChatPage(QWidget):
         if aid and model and model != str(self._agent.get("model_name") or "").strip():
             self.model_changed.emit(aid, model)
 
+    def _update_agent_name(self):
+        agent = self._agent or {}
+        name = str(agent.get("name") or agent.get("id") or _t("agent_none", self._lang))
+        space = min(225, self._agent_btn.maximumWidth()) - 36
+        self._agent_btn.setText(
+            self._agent_btn.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, space)
+        )
+        self._agent_btn.setAccessibleName(name + " · " + _t("agents", self._lang))
+
     def _update_agent(self) -> None:
         lang, agent = self._lang, self._agent
+        self._update_agent_name()
         if not agent:
-            self._agent_btn.setText(_t("agent_none", lang))
             self._agent_btn.setToolTip(_t("agents", lang))
-            self._strict_badge.hide()
             self._model_combo.hide()
+            self.align_toolbar()
             return
         name = str(agent.get("name") or agent.get("id") or "Agent")
-        self._agent_btn.setText(name if len(name) <= 22 else name[:20] + "…")
         tip = f"{name}\n{agent.get('provider', '')} · {agent.get('model_name') or ''}"
-        self._agent_btn.setToolTip(tip.strip())
-        self._strict_badge.hide()
+        self._agent_btn.setToolTip(tip.strip() + "\n" + _t("agents", lang))
 
         is_custom = agent.get("id") not in ("agent_builtin", "agent_noisy")
         if is_custom:
             brand_aid, _, _ = detect_agent_persona(agent, fallback_avatar_id=None)
             cur_model = str(agent.get("model_name") or "").strip()
-            choices = list(self._model_catalog.get(brand_aid or "", [])) if agent.get("provider") == "local_cli" else []
+            choices = (
+                list(self._model_catalog.get(brand_aid or "", []))
+                if agent.get("provider") == "local_cli"
+                else []
+            )
             self._model_combo.set_models(choices, cur_model, self._model_endpoints if choices else {})
             self._model_combo.show()
+            if not self._model_combo.hasFocus():
+                self._model_combo.lineEdit().setCursorPosition(0)
         else:
             self._model_combo.hide()
+        self.align_toolbar()
 
 
 __all__ = ["ProposalDiffCard", "ChatBubbleWidget", "MultimodalInputBar", "AIChatPage", "RoundedImage"]

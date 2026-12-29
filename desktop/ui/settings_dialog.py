@@ -7,7 +7,6 @@ from __future__ import annotations
 import os
 from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtWidgets import (
-    QDialog,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -34,6 +33,7 @@ from .pet_widget import (
     _valid_avatar_style,
     resolve_avatar_pixmap,
 )
+from .glass import GlassDialog
 from .theme import (
     COLORS,
     FlowLayout,
@@ -48,47 +48,44 @@ from .theme import (
 
 _T: dict[str, tuple[str, str]] = {
     "title": ("个性化设置", "Preferences"),
-    "sub": ("自由切换立绘 / Q版画风、勾选首页展示的 AI 娘，并选择喜欢的点击粒子特效。",
-            "Switch between Standard / Chibi style, choose front-layer AI-chans, and pick click particles."),
-    "sub_std": ("切换界面模式、选择点击粒子特效，并调整排版布局与每日专注节奏。",
-                "Switch interface mode, pick click particles, and adjust layout & focus rhythm."),
-    "sec_mode": ("界面模式", "Interface Mode"),
-    "mode_std": ("标准模式（默认）", "Standard (Default)"),
-    "mode_comp": ("AI 娘模式", "AI-chan Mode"),
-    "mode_std_desc": ("保留 2D 手账风格，不显示 AI 娘；使用 Gemini / ChatGPT 等厂商图标，内置今日概览与专注计时。",
-                      "Same 2D stationery style without AI-chan; uses vendor icons, daily overview & focus timer."),
-    "mode_comp_desc": ("2D 手账风格，展示 AI 娘立绘、表情差分与摸头互动。",
-                       "2D stationery style with anime companion art, expressions & pat interactions."),
+    "sub": ("调整伙伴形象、日历布局与专注节奏。", "Customize your companion, calendar and focus sessions."),
+    "sub_std": ("调整日历布局与专注节奏。", "Customize your calendar and focus sessions."),
+    "sec_mode": ("界面模式", "View"),
+    "mode_std": ("标准", "Standard"),
+    "mode_comp": ("伙伴", "Companion"),
+    "mode_std_desc": ("在日历旁显示今日概览、专注计时和近期截止时间。",
+                      "See the daily overview, focus timer and upcoming deadlines."),
+    "mode_comp_desc": ("连接助手后，可以在日历旁与伙伴互动。", "Connect an assistant to interact with your companion."),
     "sec_avatar": ("已解锁形象与首页展示", "Unlocked Avatars"),
     "style_lbl": ("形象画风", "Art Style"),
-    "style_std": ("目前立绘（清晰高清）", "Standard Art (HD)"),
-    "style_chibi": ("Q版萌系（大头Q版）", "Chibi Style (Q-Version)"),
+    "style_std": ("标准立绘", "Standard Art (HD)"),
+    "style_chibi": ("Q 版", "Chibi Style (Q-Version)"),
     "pin_hint": ("选择要在首页显示的形象", "Choose avatars for the home screen"),
     "pin_all": ("全部显示", "Show All"),
-    "pin_on": ("✓ 首页显示", "✓ On Home"),
-    "pin_off": ("＋ 首页隐藏", "+ Hidden"),
+    "pin_on": ("首页显示", "On Home"),
+    "pin_off": ("首页隐藏", "Hidden"),
     "custom_btn": ("导入本地 2D 图片 (PNG/JPG)", "Import Custom 2D PNG/JPG"),
     "custom_active": ("已选自定义图片", "Custom image active"),
-    "sec_fx": ("点击粒子特效（点击下方按钮可直接预览）", "Click Particle Effect (Click to Preview)"),
-    "fx_style": ("粒子样式", "Particle Style"),
-    "fx_intensity": ("粒子数量", "Particle Amount"),
-    "sec_cal": ("排版布局与日历偏好", "Workspace Layout & Calendar"),
-    "layout_preset": ("主界面排版", "Layout Preset"),
-    "lp_balanced": ("经典四栏（默认）", "Balanced 4-Col"),
-    "lp_compact": ("三栏精简（大日程）", "Compact 3-Col"),
-    "lp_comp_left": ("AI 娘在左侧", "AI-chan on Left"),
+    "sec_fx": ("点击反馈", "Click feedback"),
+    "fx_style": ("样式", "Particle Style"),
+    "fx_intensity": ("强度", "Particle Amount"),
+    "sec_cal": ("日历布局", "Workspace Layout & Calendar"),
+    "layout_preset": ("工作区", "Layout Preset"),
+    "lp_balanced": ("四栏", "Balanced 4-Col"),
+    "lp_compact": ("精简", "Compact 3-Col"),
+    "lp_comp_left": ("伙伴在左侧", "AI-chan on Left"),
     "lp_focus_wide": ("顶栏周历宽屏", "Wide Focus"),
-    "lp_balanced_std": ("标准两栏（默认）", "Standard (Default)"),
-    "lp_compact_std": ("左侧周历 + 侧栏", "Left Week Rail"),
-    "lp_comp_left_std": ("侧栏在左侧", "Sidebar on Left"),
-    "lp_focus_wide_std": ("宽屏专注（隐藏侧栏）", "Focus Wide"),
+    "lp_balanced_std": ("标准", "Standard (Default)"),
+    "lp_compact_std": ("时间表周历在左", "Left Week Rail"),
+    "lp_comp_left_std": ("概览在左侧", "Sidebar on Left"),
+    "lp_focus_wide_std": ("宽屏专注", "Focus Wide"),
     "week_start": ("每周起始日", "Week Starts On"),
-    "ws_sun": ("周日 → 周六 (默认)", "Sun → Sat (Default)"),
-    "ws_mon": ("周一 → 周日", "Mon → Sun"),
-    "cal_orient": ("周历小格子排布", "Week Strip Direction"),
-    "co_vert": ("竖排（电脑端推荐）", "Vertical (Desktop)"),
-    "co_horiz": ("横排（顶部一行）", "Horizontal (Top Row)"),
-    "tt_orient": ("今日大格子时间表", "Today Timetable Style"),
+    "ws_sun": ("周日", "Sunday"),
+    "ws_mon": ("周一", "Monday"),
+    "cal_orient": ("时间表周历", "Week Strip Direction"),
+    "co_vert": ("竖排", "Vertical (Desktop)"),
+    "co_horiz": ("横排", "Horizontal (Top Row)"),
+    "tt_orient": ("时间表方向", "Today Timetable Style"),
     "to_vert": ("竖排时间段", "Vertical Timeline"),
     "to_horiz": ("横排时间栏", "Horizontal Columns"),
     "sec_rhythm": ("每日专注节奏", "Daily Focus Rhythm"),
@@ -197,13 +194,13 @@ class _AvatarOptionCard(QFrame):
             self._pin_btn.setStyleSheet(
                 f"QPushButton {{ background: {COLORS['brand_soft']}; color: {COLORS['brand_text']};"
                 f" border: 1.4px solid {COLORS['brand']}; border-radius: 8px; padding: 2px 6px;"
-                " font-size: 10px; font-weight: 800; }"
+                " font-size: 10px; font-weight: 600; }"
             )
         else:
             self._pin_btn.setStyleSheet(
                 f"QPushButton {{ background: {COLORS['soft']}; color: {COLORS['subtle']};"
-                " border: 1.2px dashed #CBBFB4; border-radius: 8px; padding: 2px 6px;"
-                " font-size: 10px; font-weight: 700; }"
+                " border:none; border-radius: 8px; padding: 2px 6px;"
+                " font-size: 10px; font-weight: 500; }"
             )
 
     def _on_pin_clicked(self) -> None:
@@ -211,16 +208,9 @@ class _AvatarOptionCard(QFrame):
 
     def set_selected(self, selected: bool) -> None:
         self._selected = selected
-        accent = self._meta["accent"]
-        bg = self._meta["soft_bg"] if selected else COLORS["surface"]
-        border = COLORS["line"] if selected else "#DCCEC2"
-        bw = 2 if selected else 1
-        depth = 4 if selected else 2
-        self.setStyleSheet(
-            f"QFrame {{ background: {bg}; border: {bw}px solid {border};"
-            f" border-bottom: {depth}px solid {accent if selected else '#DCCEC2'}; border-radius: 14px; }}"
-            "QLabel { border: none; background: transparent; }"
-        )
+        bg = COLORS["cream_deep"] if selected else COLORS["surface"]
+        self.setStyleSheet(f"QFrame {{background:{bg};border:none;border-radius:12px;}}"
+                           "QLabel {background:transparent;}")
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
@@ -245,7 +235,7 @@ class _PillChoiceRow(QWidget):
         self._value = selected
         self._buttons: dict[object, QPushButton] = {}
         if wrap:
-            lay = FlowLayout(self, h_spacing=7, v_spacing=7)
+            lay = FlowLayout(self, h_spacing=8, v_spacing=8)
             lay.setContentsMargins(0, 0, 0, 0)
         else:
             lay = QHBoxLayout(self)
@@ -253,6 +243,8 @@ class _PillChoiceRow(QWidget):
             lay.setSpacing(6)
         for val, label in options:
             btn = QPushButton(label, self)
+            btn.setObjectName("Option")
+            btn.setAutoDefault(False)
             btn.setCheckable(True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _=False, v=val: self._pick(v))
@@ -275,23 +267,12 @@ class _PillChoiceRow(QWidget):
         for val, btn in self._buttons.items():
             active = val == value
             btn.setChecked(active)
-            if active:
-                btn.setStyleSheet(
-                    f"QPushButton {{ background: {COLORS['brand']}; color: #FFFFFF; border: 2px solid {COLORS['line']};"
-                    f" border-bottom: 3px solid {COLORS['line']}; border-radius: 10px; padding: 6px 12px; font-weight: 800; }}"
-                )
-            else:
-                btn.setStyleSheet(
-                    f"QPushButton {{ background: {COLORS['surface']}; color: {COLORS['ink']}; border: 1.5px solid #DCCEC2;"
-                    f" border-bottom: 2px solid #DCCEC2; border-radius: 10px; padding: 6px 12px; font-weight: 700; }}"
-                    f"QPushButton:hover {{ background: {COLORS['soft']}; border-color: {COLORS['line']}; }}"
-                )
 
     def value(self) -> object:
         return self._value
 
 
-class SettingsDialog(QDialog):
+class SettingsDialog(GlassDialog):
     """Cute 2D settings modal: style (立绘/Q版), 10 AI-chans & front-layer pins, click particles, layout & rhythm."""
 
     settings_saved = Signal(dict)
@@ -316,10 +297,10 @@ class SettingsDialog(QDialog):
             self._avatar_id = "none"
 
         self.setModal(True)
-        self.resize(940, 760)
-        self.setMinimumSize(820, 620)
+        area = self.screen().availableGeometry()
+        self.setMinimumSize(720, 450)
+        self.resize(min(880, area.width()-32), min(780, area.height()-40))
         self.setWindowTitle(_t("title", self._lang))
-        self.setStyleSheet(f"QDialog {{ background: {COLORS['paper']}; }}")
         self._sparkle_overlay = ClickSparkleOverlay(
             self,
             effect_override=self._click_effect,
@@ -327,7 +308,7 @@ class SettingsDialog(QDialog):
         )
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(22, 18, 22, 18)
+        root.setContentsMargins(24,24,24,24)
         root.setSpacing(12)
 
         # Header
@@ -354,12 +335,12 @@ class SettingsDialog(QDialog):
         body.setObjectName("ScrollContent")
         bl = QVBoxLayout(body)
         bl.setContentsMargins(2, 4, 8, 8)
-        bl.setSpacing(14)
+        bl.setSpacing(16)
 
         # Section 0: Interface Mode (Standard vs AI-chan)
         sec_mode = self._card()
         sm = QVBoxLayout(sec_mode)
-        sm.setContentsMargins(16, 14, 16, 14)
+        sm.setContentsMargins(16,16,16,16)
         sm.setSpacing(8)
         sm.addWidget(make_label(_t("sec_mode", self._lang), "H2"))
         self._mode_row = _PillChoiceRow(
@@ -380,7 +361,7 @@ class SettingsDialog(QDialog):
         sec1 = self._card()
         self._sec_avatar = sec1
         s1 = QVBoxLayout(sec1)
-        s1.setContentsMargins(16, 14, 16, 14)
+        s1.setContentsMargins(16,16,16,16)
         s1.setSpacing(10)
         s1.addWidget(make_label(_t("sec_avatar", self._lang), "H2"))
 
@@ -446,7 +427,7 @@ class SettingsDialog(QDialog):
         sec_fx = self._card()
         self._sec_fx = sec_fx
         sfx = QVBoxLayout(sec_fx)
-        sfx.setContentsMargins(16, 14, 16, 14)
+        sfx.setContentsMargins(16,16,16,16)
         sfx.setSpacing(10)
         sfx.addWidget(make_label(_t("sec_fx", self._lang), "H2"))
 
@@ -480,7 +461,7 @@ class SettingsDialog(QDialog):
         # Section 3: Workspace Layout Preset + Calendar & Timetable Layout
         sec2 = self._card()
         s2 = QVBoxLayout(sec2)
-        s2.setContentsMargins(16, 14, 16, 14)
+        s2.setContentsMargins(16,16,16,16)
         s2.setSpacing(10)
         s2.addWidget(make_label(_t("sec_cal", self._lang), "H2"))
 
@@ -534,7 +515,7 @@ class SettingsDialog(QDialog):
         # Section 4: Focus Rhythm
         sec3 = self._card()
         s3 = QVBoxLayout(sec3)
-        s3.setContentsMargins(16, 14, 16, 14)
+        s3.setContentsMargins(16,16,16,16)
         s3.setSpacing(10)
         s3.addWidget(make_label(_t("sec_rhythm", self._lang), "H2"))
 
@@ -621,11 +602,7 @@ class SettingsDialog(QDialog):
 
     def _card(self) -> QFrame:
         card = QFrame(self)
-        card.setStyleSheet(
-            f"QFrame {{ background: {COLORS['surface']}; border: 2px solid {COLORS['line']};"
-            f" border-bottom: 4px solid {COLORS['depth']}; border-radius: 16px; }}"
-            "QLabel { border: none; background: transparent; }"
-        )
+        card.setObjectName("SoftCard")
         return card
 
     def _on_style_changed(self, value: object) -> None:

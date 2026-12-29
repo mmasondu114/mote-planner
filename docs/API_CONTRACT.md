@@ -25,7 +25,7 @@ Single source of truth shared between the FastAPI backend (`backend/`) and the n
 `"calm" | "focused" | "cheering" | "cozy_tired" | "alert" | "thinking"`
 
 ### QuickSignal
-`"running_late" | "low_energy" | "urgent_dropin" | "finished_early" | "push_tomorrow"`
+`"running_late" | "low_energy" | "urgent_dropin" | "finished_early" | "push_tomorrow" | "push_later"`
 
 ### AgentProvider
 `"builtin_reference" | "mock_noisy_agent" | "openai_compatible" | "anthropic_compatible" | "webhook_macp"`
@@ -40,6 +40,11 @@ Single source of truth shared between the FastAPI backend (`backend/`) and the n
   "id": "tsk_01",
   "title": "Finish Statistics Lab Report",
   "notes": "Include two-proportion CI section",
+  "steps": [
+    {"title": "Outline the report", "minutes": 15, "done": false},
+    {"title": "Compute and explain the interval", "minutes": 60, "done": false},
+    {"title": "Check assumptions and submit", "minutes": 15, "done": false}
+  ],
   "category": "study",
   "priority": "P0",
   "status": "todo",
@@ -56,6 +61,8 @@ Single source of truth shared between the FastAPI backend (`backend/`) and the n
   "updated_at": "2026-11-28T14:00:00+08:00"
 }
 ```
+
+The optional `steps` list defaults to `[]` for existing records. Send up to three ordered steps in `PATCH /api/tasks/{task_id}`. Each needs a nonblank title and a positive integer duration in minutes. The `done` flag defaults to false. Omitting `steps` preserves the checklist and sending `[]` clears it. Saving steps alone leaves the calendar times and task status unchanged. A request may also set the parent status explicitly.
 
 ### TaskDraft (used during onboarding / intake preview)
 ```json
@@ -264,9 +271,12 @@ For local batch previews, `compliance` is null. `batch_start` records the select
 - `POST /api/tasks/{task_id}/lock` -> `{ "task": Task }`
 
 ### Scenario 1: 1-3 Min Onboarding & Multimodal Intake
-- `POST /api/intake/text` body: `{ "text": string, "language?": "zh" | "en", "auto_propose?": boolean, "agent_id?": string }` -> `{ "extracted_tasks": TaskDraft[], "proposal": ScheduleProposal | null, "message": ChatMessage, "pet": PetState }`
-- `POST /api/intake/voice` body: `{ "transcript": string, "duration_sec?": number, "language?": "zh" | "en", "agent_id?": string }` -> `{ "extracted_tasks": TaskDraft[], "proposal": ScheduleProposal | null, "message": ChatMessage, "pet": PetState }`
-- `POST /api/intake/image` accepts either JSON `{ "filename": string, "image_base64?": string, "hint?": string, "language?": "zh" | "en", "agent_id?": string }` OR `multipart/form-data` (`file`, `hint`, `language`, `agent_id`) -> `{ "extracted_text": string, "extracted_tasks": TaskDraft[], "proposal": ScheduleProposal | null, "message": ChatMessage, "pet": PetState }`
+
+`verify_deadlines` contains zero-based indices into `extracted_tasks` for inferred deadline times. Quick capture reviews the selected rows before scheduling. A user can confirm, change or clear an inferred time, or skip that row. Confirmation metadata stays in the intake response and does not become part of a stored task.
+
+- `POST /api/intake/text` body: `{ "text": string, "language?": "zh" | "en", "auto_propose?": boolean, "agent_id?": string }` -> `{ "extracted_tasks": TaskDraft[], "verify_deadlines": number[], "proposal": ScheduleProposal | null, "message": ChatMessage, "pet": PetState }`
+- `POST /api/intake/voice` body: `{ "transcript": string, "duration_sec?": number, "language?": "zh" | "en", "agent_id?": string }` -> `{ "extracted_tasks": TaskDraft[], "verify_deadlines": number[], "proposal": ScheduleProposal | null, "message": ChatMessage, "pet": PetState }`
+- `POST /api/intake/image` accepts either JSON `{ "filename": string, "image_base64?": string, "hint?": string, "language?": "zh" | "en", "agent_id?": string }` OR `multipart/form-data` (`file`, `hint`, `language`, `agent_id`) -> `{ "extracted_text": string, "extracted_tasks": TaskDraft[], "verify_deadlines": number[], "proposal": ScheduleProposal | null, "message": ChatMessage, "pet": PetState }`
 - `POST /api/onboarding/complete` body: `{ "daily_focus_minutes": number, "preferred_window": string, "max_block_minutes": number, "break_minutes": number, "elapsed_seconds?": number }` -> `{ "preferences": UserPreferences, "pet": PetState }`
 
 ### Scenario 2: Rapid Mid-Flight Replan & Undo

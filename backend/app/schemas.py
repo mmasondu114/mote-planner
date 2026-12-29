@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 from uuid import uuid4
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PrivateAttr, StringConstraints, model_validator
 
 
 Priority = Literal["P0", "P1", "P2", "P3"]
@@ -52,6 +52,7 @@ class TaskFields(Model):
 
 
 class TaskDraft(TaskFields):
+    _estimated_clock: bool = PrivateAttr(default=False)
     fixed_start: Timestamp | None = None
     confidence: float = Field(default=0.8, ge=0, le=1)
 
@@ -62,7 +63,14 @@ class TaskCreate(TaskFields):
     source: str = "manual"
 
 
+class WorkStep(Model):
+    title: Nonblank
+    minutes: Minutes
+    done: bool = False
+
+
 class Task(TaskCreate):
+    steps: list[WorkStep] = Field(default_factory=list, max_length=3)
     id: Nonblank = Field(default_factory=lambda: new_id("tsk"))
     status: TaskStatus = "todo"
     scheduled_end: Timestamp | None = None
@@ -81,6 +89,7 @@ class Task(TaskCreate):
 
 
 class TaskPatch(Model):
+    steps: list[WorkStep] = Field(default_factory=list, max_length=3)
     title: Nonblank | None = None
     category: Nonblank | None = None
     priority: Priority | None = None
@@ -416,6 +425,7 @@ class AutoScheduleResponse(Model):
 
 
 class IntakeResponse(Model):
+    verify_deadlines: list[int] = Field(default_factory=list)
     extracted_tasks: list[TaskDraft]
     proposal: ScheduleProposal | None
     message: ChatMessage

@@ -3,12 +3,11 @@ from __future__ import annotations
 
 from urllib.parse import unquote
 
-from PySide6.QtCore import QEasingCurve, QRectF, QSize, Qt, QVariantAnimation, Signal
+from PySide6.QtCore import QEasingCurve, QRectF, Qt, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QLinearGradient, QPainter
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
-    QDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -28,6 +27,7 @@ from PySide6.QtWidgets import (
 from .animations import ClickSparkleOverlay, install_motion
 from .model_picker import ModelPicker
 from .pet_widget import MoteOrbAvatar, active_ui_mode, detect_agent_persona, is_connected
+from .glass import GlassDialog
 from .theme import (
     COLORS,
     BusyIndicator,
@@ -261,7 +261,7 @@ class _AgentCard(QFrame):
         provider = str(agent.get("provider") or "")
         std = active_ui_mode() == "standard"
         if active:
-            self.setStyleSheet(f"QFrame#Card {{ border: 1.5px solid {COLORS['brand']}; }}")
+            self.setStyleSheet(f"QFrame#Card {{ background: {COLORS['soft']}; }}")
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(7)
@@ -390,7 +390,7 @@ class _AgentCard(QFrame):
         self.activate_btn.setEnabled(not busy and not (self._agent.get("is_active") and is_connected(self._agent)))
 
 
-class AgentHubDialog(QDialog):
+class AgentHubDialog(GlassDialog):
     agent_check_requested = Signal(str)
     agent_key_changed = Signal(str, str)
     agent_activate_requested = Signal(str)
@@ -418,11 +418,12 @@ class AgentHubDialog(QDialog):
         self._bench_pending = False
         self._provider = "openai_compatible"
         self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
-        self.setMinimumSize(900, 620)
-        self.resize(980, 700)
+        area = self.screen().availableGeometry()
+        self.setMinimumSize(770, 470)
+        self.resize(min(940, area.width()-32), min(720, area.height()-40))
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(28, 22, 28, 22)
+        root.setContentsMargins(24,24,24,24)
         root.setSpacing(12)
 
         head = QHBoxLayout()
@@ -699,11 +700,7 @@ class AgentHubDialog(QDialog):
         std = active_ui_mode() == "standard"
         for idx, tool in enumerate(self._discovered):
             card = QFrame(self._discover_host)
-            card.setStyleSheet(
-                f"QFrame {{ background: #F2FDF9; border: 2px solid {COLORS['line']};"
-                f" border-bottom: 3px solid {COLORS['brand']}; border-radius: 14px; }}"
-                "QLabel { border: none; background: transparent; }"
-            )
+            card.setObjectName("SoftCard")
             cl = QVBoxLayout(card)
             cl.setContentsMargins(12, 10, 12, 10)
             cl.setSpacing(6)

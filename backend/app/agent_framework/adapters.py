@@ -52,8 +52,8 @@ SIGNALS = {
 
 SUMMARIES = {
     "low_energy": ("给轻量任务留出靠前的时段，把费神的工作往后排。", "Bring lighter work forward and move demanding blocks later."),
-    "running_late": ("已按延误时长重新安排可移动时段。", "Shift flexible work to account for the delay."),
-    "urgent_dropin": ("已为紧急任务预留时段，并重新安排后续工作。", "Make room for the urgent task and adjust the following blocks."),
+    "running_late": ("请核对延误后的时段，确认后再应用。", "Shift flexible work to account for the delay."),
+    "urgent_dropin": ("请核对紧急任务和受影响的时段。", "Make room for the urgent task and adjust the following blocks."),
     "finished_early": ("已检查下一项可以提前开始的工作。", "Bring the next eligible block forward."),
     "push_tomorrow": ("已检查明天可以安排的专注时段。", "Move the selected work to tomorrow's focus window."),
     "push_later": ("已把这项任务挪到稍后的空余时段。", "Move the selected task to a later open focus slot."),

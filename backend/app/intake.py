@@ -249,6 +249,16 @@ def parse_tasks(text: str, language: str | None = None, now: datetime | None = N
     # Normalize before splitting so a comma-separated duration stays attached to its task.
     text = re.sub(r"(?<![\d.])(\d{1,5})(?:个半小时|个?小时半)", r"\1.5小时", text)
     text = text.replace("半个小时", "半小时")
+    # Preserve a labelled requirements field (including its internal commas)
+    # instead of treating each deliverable as another calendar appointment.
+    notes = {}
+    if not chat:
+        def keep_note(match):
+            marker = f"\ue001{len(notes)}\ue002"
+            notes[marker] = match.group(1).strip()
+            return " " + marker
+        text = re.sub(r"[, \t]+(?:提交要求|要求|备注|requirements?|notes?)\s*:\s*([^\n\r;]+)",
+                      keep_note, text, flags=re.I)
     # Attach separated qualifiers ("write lab report, due Friday, 45m") to their task.
     fragments: list[str] = []
     qualifiers = ""
@@ -266,15 +276,26 @@ def parse_tasks(text: str, language: str | None = None, now: datetime | None = N
             qualifiers = ""
     drafts = []
     for fragment in fragments:
+        note = ""
+        if notes:
+            marker = re.search(r"\ue001\d+\ue002", fragment)
+            if marker and marker[0] in notes:
+                note = notes[marker[0]]
+                fragment = fragment.replace(marker[0], "")
         title, category, priority, deadline, minutes, energy, explicit_priority, fixed_start = _fields(fragment, now)
+        if not title:
+            if note and drafts:
+                drafts[-1].notes = note
+            continue
         if chat and deadline and _CLOCK.search(fragment) and not _DUE.search(fragment):
             fixed_start, deadline = deadline, None
         confidence = .66 + .12 * bool(deadline) + .12 * bool(minutes) + .05 * explicit_priority
         drafts.append(TaskDraft(
             title=title, category=category, priority=priority, deadline=deadline, fixed_start=fixed_start,
             estimated_minutes=minutes or {"exam": 60, "project": 60, "study": 45, "life": 30}[category],
-            energy_required=energy, confidence=round(confidence, 2), notes="",
+            energy_required=energy, confidence=round(confidence, 2), notes=note,
         ))
+        drafts[-1]._estimated_clock = bool(deadline and not _CLOCK.search(fragment))
     return drafts
 
 

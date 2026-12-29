@@ -72,6 +72,7 @@ def _remainder(task, minutes, now, existing):
     number = int(match[1]) + 1 if match else 2
     return task.model_copy(update={
         "id": _part_id(task.id, existing), "title": f"{base} (part {number})",
+        "steps": [],  # A continuation must not duplicate the original checklist.
         "estimated_minutes": minutes, "scheduled_start": None, "scheduled_end": None,
         "created_at": now, "updated_at": now, "risk_flag": "none", "risk_reason": "",
     })

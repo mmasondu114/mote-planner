@@ -1,5 +1,13 @@
 # Mote Planner — Adaptive DDL & Multi-Agent Companion App
 
+> **Windows 三栏界面** · [打开指南](docs/warm/README.md) · [界面预览](docs/warm/workspace.png) · [交互录屏](docs/warm/interactions.mp4)
+>
+> 从 GitHub 下载源码后，先[配置运行环境](#quick-start-windows)，再双击 `launch_mote.bat`。左栏有小月历、分类筛选、计划工具、任务状态、DDL 雷达、伙伴和专注计时。中间是日历，右边是 AI 对话。标准模式采用暖白底色、陶红色按钮和线稿小猫。原有角色立绘保留在「伙伴」模式中。
+>
+> 输入框为空时，点右下角「语音对话」或按 `Ctrl+M`。每次停顿约一秒，识别出的文字会自动发给当前助手，可以接着说。点「结束」或按 `Esc` 停止。已有草稿或附件时，按钮显示「听写」，转写后按 `Enter` 发送。
+>
+> [存档 · 对话首页](docs/voice/README.md) · [存档 · Tahoe 日历](docs/liquid-glass/README.md)
+
 > **Pure PySide6 (Qt 6) Native Desktop Application + Local FastAPI Engine + MACP v1.0 Multi-Agent Constraint Framework**
 > *(Zero WebView / Zero Electron — 100% native Qt widgets & custom 60fps `QPainter` companion graphics)*
 
@@ -12,20 +20,23 @@ Mote Planner is an interactive scheduling and deadline-management desktop applic
 
 ---
 
-## Core 2-Page Interface (Native PySide6 Screenshots)
+## Desktop interface
 
-- **Page 1 — 2D Calendar & Dual-Rail Workspace (`日历任务`)**:
+- **AI Chat (AI 对话)** stays in the right column with a single voice button. On an empty composer, **Voice chat** or `Ctrl+M` starts a continuous session. Each pause sends the recognized text to the active assistant. Click **End** or press `Esc` to stop. With an existing draft or attachment, the same button offers **Dictate**. Review the result and press `Enter` to send. WAV imports always produce a draft.
+- **Overview (概览)** contains the companion, calendar filters, planning tools, task status, deadlines, month picker, next step and focus timer. Scroll the left column on smaller windows. `Ctrl+0` restores the 1:2:1 layout.
+- **Calendar (`日历`)** offers day, week, month, year and agenda views. See the [calendar guide](docs/liquid-glass/README.md) for editing gestures. The current release uses native Windows title bar controls.
+
+### Earlier calendar workspace and companion features
   - **Left Rail (10% / 80% / 10%)**: Middle 80% displays the 7 week mini-cells (`Sun → Sat` or `Mon → Sun`); clicking the clean 10% top blank zone smoothly slides to **Previous Week**, and clicking the 10% bottom blank zone slides to **Next Week**.
   - **Day timetable** shows morning, afternoon, evening and unscheduled tasks. New tasks start without a time. Turn on `指定时间段` to use the clicked slot, or choose `AI 排期` to schedule open tasks.
   - **Right Rail 1**: Large crisp HiDPI (`224px` on 1K / `248px` on 2K) **ZipZipPipe 2D AI-chan** companion stage supporting BOTH **Full-HD Standard Art (`目前立绘`)** and **Full-HD Q-Chibi (`Q版萌系`)**, with **120 hand-drawn pixel-locked anime facial expression variants** (`neutral`, `blink`, `happy`, `shy`, `sleepy`, `surprised`, `wink` across all 10 characters × both Standard & Chibi), smooth cross-fade transitions, natural periodic blinking, poised vertical breathing (zero cardboard sideways wobbling), a 1-line `开心 / 害羞 / 俏皮 / 犯困 / 惊慌` expression switcher strip, **community-lore persona voice lines**, and prominent **`一键告诉 {品牌}`** buttons (`晚了 45 分钟`, `有点累了`, `紧急插入`) that auto-switch when you connect an Agent.
   - **Right Rail 2**: User-customizable front-layer **ZipZipPipe AI-chan** quick-switch wall (pick which characters appear in Settings), **Upcoming DDL Radar**, and active Agent quick-switcher.
   - **4 Workspace Layout Presets**: Switch freely in Settings between **`经典四栏` (`balanced`)**, **`三栏精简` (`compact`)**, **`AI 娘在左侧` (`companion_left`)**, and **`顶栏周历宽屏` (`focus_wide`)**.
   - **Full Tactile Motion & Selectable Click Particles**: 60fps hover-lift + click squish-rebound (`HoverPressMotion`), **6 click particle styles × 3 intensity levels (`少 / 中 / 多`)** in Settings with instant live preview, and directional slide/fade transitions across every view switch.
-- **Page 2 — AI Chat (`AI 对话`)**: Multimodal composer (Text + Voice + Image/Clipboard Paste/Drag-Drop), dynamic `{品牌} 助手` persona synced with the connected Agent, immediate outgoing messages and a reply indicator. New chat plans go to the calendar and to-do list together. Edits to existing tasks remain reviewable.
-- **Unified Normal Task Creation (`新建任务`)**: Merges **Single Task** and **Quick-Add (`文字 / 语音 / 拍照速建`)** inside the same regular task dialog — zero redundant top-bar wizards.
+- **New task (`新建任务`)** retains the single-task form and a quick-add tab. The tab opens the same review flow as **快速录入**.
 - **Agent Hub** shows detected tools and verified connections. ChatGPT and Codex share one entry. A successful CLI, API or MACP webhook probe unlocks the matching avatar. Desktop-only apps have an Open action.
 - **Auxiliary Modals**:
-  - **3-Second First-Launch Taste Picker (`QuickWelcomeDialog`)**: Minimal 3-tap starter card (AI-chan + Standard/Chibi + primary focus) — straight into the core calendar.
+  - **Initial preferences (`QuickWelcomeDialog`)** is available in the More menu under `初始偏好`.
   - **Settings Dialog** (Standard vs Q-Chibi toggle, all 10 ZipZipPipe AI-chans with front-layer `首页显示` switches, 6 click particle styles + `少 / 中 / 多` intensity, 4 workspace layout presets, custom PNG upload & focus rhythm)
 
 | Hand-Drawn 7-Expression Lineup (10 AI-chans × Std & Chibi) | Main Window — DeepSeek-tan Shy Expression (`害羞`) |
@@ -125,15 +136,18 @@ MotePlanner/
 │   └── tests/
 │       └── test_api.py         # End-to-end backend & MACP conformance tests
 ├── desktop/
-│   ├── main_window.py          # PySide6 main controller & 2-page shell
+│   ├── main_window.py          # PySide6 shell, three columns and expanded views
 │   ├── api_client.py           # Non-blocking QThread + httpx API workers
-│   ├── voice_helper.py         # Native Windows voice dictation + offline fallback
+│   ├── voice_helper.py         # Windows capture, WebRTC VAD, local SenseVoice recognition
 │   └── ui/                     # Pure PySide6 widgets, 60fps motion & QPainter AI-chan (zero WebView)
 │       ├── theme.py
 │       ├── animations.py       # HoverPressMotion, ClickSparkleOverlay, slide transitions
 │       ├── pet_widget.py       # 10 ZipZipPipe 2D AI-chans + detect_agent_persona()
-│       ├── task_widgets.py     # Week calendar, center timetable, dual right rails
-│       ├── chat_widgets.py     # Multimodal chat & MACP compliance diff cards
+│       ├── overview.py         # Compact companion, avatars, deadlines and shared focus timer
+│       ├── task_widgets.py     # Calendar, agenda and expanded calendar inspector
+│       ├── chat_widgets.py     # Multimodal chat and plan proposals
+│       ├── voice_ui.py         # Inline microphone, waveform and field tint
+│       ├── today_panel.py      # Schedule and shared focus controls beside chat
 │       ├── settings_dialog.py  # 10 AI-chans selector, custom PNG & calendar layout prefs
 │       ├── onboarding_dialog.py
 │       └── agent_drawer.py     # 10-brand quick presets + MACP parity benchmark
@@ -148,30 +162,28 @@ MotePlanner/
 
 ## Quick Start (Windows)
 
-### Option A: Standalone Windows Executable (No Python Setup Needed)
-Run the prebuilt standalone `.exe` (after building via `build_exe.ps1`):
+Run the following commands from the repository root. The Windows build was tested with Python 3.12. The virtual environment and executable are local build artifacts.
+
+### Run from source
+
 ```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\launch_mote.bat
+```
+
+After setup you can also double-click `launch_mote.bat`.
+
+### Build the standalone Windows application
+
+Use the environment created above. The build script installs PyInstaller if needed.
+
+```powershell
+.\build_exe.ps1
 .\dist\MotePlanner.exe
 ```
-To rebuild the standalone single-file `.exe` (~40 MB, zero WebView):
-```powershell
-cd C:\Users\mmaso\MotePlanner
-.\build_exe.ps1
-```
-*(In frozen `.exe` mode, SQLite data persists automatically at `%LOCALAPPDATA%\MotePlanner\mote_planner.db`.)*
 
-### Option B: Run From Source
-
-```powershell
-cd C:\Users\mmaso\MotePlanner
-.\launch_mote.ps1
-```
-
-Or run manually using the bundled `.venv`:
-
-```powershell
-.\.venv\Scripts\python.exe run_mote.py
-```
+The packaged application stores data in `%LOCALAPPDATA%\MotePlanner\mote_planner.db`. The source launcher uses `backend\data\mote_planner.db` by default. Set `MOTE_DB_PATH` to choose a different database.
 
 ### Run Automated Backend & MACP Conformance Tests
 

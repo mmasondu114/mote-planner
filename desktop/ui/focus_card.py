@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from .animations import install_motion
+from .next_steps import ranked_tasks
 from .theme import (
     COLORS,
     MONO_STACK,
@@ -25,7 +26,7 @@ _PRESETS = (25, 45, 60)
 class _ThinBar(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setFixedHeight(8)
+        self.setFixedHeight(5)
         self._ratio = 0.0
 
     def set_ratio(self, ratio: float) -> None:
@@ -39,10 +40,10 @@ class _ThinBar(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
         p.setBrush(QColor(COLORS["soft"]))
-        p.setPen(QPen(QColor(COLORS["line"]), 1.4))
+        p.setPen(Qt.PenStyle.NoPen)
         p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
         if self._ratio > 0:
-            inner = r.adjusted(1.0, 1.0, -1.0, -1.0)
+            inner = r
             w = max(inner.height(), inner.width() * self._ratio)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(COLORS["brand"]))
@@ -54,6 +55,7 @@ class FocusOverviewCard(QFrame):
 
     focus_started = Signal(str)
     focus_completed = Signal(str)
+    clock_changed = Signal(str, bool, str)
 
     def __init__(self, lang: str = "zh", parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -63,6 +65,7 @@ class FocusOverviewCard(QFrame):
         self._running = False
         self._finished = False
         self._pinned_task: tuple[str, str] | None = None  # (id, title)
+        self._timing_step = False
         self._next_task: tuple[str, str] | None = None
         self._daily_budget = 240
         self._tasks: list[dict] = []
@@ -72,24 +75,18 @@ class FocusOverviewCard(QFrame):
         self._timer.setInterval(1000)
         self._timer.timeout.connect(self._tick)
 
-        self.setObjectName("FocusOverviewCard")
-        self.setStyleSheet(
-            f"QFrame#FocusOverviewCard {{ background: {COLORS['surface']}; border: 2px solid {COLORS['line']};"
-            f" border-bottom: 4px solid {COLORS['depth']}; border-radius: 18px; }}"
-            "QLabel { border: none; background: transparent; }"
-        )
-
+        self.setObjectName("SoftCard")
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(13, 12, 13, 12)
-        lay.setSpacing(9)
+        lay.setContentsMargins(16,16,16,16)
+        lay.setSpacing(8)
 
         # Header + daily budget
         head = QHBoxLayout()
         head.setSpacing(6)
         self._title = QLabel("", self)
-        self._title.setStyleSheet(f"color: {COLORS['ink']}; font-size: 13.5px; font-weight: 900;")
+        self._title.setStyleSheet(f"color: {COLORS['ink']}; font-size: 14px; font-weight: 600;")
         self._budget_lbl = QLabel("", self)
-        self._budget_lbl.setStyleSheet(f"color: {COLORS['muted']}; font-size: 10.5px; font-weight: 700;")
+        self._budget_lbl.setStyleSheet(f"color: {COLORS['muted']}; font-size: 11px; font-weight: 500;")
         head.addWidget(self._title, 1)
         head.addWidget(self._budget_lbl)
         lay.addLayout(head)
@@ -100,10 +97,7 @@ class FocusOverviewCard(QFrame):
         # 3-column metrics strip
         strip = QFrame(self)
         strip.setObjectName("MetricStrip")
-        strip.setStyleSheet(
-            f"QFrame#MetricStrip {{ background: {COLORS['soft']}; border: 1.5px solid {COLORS['line']}; border-radius: 12px; }}"
-            "QLabel { border: none; background: transparent; }"
-        )
+        strip.setStyleSheet("QFrame#MetricStrip {background:white; border-radius:10px;}")
         sl = QHBoxLayout(strip)
         sl.setContentsMargins(6, 7, 6, 7)
         sl.setSpacing(4)
@@ -119,10 +113,10 @@ class FocusOverviewCard(QFrame):
             col.setSpacing(1)
             val = QLabel("0", strip)
             val.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            val.setStyleSheet(f"color: {COLORS['ink']}; font-family: {MONO_STACK}; font-size: 16px; font-weight: 800;")
+            val.setStyleSheet(f"color: {COLORS['ink']}; font-family: {MONO_STACK}; font-size: 16px; font-weight: 600;")
             lbl = QLabel("", strip)
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            lbl.setStyleSheet(f"color: {COLORS['muted']}; font-size: 10px; font-weight: 700;")
+            lbl.setStyleSheet(f"color: {COLORS['muted']}; font-size: 10px; font-weight: 500;")
             col.addWidget(val)
             col.addWidget(lbl)
             sl.addLayout(col, 1)
@@ -131,25 +125,27 @@ class FocusOverviewCard(QFrame):
         lay.addWidget(strip)
 
         sep = QFrame(self)
-        sep.setFixedHeight(2)
+        sep.setFixedHeight(1)
         sep.setStyleSheet(f"background: {COLORS['hairline']}; border: none;")
         lay.addWidget(sep)
 
         # Focus timer target
         self._target_lbl = ElidedLabel("", "Subtle", self)
-        self._target_lbl.setStyleSheet(f"color: {COLORS['ink']}; font-size: 11.5px; font-weight: 800;")
+        self._target_lbl.setStyleSheet(f"color: {COLORS['ink']}; font-size: 12px; font-weight: 600;")
         lay.addWidget(self._target_lbl)
 
         # Countdown + preset pills
         trow = QHBoxLayout()
         trow.setSpacing(5)
         self._clock = QLabel("45:00", self)
-        self._clock.setStyleSheet(f"color: {COLORS['ink']}; font-family: {MONO_STACK}; font-size: 22px; font-weight: 800;")
+        self._clock.setStyleSheet(f"color: {COLORS['ink']}; font-family: {MONO_STACK}; font-size: 22px; font-weight: 600;")
         trow.addWidget(self._clock)
         trow.addStretch(1)
         self._preset_btns: dict[int, QPushButton] = {}
         for mins in _PRESETS:
             b = QPushButton(f"{mins}m", self)
+            b.setFixedWidth(38)
+            b.setObjectName("ChipButton")
             b.setCheckable(True)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setFixedHeight(25)
@@ -164,19 +160,16 @@ class FocusOverviewCard(QFrame):
         arow.setSpacing(6)
         self._toggle_btn = QPushButton("", self)
         self._toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._toggle_btn.setFixedHeight(38)
+        self._toggle_btn.setFixedHeight(34)
+        self._toggle_btn.setObjectName("PrimaryButton")
         self._toggle_btn.clicked.connect(self._toggle_timer)
         install_motion(self._toggle_btn, rest_y=1.5, hover_y=4.5, press_y=0.0, shadow_color=COLORS["line"])
         self._reset_btn = QPushButton(self)
         self._reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._reset_btn.setFixedSize(38, 38)
+        self._reset_btn.setFixedSize(34, 34)
+        self._reset_btn.setObjectName("Flat")
         self._reset_btn.setIcon(make_icon("refresh", COLORS["ink"], 15))
         self._reset_btn.setIconSize(QSize(15, 15))
-        self._reset_btn.setStyleSheet(
-            f"QPushButton {{ background: {COLORS['soft']}; border: 2px solid {COLORS['line']};"
-            f" border-bottom: 3px solid {COLORS['line']}; border-radius: 11px; }}"
-            f"QPushButton:hover {{ background: {COLORS['lemon_soft']}; }}"
-        )
         self._reset_btn.clicked.connect(self._reset_timer)
         install_motion(self._reset_btn, rest_y=1.2, hover_y=3.8, press_y=0.0)
         arow.addWidget(self._toggle_btn, 1)
@@ -211,8 +204,9 @@ class FocusOverviewCard(QFrame):
         tid = str(task.get("id") or "")
         title = str(task.get("title") or "")
         self._pinned_task = (tid, title) if tid else None
+        self._timing_step = bool(task.get("_step"))
         mins = int(task.get("estimated_minutes") or self._preset_min)
-        self._preset_min = max(5, min(120, mins))
+        self._preset_min = max(1, mins) if task.get("_step") else max(5, min(120, mins))
         self._remaining = self._preset_min * 60
         self._finished = False
         self._running = True
@@ -245,6 +239,8 @@ class FocusOverviewCard(QFrame):
             self._running = True
             self._timer.start()
             tid = (self._pinned_task or self._next_task or ("", ""))[0]
+            if tid and not self._pinned_task:
+                self._pinned_task = self._next_task
             self.focus_started.emit(tid)
         self._sync_timer_ui()
         self._refresh_copy()
@@ -254,6 +250,8 @@ class FocusOverviewCard(QFrame):
         self._running = False
         self._finished = False
         self._remaining = self._preset_min * 60
+        self._pinned_task = None
+        self._timing_step = False
         self._sync_timer_ui()
         self._refresh_copy()
 
@@ -289,28 +287,25 @@ class FocusOverviewCard(QFrame):
         self._m_vals["open"].setText(str(open_n))
         self._m_vals["due"].setText(str(due_n))
         self._m_vals["due"].setStyleSheet(
-            f"color: {COLORS['peach_text'] if due_n else COLORS['ink']}; font-family: {MONO_STACK}; font-size: 16px; font-weight: 800;"
+            f"color: {COLORS['peach_text'] if due_n else COLORS['ink']}; font-family: {MONO_STACK}; font-size: 16px; font-weight: 600;"
         )
         self._m_vals["done"].setText(str(done_n))
         self._m_vals["done"].setStyleSheet(
-            f"color: {COLORS['brand_text'] if done_n else COLORS['ink']}; font-family: {MONO_STACK}; font-size: 16px; font-weight: 800;"
+            f"color: {COLORS['brand_text'] if done_n else COLORS['ink']}; font-family: {MONO_STACK}; font-size: 16px; font-weight: 600;"
         )
 
         ratio = (done_n / max(1, done_n + open_n)) if done_n else (sched_today / self._daily_budget)
         self._bar.set_ratio(ratio)
         self._budget_lbl.setText(f"{format_minutes(sched_today, self._lang)} / {format_minutes(self._daily_budget, self._lang)}")
 
-        open_sorted = sorted(
-            open_tasks,
-            key=lambda t: (
-                t.get("status") != "in_progress",
-                t.get("scheduled_start") is None,
-                t.get("scheduled_start") or t.get("deadline") or "9999",
-            ),
-        )
+        open_sorted = ranked_tasks(open_tasks)
         self._next_task = (str(open_sorted[0]["id"]), str(open_sorted[0].get("title") or "")) if open_sorted else None
-        if self._pinned_task and not any(str(t.get("id")) == self._pinned_task[0] for t in open_tasks):
-            self._pinned_task = None
+        if self._pinned_task:
+            task_id, title = self._pinned_task
+            pinned = next((t for t in open_tasks if str(t.get("id")) == task_id), None)
+            if pinned is None or (self._timing_step and not any(
+                    step["title"] == title and not step.get("done") for step in pinned.get("steps", []))):
+                self._reset_timer()
 
     def _refresh_copy(self) -> None:
         en = self._lang == "en"
@@ -331,47 +326,29 @@ class FocusOverviewCard(QFrame):
     def _update_clock(self) -> None:
         mins, secs = divmod(max(0, self._remaining), 60)
         self._clock.setText(f"{mins:02d}:{secs:02d}")
+        self.clock_changed.emit(self._clock.text(), self._running, self._timer_text())
         color = COLORS["brand_text"] if (self._running or self._finished) else COLORS["ink"]
-        self._clock.setStyleSheet(f"color: {color}; font-family: {MONO_STACK}; font-size: 22px; font-weight: 800;")
+        self._clock.setStyleSheet(f"color: {color}; font-family: {MONO_STACK}; font-size: 22px; font-weight: 600;")
 
     def _sync_timer_ui(self) -> None:
         self._update_clock()
-        en = self._lang == "en"
         for mins, btn in self._preset_btns.items():
             on = mins == self._preset_min
             btn.setChecked(on)
             btn.setEnabled(not self._running)
-            if on:
-                btn.setStyleSheet(
-                    f"QPushButton {{ background: {COLORS['lemon_soft']}; color: {COLORS['ink']}; border: 1.5px solid {COLORS['line']};"
-                    f" border-bottom: 2.5px solid {COLORS['line']}; border-radius: 8px; padding: 0 7px; font-size: 11px; font-weight: 800; }}"
-                )
-            else:
-                btn.setStyleSheet(
-                    f"QPushButton {{ background: {COLORS['surface']}; color: {COLORS['muted']}; border: 1.4px solid #DCCEC2;"
-                    f" border-radius: 8px; padding: 0 7px; font-size: 11px; font-weight: 700; }}"
-                    f"QPushButton:hover {{ background: {COLORS['soft']}; color: {COLORS['ink']}; border-color: {COLORS['line']}; }}"
-                )
+        self._toggle_btn.setText(self._timer_text())
+        self._toggle_btn.setIcon(make_icon("pause" if self._running else "play", "#FFFFFF", 14))
+        self._toggle_btn.setIconSize(QSize(14, 14))
+
+    def _timer_text(self):
+        en = self._lang == "en"
         if self._running:
-            self._toggle_btn.setText("Pause" if en else "暂停")
-            self._toggle_btn.setIcon(make_icon("pause", COLORS["ink"], 13))
-            self._toggle_btn.setStyleSheet(
-                f"QPushButton {{ background: {COLORS['lemon_soft']}; color: {COLORS['ink']}; border: 2px solid {COLORS['line']};"
-                f" border-bottom: 4px solid {COLORS['line']}; border-radius: 12px; font-size: 13px; font-weight: 900; padding: 0 12px; }}"
-                f"QPushButton:hover {{ background: {COLORS['lemon']}; }}"
-            )
-        else:
-            label = ("Resume" if en else "继续专注") if (0 < self._remaining < self._preset_min * 60) else (
-                ("Start again" if en else "再来一段") if self._finished else ("Start Focus" if en else "开始专注")
-            )
-            self._toggle_btn.setText(label)
-            self._toggle_btn.setIcon(make_icon("play", "#FFFFFF", 13))
-            self._toggle_btn.setStyleSheet(
-                f"QPushButton {{ background: {COLORS['brand']}; color: #FFFFFF; border: 2px solid {COLORS['line']};"
-                f" border-bottom: 4px solid {COLORS['line']}; border-radius: 12px; font-size: 13px; font-weight: 900; padding: 0 12px; }}"
-                f"QPushButton:hover {{ background: {COLORS['brand_hover']}; }}"
-            )
-        self._toggle_btn.setIconSize(QSize(13, 13))
+            return "Pause" if en else "暂停"
+        if 0 < self._remaining < self._preset_min * 60:
+            return "Resume" if en else "继续专注"
+        if self._finished:
+            return "Start again" if en else "再来一段"
+        return "Start Focus" if en else "开始专注"
 
 
 __all__ = ["FocusOverviewCard"]

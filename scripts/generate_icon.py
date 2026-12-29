@@ -1,4 +1,4 @@
-"""Generate a multi-resolution Windows .ico featuring the Mote companion orb."""
+"""Build the application icon (--paper) or regenerate the original companion orb."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT))
 from PIL import Image
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QRadialGradient
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QApplication
 
 
@@ -82,10 +83,29 @@ def render_orb(size: int) -> Image.Image:
     return pil_img
 
 
+def render_app_icon(out_dir: Path) -> None:
+    renderer = QSvgRenderer(str(out_dir / "mote-paper.svg"))
+    if not renderer.isValid():
+        raise ValueError("The application icon requires assets/mote-paper.svg")
+    frames = []
+    for size in (256, 128, 96, 64, 48, 40, 32, 28, 24, 20, 16):
+        image = QImage(size, size, QImage.Format.Format_RGBA8888)
+        image.fill(Qt.GlobalColor.transparent)
+        with QPainter(image) as p:
+            renderer.render(p)
+        frames.append(Image.frombytes("RGBA", (size, size), bytes(image.constBits())))
+    frames[0].save(
+        out_dir / "mote-paper.ico", format="ICO", append_images=frames[1:], sizes=[f.size for f in frames]
+    )
+
+
 def main() -> None:
     _app = QApplication(sys.argv)
     out_dir = ROOT / "assets"
     out_dir.mkdir(parents=True, exist_ok=True)
+    if "--paper" in sys.argv:
+        render_app_icon(out_dir)
+        return
     sizes = [256, 128, 64, 48, 32, 16]
     base = render_orb(256)
     base.save(out_dir / "mote.png", format="PNG")

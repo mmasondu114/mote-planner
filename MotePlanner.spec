@@ -2,7 +2,7 @@
 """PyInstaller specification for standalone MotePlanner.exe (Pure PySide6, Zero WebView)."""
 
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_dynamic_libs, collect_submodules
+from PyInstaller.utils.hooks import collect_dynamic_libs, collect_submodules, copy_metadata
 
 expr_datas = []
 _expr_root = Path("assets/avatars/expressions")
@@ -83,7 +83,8 @@ a = Analysis(
     pathex=["."],
     binaries=collect_dynamic_libs("sherpa_onnx"),
     datas=[
-        ("assets/mote.ico", "assets"),
+        ("assets/mote-paper.ico", "assets"),
+        ("assets/mote-paper.svg", "assets"),
         ("assets/mote.png", "assets"),
         ("assets/avatars/ai_deepseek.png", "assets/avatars"),
         ("assets/avatars/ai_claude.png", "assets/avatars"),
@@ -105,7 +106,7 @@ a = Analysis(
         ("assets/avatars/chibi/ai_qwen.png", "assets/avatars/chibi"),
         ("assets/avatars/chibi/ai_doubao.png", "assets/avatars/chibi"),
         ("assets/avatars/chibi/ai_minimax.png", "assets/avatars/chibi"),
-    ] + expr_datas,
+    ] + expr_datas + copy_metadata("webrtcvad-wheels"),
     hiddenimports=hidden_imports,
     hookspath=[],
     hooksconfig={},
@@ -159,5 +160,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon="assets/mote.ico",
+    icon="assets/mote-paper.ico",
 )

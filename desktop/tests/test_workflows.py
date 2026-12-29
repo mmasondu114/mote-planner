@@ -518,8 +518,9 @@ def test_show_trial_card_click_failed_agent_settings_zero_and_undo_shortcut(wind
         transcribed = Signal(str, float)
         failed = Signal(str)
         finished = Signal()
-        def __init__(self, lang="zh", parent=None):
+        def __init__(self, lang="zh", parent=None, *, continuous=False):
             super().__init__(parent)
+            assert not continuous
             self.stage = "recording"
             self._running = True
         def isRunning(self): return self._running
@@ -641,3 +642,158 @@ def test_standard_mode_default_welcome_picker_settings_and_vendor_icons(connecte
     assert window.task_page.focus_card().isHidden()
     window._on_settings_saved({"ui_mode": "standard"})
     assert window._ui_mode == "standard"
+
+
+def _capture_report(window, monkeypatch):
+    def capture(dialog):
+        assert dialog.quick
+        dialog._text_edit.setPlainText("周五前交课程报告 50 分钟 P1，要求：列出观点，补充证据和参考资料\n周六 18:00 前准备小组展示 30 分钟 P2")
+        dialog._next_btn.click()
+        assert len(dialog._rows) == 2 and not dialog._next_btn.isEnabled()
+        report, slides = dialog._rows
+        assert "证据" in report.notes.text()
+        assert report._needs_check and not slides._needs_check
+        report.include.setChecked(False)
+        assert dialog._next_btn.isEnabled()
+        slides.include.setChecked(False)
+        assert not dialog._next_btn.isEnabled()
+        report.include.setChecked(True)
+        assert not dialog._next_btn.isEnabled()
+        # Setting a precise deadline counts as verification.
+        report.due.setDateTime(report.due.dateTime().addSecs(-21540))
+        assert report.confirm.isChecked() and dialog._next_btn.isEnabled()
+        dialog._next_btn.click()
+        return dialog.result()
+
+    prefs = window.api.bootstrap()["preferences"]
+    monkeypatch.setattr(OnboardingDialog, "exec", capture)
+    window.task_page._capture_btn.click()
+    assert not window.api.bootstrap()["tasks"]
+    preview = window._messages[-1]["proposal"]
+    window._on_proposal_apply(preview["id"])
+    state = window.api.bootstrap()
+    assert len(state["tasks"]) == 1 and state["preferences"] == prefs
+    task = state["tasks"][0]
+    assert "18:00" in task["deadline"] and "证据" in task["notes"]
+    return task
+
+
+def test_capture_requires_review_before_commit_and_supports_undo(connected_window, monkeypatch):
+    window = connected_window
+    _capture_report(window, monkeypatch)
+    window._on_undo()
+    assert not window.api.bootstrap()["tasks"]
+
+
+def test_next_steps_budget_save_resume_and_finish(connected_window, monkeypatch):
+    from desktop.ui.next_steps import NextStepsDialog
+
+    window = connected_window
+    report = _capture_report(window, monkeypatch)
+    original_start = report["scheduled_start"]
+    def start(dialog):
+        assert [s["minutes"] for s in dialog.values()] == [15, 25, 10]
+        dialog.budget.setValue(10)
+        assert not dialog.start.isEnabled() and dialog.save.isEnabled()
+        dialog.budget.setValue(60)
+        dialog.rows[0][1].setText("  ")
+        assert not dialog.start.isEnabled() and not dialog.save.isEnabled()
+        dialog.rows[0][1].setText("提出观点")
+        dialog.start.click()
+        return dialog.result()
+
+    monkeypatch.setattr(NextStepsDialog, "exec", start)
+    window.task_page._steps_btn.click()
+    card = window.task_page.focus_card()
+    assert card._running and card._remaining == 900
+    assert card._pinned_task == (report["id"], "提出观点")
+
+    def save(dialog):
+        assert dialog.values()[0]["title"] == "提出观点"
+        dialog.rows[0][0].setChecked(True)
+        dialog.rows[2][3].click()
+        assert not dialog.selector.isEnabled()
+        dialog.save.click()
+        return dialog.result()
+
+    monkeypatch.setattr(NextStepsDialog, "exec", save)
+    window.task_page._steps_btn.click()
+    task = window.api.bootstrap()["tasks"][0]
+    assert task["steps"][0]["done"] and task["steps"][1]["minutes"] == 10
+    assert task["status"] == "in_progress" and task["scheduled_start"] == original_start
+    assert not card._running and card._pinned_task is None
+
+    def finish(dialog):
+        for check, *_ in dialog.rows:
+            check.setChecked(True)
+        dialog.start.click()
+        return dialog.result()
+
+    monkeypatch.setattr(NextStepsDialog, "exec", finish)
+    window.task_page._steps_btn.click()
+    assert window.api.bootstrap()["tasks"][0]["status"] == "done"
+
+
+def test_radar_labels_real_due_date_and_excludes_undated_work(window):
+    from PySide6.QtWidgets import QLabel
+    from desktop.ui.task_widgets import _DdlRadarCard
+    from desktop.ui.theme import now_local
+
+    start = now_local().replace(year=2030, month=1, day=2, hour=10, minute=0)
+    task = dict(id="r", title="Report", priority="P1", status="todo", scheduled_start=start.isoformat())
+    page = window.task_page
+    page._tasks = [task, dict(task, id="2", deadline=start.replace(day=5, hour=18).isoformat())]
+    page._render_radar()
+    card = page._radar_list_lay.itemAt(0).widget()
+    assert isinstance(card, _DdlRadarCard)
+    assert page._rail2_radar_badge.text() == "1"
+    assert any("01/05 18:00" in w.text() for w in card.findChildren(QLabel))
+
+
+def test_recommendations_ignore_completed_and_future_fixed_appointments():
+    from datetime import timedelta
+    from desktop.ui.next_steps import ranked_tasks, suggested_steps
+    from desktop.ui.theme import now_local
+
+    now = now_local()
+    task = dict(title="Homework", status="todo", estimated_minutes=20, priority="P1")
+    future = (now + timedelta(hours=2)).isoformat()
+    tasks = [
+        dict(task, id="fixed", locked=True, scheduled_start=future),
+        dict(task, id="closed", status="done"), dict(task, id="normal"),
+        dict(task, id="due", priority="P3", deadline=future),
+        dict(task, id="now", scheduled_start=now.isoformat(), scheduled_end=future),
+    ]
+    assert [t["id"] for t in ranked_tasks(tasks, now)] == ["now", "due", "normal"]
+    for minutes in (5, 14, 15, 29, 30, 50, 115):
+        steps = suggested_steps(dict(task, estimated_minutes=minutes), "en")
+        assert all(s["title"] and s["minutes"] > 0 for s in steps)
+        assert sum(s["minutes"] for s in steps) == minutes
+
+
+def test_compact_proposal_keeps_apply_visible_and_undo_is_atomic(connected_window, app):
+    from datetime import timedelta
+    from PySide6.QtCore import Qt
+    from desktop.ui.theme import now_local, to_iso
+
+    window = connected_window
+    window.resize(1180, 744)
+    window.show()
+    window.activateWindow()
+    start = (now_local() + timedelta(days=7)).replace(hour=10, minute=0, second=0, microsecond=0)
+    window._on_task_quick_batch({"text": "Review slides 30m; Buy milk 15m", "default_start": to_iso(start)})
+    QTest.qWait(300)
+    chat = window.chat_page
+    assert chat.isVisible() and not window.api.bootstrap()["tasks"]
+    window.resize(814, 522)
+    app.processEvents()
+    card = chat._bubbles[-1].proposal_card()
+    apply = next(b for b in card.findChildren(QPushButton) if b.text().strip() == "应用方案" and b.isVisible())
+    viewport = chat._scroll.viewport()
+    assert viewport.rect().contains(apply.mapTo(viewport, apply.rect().center()))
+    QTest.mouseClick(apply, Qt.MouseButton.LeftButton)
+    QTest.qWait(300)
+    assert window.task_page.isVisible() and len(window.api.bootstrap()["tasks"]) == 2
+    assert window._undo_btn.isHidden()
+    QTest.keyClick(window, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    assert not window.api.bootstrap()["tasks"]

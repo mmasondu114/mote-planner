@@ -73,7 +73,7 @@ def main() -> int:
     qt_app.setOrganizationName("MoteStudio")
     apply_theme(qt_app)
 
-    icon_path = ROOT_DIR / "assets" / "mote.ico"
+    icon_path = ROOT_DIR / "assets" / "mote-paper.ico"
     if icon_path.exists():
         qt_app.setWindowIcon(QIcon(str(icon_path)))
 

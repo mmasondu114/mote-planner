@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -13,9 +12,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .animations import ClickSparkleOverlay, install_motion
+from .animations import install_motion
 from .pet_widget import avatar_face_pixmap
-from .theme import COLORS, ensure_styled, make_badge, make_button, make_label, normalize_lang
+from .glass import GlassDialog
+from .theme import COLORS, ensure_styled, icon_pixmap, make_button, make_label, normalize_lang
 from .vendor_icons import app_logo_pixmap, vendor_pixmap
 
 _PREVIEW_BRANDS = ("ai_gemini", "ai_chatgpt", "ai_claude")
@@ -41,7 +41,7 @@ class _UiModeCard(QFrame):
         en = self._lang == "en"
         is_std = mode_id == "standard"
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(14, 13, 14, 13)
+        lay.setContentsMargins(16, 16, 16, 16)
         lay.setSpacing(8)
 
         # Mini visual icon preview strip
@@ -58,31 +58,33 @@ class _UiModeCard(QFrame):
             ic.setPixmap(pm)
             icons_row.addWidget(ic)
         icons_row.addStretch(1)
-        if is_std:
-            bdg = make_badge("Default" if en else "默认", "solid")
-            bdg.setStyleSheet(
-                f"QLabel {{ background: {COLORS['brand']}; color: #FFFFFF; border: 1.5px solid {COLORS['line']};"
-                " border-radius: 8px; padding: 2px 8px; font-size: 10.5px; font-weight: 800; }"
-            )
-            icons_row.addWidget(bdg)
+        self.tick = QLabel(self)
+        self.tick.setFixedSize(18,18)
+        self.tick.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.tick.setPixmap(icon_pixmap("check","white",14))
+        self.tick.setStyleSheet(f"background:{COLORS['brand']};border-radius:9px;")
+        icons_row.addWidget(self.tick)
         lay.addLayout(icons_row)
 
         title = make_label(
-            ("Standard" if en else "标准模式") if is_std else ("AI-chan Mode" if en else "AI 娘模式"),
+            ("Standard" if en else "标准模式") if is_std else ("Companion" if en else "伙伴模式"),
             "H2",
         )
         desc = make_label(
             (
-                "Same 2D stationery style without AI-chan — vendor icons, overview & focus timer."
-                if en else "同样 2D 手账风格，无 AI 娘；厂商图标，内置今日概览与专注计时。"
+                "See upcoming deadlines and run a focus timer alongside your calendar."
+                if en else "在日历旁查看近期截止时间，开始一段专注计时。"
             ) if is_std else (
-                "2D stationery style with AI-chan art, expressions & pat interactions."
-                if en else "2D 手账风格，附带 AI 娘立绘、表情差分与摸头互动。"
+                "Connect an assistant to unlock a companion with interactive expressions."
+                if en else "连接助手后，在日历旁与伙伴互动，切换表情和形象。"
             ),
             "Subtle",
             wrap=True,
         )
-        desc.setStyleSheet(f"color: {COLORS['muted']}; font-size: 11.5px; font-weight: 600;")
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName(title.text())
+        self.setAccessibleDescription(desc.text())
+        desc.setObjectName("Muted")
         lay.addWidget(title)
         lay.addWidget(desc)
         install_motion(self, rest_y=1.5, hover_y=4.5, press_y=0.0, shadow_color=COLORS["depth"])
@@ -90,19 +92,19 @@ class _UiModeCard(QFrame):
 
     def set_selected(self, selected: bool) -> None:
         self._selected = bool(selected)
-        if selected:
-            self.setStyleSheet(
-                f"QFrame#WelcomeModeCard {{ background: {COLORS['brand_soft']}; border: 2px solid {COLORS['line']};"
-                f" border-bottom: 4px solid {COLORS['line']}; border-radius: 15px; }}"
-                "QLabel { border: none; background: transparent; }"
-            )
+        self.tick.setVisible(selected)
+        self.setStyleSheet(
+            f"QFrame#WelcomeModeCard {{ background: {'#ECECEF' if selected else '#F6F6F7'};"
+            "border: 1px solid transparent; border-radius: 16px; }"
+            "QFrame#WelcomeModeCard:hover { background:#E8E8EC; }"
+            "QFrame#WelcomeModeCard:focus { border-color:#638ECE; }"
+        )
+
+    def keyPressEvent(self,event):
+        if event.key() in (Qt.Key.Key_Space,Qt.Key.Key_Return,Qt.Key.Key_Enter):
+            self.clicked.emit(self.mode_id)
         else:
-            self.setStyleSheet(
-                f"QFrame#WelcomeModeCard {{ background: {COLORS['surface']}; border: 1.8px solid #DCCEC2;"
-                f" border-bottom: 3px solid {COLORS['depth']}; border-radius: 15px; }}"
-                f"QFrame#WelcomeModeCard:hover {{ background: {COLORS['soft']}; border-color: {COLORS['line']}; }}"
-                "QLabel { border: none; background: transparent; }"
-            )
+            super().keyPressEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
@@ -110,7 +112,7 @@ class _UiModeCard(QFrame):
         super().mouseReleaseEvent(event)
 
 
-class QuickWelcomeDialog(QDialog):
+class QuickWelcomeDialog(GlassDialog):
     """Choose interface mode (Standard default or AI-chan) and starting rhythm."""
 
     completed = Signal(dict)
@@ -127,12 +129,10 @@ class QuickWelcomeDialog(QDialog):
         self.setFixedWidth(610)
         self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
         self.setWindowTitle("Welcome to Mote" if en else "欢迎使用 Mote")
-        self.setStyleSheet(f"QDialog {{ background: {COLORS['paper']}; }}")
-        self._sparkle_overlay = ClickSparkleOverlay(self)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 22, 24, 20)
-        root.setSpacing(14)
+        root.setContentsMargins(24,24,24,24)
+        root.setSpacing(16)
 
         head = QHBoxLayout()
         head.setSpacing(12)
@@ -143,8 +143,8 @@ class QuickWelcomeDialog(QDialog):
         hcol.setSpacing(2)
         hcol.addWidget(make_label("Welcome to Mote" if en else "欢迎使用 Mote", "H1"))
         hcol.addWidget(make_label(
-            "Pick an interface style and daily rhythm. You can switch anytime in Settings."
-            if en else "选择界面模式与日常节奏，之后随时可在设置中切换。",
+            "Choose your view and schedule. You can change both in Settings."
+            if en else "选择日历布局和专注节奏，之后可在设置中修改。",
             "Muted",
             wrap=True,
         ))
@@ -154,7 +154,7 @@ class QuickWelcomeDialog(QDialog):
 
         root.addWidget(make_label("Interface mode" if en else "选择界面模式", "H3"))
         m_row = QHBoxLayout()
-        m_row.setSpacing(10)
+        m_row.setSpacing(8)
         self._mode_cards: dict[str, _UiModeCard] = {}
         for mid in ("standard", "companion"):
             card = _UiModeCard(mid, self._lang, self)
@@ -169,7 +169,9 @@ class QuickWelcomeDialog(QDialog):
         self._goal_btns: list[QPushButton] = []
         for idx, (_gid, zh, en_lbl, _rhythm) in enumerate(_GOALS):
             b = QPushButton(en_lbl if en else zh, self)
+            b.setObjectName("Option")
             b.setCheckable(True)
+            b.setAutoDefault(False)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.clicked.connect(lambda _=False, i=idx: self._select_goal(i))
             install_motion(b, rest_y=1.2, hover_y=4.0, press_y=0.0)
@@ -181,10 +183,11 @@ class QuickWelcomeDialog(QDialog):
         skip = make_button("Skip" if en else "跳过", "GhostButton")
         skip.clicked.connect(self._on_skip)
         plan = make_button("Plan my first tasks" if en else "规划第一批任务", "SecondaryButton")
-        plan.setMinimumHeight(38)
+        plan.setMinimumHeight(36)
         plan.clicked.connect(lambda: self._on_start(open_planner=True))
         go = make_button("Start Now" if en else "开始使用", "PrimaryButton", icon="arrow_right", icon_size=14)
-        go.setMinimumHeight(38)
+        go.setDefault(True)
+        go.setMinimumHeight(36)
         go.clicked.connect(self._on_start)
         install_motion(go, rest_y=1.5, hover_y=4.8, press_y=0.0, shadow_color=COLORS["line"])
         foot.addWidget(skip)
@@ -203,25 +206,11 @@ class QuickWelcomeDialog(QDialog):
         self._goal_idx = idx
         self._sync_ui()
 
-    def _style_choice_btn(self, btn: QPushButton, active: bool) -> None:
-        btn.setChecked(active)
-        if active:
-            btn.setStyleSheet(
-                f"QPushButton {{ background: {COLORS['brand']}; color: #FFFFFF; border: 2px solid {COLORS['line']};"
-                f" border-bottom: 3px solid {COLORS['line']}; border-radius: 11px; padding: 7px 10px; font-weight: 900; }}"
-            )
-        else:
-            btn.setStyleSheet(
-                f"QPushButton {{ background: {COLORS['surface']}; color: {COLORS['ink']}; border: 1.5px solid #DCCEC2;"
-                f" border-bottom: 2px solid #DCCEC2; border-radius: 11px; padding: 7px 10px; font-weight: 700; }}"
-                f"QPushButton:hover {{ background: {COLORS['soft']}; border-color: {COLORS['line']}; }}"
-            )
-
     def _sync_ui(self) -> None:
         for mid, card in self._mode_cards.items():
             card.set_selected(mid == self._ui_mode)
         for idx, btn in enumerate(self._goal_btns):
-            self._style_choice_btn(btn, idx == self._goal_idx)
+            btn.setChecked(idx == self._goal_idx)
 
     def _on_skip(self) -> None:
         self.completed.emit({"ui_mode": self._ui_mode, "onboarding_completed": True})

@@ -1,28 +1,24 @@
-"""Main native PySide6 controller window for Mote Planner (Cute 2D Calendar + AI-chan, Zero WebView)."""
+"""Windows desktop shell for Mote conversations, dictation and the calendar."""
 
 from __future__ import annotations
 
-import os
+from collections import deque
 from datetime import datetime
 from typing import Any, Callable
 from uuid import uuid4
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtGui import QAction, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
-    QFrame,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
-    QMenu,
     QMessageBox,
     QPlainTextEdit,
-    QPushButton,
+    QSizePolicy,
     QTextEdit,
-    QVBoxLayout,
     QWidget,
 )
 
@@ -31,7 +27,6 @@ from desktop.ui import (
     AIChatPage,
     AgentHubDialog,
     COLORS,
-    MotePetWidget,
     OnboardingDialog,
     QuickWelcomeDialog,
     SettingsDialog,
@@ -43,12 +38,14 @@ from desktop.ui import (
     set_active_click_intensity,
     set_active_ui_mode,
 )
-from desktop.ui.animations import AnimatedStackedWidget, ClickSparkleOverlay, install_motion
+from desktop.ui.animations import ClickSparkleOverlay
+from desktop.ui.overview import OverviewPane
 from desktop.ui.pet_widget import active_avatar, detect_agent_persona, is_connected, persona_whisper_text
-from desktop.ui.theme import make_badge, make_button, make_label, set_badge
+from desktop.ui.next_steps import NextStepsDialog, next_action, ranked_tasks
+from desktop.ui.theme import make_label, icon_pixmap, pick
+from desktop.ui.glass import GlassMenu, BAR, GlassGroup, GlassPanel, tool_button
 from desktop.ui.vendor_icons import app_logo_pixmap, vendor_icon
 from desktop.voice_helper import (
-    SAMPLE_VOICE_TRANSCRIPTS,
     VoiceDictationWorker,
     open_microphone_settings,
     request_microphone_permission,
@@ -56,10 +53,7 @@ from desktop.voice_helper import (
 
 
 _NAV_T: dict[str, tuple[str, str]] = {
-    "title": ("Mote · 2D 手账日历与 AI 娘伴学", "Mote · 2D Anime DDL Planner"),
-    "title_std": ("Mote · 2D 手账日历与日程规划", "Mote · 2D Stationery DDL Planner"),
-    "subtitle": ("可爱 2D 手账日程", "2D Kawaii DDL"),
-    "subtitle_std": ("2D 手账日程", "2D DDL Planner"),
+    "title": ("Mote Planner · 日历", "Mote Planner · Calendar"),
     "tab_tasks": ("日历任务", "Calendar"),
     "tab_chat": ("AI 对话", "AI Chat"),
     "quick_start": ("1-3m 速建", "Quick Start"),
@@ -78,7 +72,7 @@ _NAV_T: dict[str, tuple[str, str]] = {
     "toast_dismissed": ("已忽略该提案。", "Proposal dismissed."),
     "toast_no_undo": ("没有可撤销的排期调整。", "No schedule changes left to undo."),
     "toast_undone": ("已撤销上一次排期调整，任务已恢复。", "Reverted last schedule change."),
-    "toast_task_created": ("已添加到日历！", "Task added to calendar!"),
+    "toast_task_created": ("已添加到日历。", "Task added to calendar."),
     "toast_todo_created": ("已加入待办，可点「AI 排期」安排时间。", "To-do saved. Use AI Schedule to find a time."),
     "schedule_empty": ("没有需要排期的待办。", "No tasks need scheduling."),
     "schedule_ai": ("AI 已安排 {n} 个时段，可撤销。", "AI scheduled {n} blocks. You can undo this."),
@@ -88,17 +82,17 @@ _NAV_T: dict[str, tuple[str, str]] = {
     "schedule_conflicts": ("{n} 项待办在截止前没有合适的空档。", "No time before the deadline for {n} tasks."),
     "toast_task_updated": ("任务已更新。", "Task updated."),
     "toast_task_deleted": ("已删除任务。", "Task deleted."),
-    "toast_early_done": ("太棒了！提前完成这项任务，AI 娘给你点个赞！", "Awesome! Finished early — high five from AI-chan!"),
+    "toast_early_done": ("太棒了。提前完成这项任务，AI 娘给你点个赞。", "Finished early."),
     "toast_early_done_std": ("已标记完成。", "Marked complete."),
-    "toast_pushed_tomorrow": ("已推到明天安排，随时可按 Ctrl+Z 撤销。", "Moved to tomorrow! Press Ctrl+Z anytime to undo."),
-    "toast_pushed_later": ("已往后顺延到稍后的空档，随时可按 Ctrl+Z 撤销。", "Pushed to a later slot! Press Ctrl+Z anytime to undo."),
-    "toast_prefs_saved": ("已保存个性化设置与 AI 娘形象！", "Preferences & AI-chan avatar saved!"),
+    "toast_pushed_tomorrow": ("已推到明天安排，随时可按 Ctrl+Z 撤销。", "Moved to tomorrow. Press Ctrl+Z anytime to undo."),
+    "toast_pushed_later": ("已往后顺延到稍后的空档，随时可按 Ctrl+Z 撤销。", "Pushed to a later slot. Press Ctrl+Z anytime to undo."),
+    "toast_prefs_saved": ("已保存个性化设置与 AI 娘形象。", "Preferences & AI-chan avatar saved."),
     "toast_prefs_saved_std": ("已保存偏好设置。", "Preferences saved."),
     "toast_focus_start": ("进入专注模式，AI 娘安静陪你推进这一步。", "Focus mode started — AI-chan is right here with you."),
     "toast_focus_start_std": ("已开始专注计时。", "Focus session started."),
-    "toast_focus_end": ("专注完成！给你一个大大的击掌！", "Focus session complete! High five!"),
+    "toast_focus_end": ("专注完成。给你一个大大的击掌。", "Focus session complete."),
     "toast_focus_end_std": ("本段专注已完成。", "Focus session complete."),
-    "toast_onboard_done": ("已在 {sec} 秒内完成 DDL 规划并自动排进日历！", "DDL plan created & scheduled in {sec}s!"),
+    "toast_onboard_done": ("已在 {sec} 秒内完成 DDL 规划并自动排进日历。", "DDL plan created & scheduled in {sec}s."),
     "toast_agent_active": ("已切换当前 Agent：{name}", "Active agent switched to: {name}"),
     "toast_agent_added": ("已接入新 Agent：{name}", "Connected new agent: {name}"),
     "toast_agent_deleted": ("已移除自定义 Agent。", "Removed custom agent."),
@@ -108,9 +102,6 @@ _NAV_T: dict[str, tuple[str, str]] = {
     "toast_demo_reset": ("已重置日历状态。", "Calendar state reset."),
     "toast_chat_cleared": ("已清空对话记录。", "Chat history cleared."),
     "toast_replan_ready": ("已生成动态重排提案，请在下方确认应用。", "Dynamic replan proposal ready — review & apply below."),
-    "voice_listening": ("正在聆听语音… 请说话", "Listening… speak now"),
-    "voice_fallback_title": ("语音转写输入（无麦克风/降级模式）", "Voice Transcript Input"),
-    "voice_fallback_msg": ("系统语音识别未捕获到音频，可直接编辑或使用下方示例语音转写：", "Desktop mic speech wasn't captured. Edit or confirm this voice transcript:"),
 }
 
 
@@ -149,15 +140,18 @@ class MoteMainWindow(QMainWindow):
         self._persona_en = "Mote"
         self._pending_chat: dict | None = None
         self._failed_chat: dict[str, dict] = {}
-        self._welcome_shown = False
 
         self._workers: list[ApiWorker] = []
         self._busy_requests = 0
         self._voice_worker: VoiceDictationWorker | None = None
+        self._voice_request = None
+        self._voice_cancelled = False
+        self._voice_chat = False
+        self._voice_turns: deque[str] = deque()
         self._onboarding_dlg: OnboardingDialog | None = None
         self._agent_dlg: AgentHubDialog | None = None
 
-        self.setMinimumSize(1160, 700)
+        self.setMinimumSize(814, 522)
         set_active_ui_mode(self._ui_mode)
         self._build_ui()
         self._apply_initial_screen_geometry()
@@ -168,183 +162,370 @@ class MoteMainWindow(QMainWindow):
         self._toast_timer.setSingleShot(True)
         self._toast_timer.timeout.connect(self._hide_toast)
 
+        QShortcut(QKeySequence("Ctrl+0"), self, activated=lambda: self.switch_page(None))
         QShortcut(QKeySequence("Ctrl+1"), self, activated=lambda: self.switch_page(0))
         QShortcut(QKeySequence("Ctrl+2"), self, activated=lambda: self.switch_page(1))
         QShortcut(QKeySequence("Ctrl+Z"), self, activated=self._on_undo_shortcut)
 
+        self.chat_page.focus_composer()
         QTimer.singleShot(30, self.load_bootstrap)
 
     # ------------------------------------------------------------------ UI Construction
     def _build_ui(self) -> None:
+        # Use the platform frame, including Windows Snap and native caption buttons.
         central = QWidget(self)
+        central.setStyleSheet(f"QWidget#CanvasRoot {{background:{COLORS['surface']};}}")
         self._central = central
         central.setObjectName("CanvasRoot")
-        central.setStyleSheet(f"QWidget#CanvasRoot {{ background: {COLORS['paper']}; }}")
         self.setCentralWidget(central)
-
-        root = QVBoxLayout(central)
+        self._zoom: int | None = None
+        root = self._columns = QHBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-
-        header = QFrame(central)
-        self._header = header
-        header.setObjectName("TopNav")
-        header.setStyleSheet(
-            f"""
-            QFrame#TopNav {{
-                background: {COLORS['surface']};
-                border-bottom: 2px solid {COLORS['line']};
-            }}
-            """
-        )
-        h_lay = QHBoxLayout(header)
-        h_lay.setContentsMargins(18, 8, 18, 8)
-        h_lay.setSpacing(10)
-
-        # Left Brand: crisp Mote app icon (Standard) or Mini AI-chan badge (Companion)
-        brand_row = QHBoxLayout()
-        brand_row.setSpacing(9)
+        self.overview = OverviewPane(central)
+        self.task_page = TaskListPage(lang=self._lang, parent=central)
+        self.chat_page = AIChatPage(lang=self._lang, parent=central)
+        for pane, weight in ((self.overview, 1), (self.task_page, 2), (self.chat_page, 1)):
+            pane.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+            root.addWidget(pane, weight)
+        self.overview.set_planner(self.task_page.sidebar)
+        self.task_page.set_embedded(True)
+        self.chat_page.set_embedded(True)
+        header = self._header = QWidget(central)
+        self._toolbar_line = QWidget(header)
+        self._toolbar_line.setStyleSheet(f"background:{COLORS['hairline']};")
         self._brand_logo = QLabel(header)
-        self._brand_logo.setFixedSize(30, 30)
-        self._brand_logo.setPixmap(app_logo_pixmap(30, 2.0))
-        self._mini_pet = MotePetWidget("mini", header)
-        self._mini_pet.clicked.connect(self._on_pet_patted)
-        self._mini_pet.hide()
-        brand_col = QVBoxLayout()
-        brand_col.setSpacing(0)
-        self._brand_title = make_label("Mote", "H3")
-        self._brand_sub = make_label("", "Subtle")
-        brand_col.addWidget(self._brand_title)
-        brand_col.addWidget(self._brand_sub)
-        brand_row.addWidget(self._brand_logo)
-        brand_row.addWidget(self._mini_pet)
-        brand_row.addLayout(brand_col)
-        h_lay.addLayout(brand_row)
-
-        h_lay.addStretch(1)
-
-        # Center 2-Page Segmented Switcher
-        seg_wrap = QFrame(header)
-        self._seg_wrap = seg_wrap
-        seg_wrap.setStyleSheet(
-            f"QFrame {{ background: {COLORS['soft']}; border: 2px solid {COLORS['line']}; border-radius: 14px; }}"
-        )
-        seg_lay = QHBoxLayout(seg_wrap)
-        seg_lay.setContentsMargins(4, 4, 4, 4)
-        seg_lay.setSpacing(4)
-
-        self._tab_tasks_btn = QPushButton(seg_wrap)
-        self._tab_tasks_btn.setObjectName("SegTab")
-        self._tab_tasks_btn.setCheckable(True)
-        self._tab_tasks_btn.setChecked(True)
-        self._tab_tasks_btn.setIcon(make_icon("calendar", COLORS["ink"], 15))
-        self._tab_tasks_btn.clicked.connect(lambda: self.switch_page(0))
-        install_motion(self._tab_tasks_btn, rest_y=1.0, hover_y=3.5, press_y=0.0)
-
-        self._tab_chat_btn = QPushButton(seg_wrap)
-        self._tab_chat_btn.setObjectName("SegTab")
-        self._tab_chat_btn.setCheckable(True)
-        self._tab_chat_btn.setIcon(make_icon("sparkle", COLORS["ink"], 15))
-        self._tab_chat_btn.clicked.connect(lambda: self.switch_page(1))
-        install_motion(self._tab_chat_btn, rest_y=1.0, hover_y=3.5, press_y=0.0)
-
-        seg_lay.addWidget(self._tab_tasks_btn)
-        seg_lay.addWidget(self._tab_chat_btn)
-        h_lay.addWidget(seg_wrap)
-
-        h_lay.addStretch(1)
-
-        # Right Action Pills (速建已融入普通「新建任务」，顶栏更清爽)
-        self._agents_btn = make_button("", "ChipButton", icon="shield", icon_color=COLORS["brand"], icon_size=14)
-        self._agents_btn.clicked.connect(self.open_agent_hub)
-
-        self._settings_btn = make_button("", "ChipButton", icon="sparkle", icon_color=COLORS["peach"], icon_size=14)
-        self._settings_btn.clicked.connect(self.open_settings)
-
-        self._undo_btn = make_button("", "GhostButton", icon="chevron_left", icon_color=COLORS["muted"], icon_size=14)
+        self._brand_logo.setFixedSize(24, 24)
+        self._brand_logo.setPixmap(app_logo_pixmap(24, 2.0))
+        self._brand_logo.setToolTip("Mote Planner")
+        self._brand_title = make_label("Mote", "H3", parent=header)
+        self._brand_title.setFixedSize(41, 24)
+        self._mini_pet = self.overview.character
+        self._pages = GlassGroup(header)
+        self._tab_chat_btn = self._pages.add("chat", "AI 对话", self._toggle_chat)
+        self._tab_tasks_btn = self._pages.add("calendar", "日历", self._toggle_calendar)
+        for b, w in ((self._tab_chat_btn, 99), (self._tab_tasks_btn, 89)):
+            b.setFixedWidth(w)
+            b.setCheckable(True)
+            b.setStyleSheet("""
+                QPushButton#Flat {padding: 0 5px; font-size:13px; font-weight:500;}
+                QPushButton#Flat:checked {background:#F1E7E1; color:#904134; font-weight:600;}
+            """)
+        self._pages.setFixedWidth(188)
+        self._new_group = GlassGroup(header)
+        self._create_btn = self._new_group.add("plus", "新建任务", self.task_page._add_btn.click)
+        self._agenda_group = GlassGroup(header)
+        self._agenda_btn = self._agenda_group.add("agenda", "时间表", self._toggle_agenda)
+        self._agenda_btn.setCheckable(True)
+        self._agenda_btn.setStyleSheet("QPushButton#Flat:checked {background:rgba(0,0,0,24);}")
+        self._seg_wrap = GlassGroup(header, segmented=True)
+        self._calendar_modes = ("day", "week", "month", "year")
+        for title in ("日", "周", "月", "年"):
+            self._seg_wrap.add(name=title)
+        self._seg_wrap.chosen.connect(lambda i: self.task_page.set_view(self._calendar_modes[i]))
+        self._tools = GlassGroup(header)
+        self._undo_btn = self._tools.add("undo", "撤销", self._on_undo)
         self._undo_btn.setEnabled(False)
-        self._undo_btn.clicked.connect(self._on_undo)
-
-        self._demo_btn = make_button("", "GhostButton")
-        self._demo_menu = QMenu(self)
+        self._agents_btn = self._tools.add("nodes", "Agent", self.open_agent_hub)
+        self._settings_btn = self._tools.add("settings", "设置", self.open_settings)
+        self._demo_btn = self._tools.add("more", "更多")
+        self._demo_menu = GlassMenu(self)
+        self._lang_btn = QAction(self)
+        self._lang_btn.triggered.connect(self._toggle_language)
         self._act_demo_fresh = QAction(self)
         self._act_demo_fresh.triggered.connect(lambda: self._reset_demo("fresh_onboarding"))
         self._act_demo_week = QAction(self)
         self._act_demo_week.triggered.connect(lambda: self._reset_demo("realistic_week"))
-        self._demo_menu.addAction(self._act_demo_fresh)
-        self._demo_menu.addAction(self._act_demo_week)
-        self._demo_btn.setMenu(self._demo_menu)
-
-        self._lang_btn = make_button("EN", "GhostButton")
-        self._lang_btn.setFixedWidth(50)
-        self._lang_btn.clicked.connect(self._toggle_language)
-
-        for btn in (
-            self._agents_btn,
-            self._settings_btn,
-            self._undo_btn,
-            self._demo_btn,
-            self._lang_btn,
-        ):
-            install_motion(btn, rest_y=1.0, hover_y=3.8, press_y=0.0)
-            h_lay.addWidget(btn)
-
-        root.addWidget(header)
-
-        # Toast Strip
-        self._toast_frame = QFrame(central)
-        self._toast_frame.setVisible(False)
+        self._demo_btn.clicked.connect(self._open_more)
+        self._inspector_group = GlassGroup(header)
+        self._inspector_btn = self._inspector_group.add("inspector", "概览", self._toggle_inspector)
+        self._inspector_btn.setCheckable(True)
+        self._inspector_btn.setStyleSheet("QPushButton#Flat:checked {background:rgba(0,0,0,24);}")
+        self._search_group = GlassGroup(header)
+        self._search_btn = self._search_group.add("search", "搜索", self._search_tasks)
+        self._calendar_zoom = tool_button("expand", "", header, 17)
+        self._chat_zoom = tool_button("expand", "", header, 17)
+        self._restore_columns = tool_button("columns", "", header, 19)
+        self._calendar_zoom.clicked.connect(lambda: self.switch_page(0))
+        self._chat_zoom.clicked.connect(lambda: self.switch_page(1))
+        self._restore_columns.clicked.connect(lambda: self.switch_page(None))
+        self._chat_caption = make_label("AI 对话", "H3", parent=header)
+        self._chat_caption.setStyleSheet("font-size:17px; font-weight:600;")
+        self._chat_caption.setFixedSize(104, 32)
+        self.task_page.view_changed.connect(self._layout_toolbar)
+        self._toast_frame = GlassPanel(central, panel=False, radius=18)
+        self._toast_frame.hide()
         t_lay = QHBoxLayout(self._toast_frame)
-        t_lay.setContentsMargins(20, 7, 20, 7)
+        t_lay.setContentsMargins(16, 8, 8, 8)
         t_lay.setSpacing(8)
-        self._toast_badge = make_badge("Mote", "brand")
-        self._toast_label = make_label("", "Body")
-        self._toast_close = make_button("×", "GhostButton")
+        self._toast_badge = QLabel(self._toast_frame)
+        self._toast_label = make_label("", "Body", wrap=True)
+        self._toast_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._toast_close = tool_button("close", "关闭", self._toast_frame, 16)
         self._toast_close.setFixedSize(24, 24)
         self._toast_close.clicked.connect(self._hide_toast)
         t_lay.addWidget(self._toast_badge)
         t_lay.addWidget(self._toast_label, 1)
         t_lay.addWidget(self._toast_close)
-        root.addWidget(self._toast_frame)
-
-        # Core 2-Page Animated Stacked Content
-        self._stack = AnimatedStackedWidget(central)
-        self.task_page = TaskListPage(lang=self._lang, parent=self._stack)
-        self.chat_page = AIChatPage(lang=self._lang, parent=self._stack)
-        self._stack.addWidget(self.task_page)
-        self._stack.addWidget(self.chat_page)
-        root.addWidget(self._stack, 1)
-
-        # Global 2D click sparkle overlay across the entire window
         self._sparkle_overlay = ClickSparkleOverlay(self)
+        self._layout_toolbar()
+        self._mic_shortcut = QShortcut(QKeySequence("Ctrl+M"), self, activated=self._toggle_voice)
+        self._mic_shortcut.setAutoRepeat(False)
+        self._abort_voice = QShortcut(QKeySequence("Escape"), self, activated=self._cancel_voice)
+        self._abort_voice.setEnabled(False)
+        self._abort_voice.setAutoRepeat(False)
+        for i, mode in enumerate((*self._calendar_modes, "agenda"), start=1):
+            QShortcut(QKeySequence(f"Alt+{i}"), self, activated=lambda m=mode: self._calendar_mode(m))
+        QShortcut(QKeySequence("Ctrl+F"), self, activated=self._search_tasks)
+        QShortcut(QKeySequence("Ctrl+N"), self, activated=lambda: self._add_task(False))
+        QShortcut(QKeySequence("Ctrl+Shift+N"), self, activated=lambda: self._add_task(True))
+        QShortcut(QKeySequence("Ctrl+T"), self, activated=lambda: self._navigate(0))
+        QShortcut(QKeySequence("Ctrl+Shift+T"), self.task_page, activated=self.task_page.go_to_date)
+        for seq, delta in (("Ctrl+Left", -1), ("Ctrl+Right", 1)):
+            QShortcut(QKeySequence(seq), self.task_page, activated=lambda d=delta: self._navigate(d))
+        QShortcut(QKeySequence("Ctrl+,"), self, activated=self._settings_btn.click)
+
+    def _add_task(self, batch):
+        self._show_area(0)
+        button = self.task_page._capture_btn if batch else self.task_page._add_btn
+        button.click()
+
+    def _navigate(self, delta):
+        if (
+            self._zoom != 1
+            and not self.task_page.search.isVisible()
+            and not self.task_page.date_picker.isVisible()
+        ):
+            calendar = self.task_page.calendar
+            calendar.step(delta) if delta else calendar.today.click()
+
+    def _calendar_mode(self, mode):
+        self._show_area(0)
+        self.task_page.set_view(mode)
+
+    def _toggle_calendar(self):
+        if self._zoom == 1:
+            self.switch_page(0)
+        else:
+            self.task_page.toggle_sidebar()
+
+    def _toggle_chat(self):
+        self.switch_page(1)
+        self.chat_page.focus_composer()
+
+    def _open_focus_overview(self):
+        self.switch_page(0)
+        if not self.task_page._inspector_open:
+            self.task_page.toggle_inspector()
+
+    def _toggle_inspector(self):
+        if self._zoom == 1:
+            self.chat_page.toggle_plan()
+        else:
+            self.task_page.toggle_inspector()
+
+    def _toggle_agenda(self):
+        page = self.task_page
+        if page._view_mode == "agenda":
+            page.set_view(getattr(self, "_last_grid", "week"))
+        else:
+            self._last_grid = page._view_mode
+            page.set_view("agenda")
+
+    def _search_tasks(self):
+        self._show_area(0)
+        self.task_page.details.dismiss(restore=False)
+        self.task_page.date_picker.dismiss(restore=False)
+        self.task_page.search.start()
+
+    def _open_more(self):
+        self._finish_visible_voice()
+        menu = self._demo_menu
+        for action in menu.actions():
+            if action.menu():
+                action.menu().deleteLater()
+        menu.clear()
+        page = self.task_page
+        for button, shortcut in (
+            (page._add_btn, "Ctrl+N"),
+            (page._capture_btn, "Ctrl+Shift+N"),
+            (page._steps_btn, ""),
+            (page._schedule_btn, ""),
+            (page._replan_btn, ""),
+        ):
+            action = menu.addAction(button.icon(), button.text(), button.click)
+            action.setEnabled(button.isEnabled())
+            if shortcut:
+                # The active shortcut is owned by the main window.
+                action.setText(button.text() + "\t" + shortcut)
+        menu.addSeparator()
+        for button in (self._undo_btn, self._agents_btn, self._settings_btn):
+            if button.isHidden():
+                action = menu.addAction(
+                    button.icon(), button.toolTip().replace("  Ctrl+", "\tCtrl+"), button.click
+                )
+                action.setEnabled(button.isEnabled())
+        menu.addAction(pick(self._lang, "初始偏好…", "Initial preferences…"), self._open_quick_welcome)
+        menu.addAction(self._lang_btn)
+        reset = menu.submenu(_tr("demo", self._lang))
+        reset.addAction(self._act_demo_week)
+        reset.addAction(self._act_demo_fresh)
+        menu.exec(self._demo_btn.mapToGlobal(QPoint(0, 36)))
+
+    def _layout_toolbar(self):
+        if not hasattr(self, "_tools"):
+            return
+        width = self.width()
+        page = self.task_page
+        split = self._zoom is None
+        for control in (self._calendar_zoom, self._chat_zoom, self._chat_caption):
+            control.setVisible(split)
+        self._pages.setVisible(not split)
+        self._restore_columns.setVisible(not split)
+        self._inspector_group.setVisible(not split)
+        self._toolbar_line.setVisible(split)
+        if split:
+            self._layout_columns(width)
+            if self._toast_frame.isVisible():
+                self._position_toast()
+            return
+        self._restore_columns.move(11, 8)
+        self._seg_wrap.set_section_width(63)
+        cal = self._zoom == 0
+        visible = cal and not page.sidebar.isHidden()
+        sidebar = page.sidebar.width() + 8 if visible else 0
+        self.setWindowTitle(
+            "Mote Planner · "
+            + pick(self._lang, "日历" if cal else "AI 对话", "Calendar" if cal else "AI Chat")
+        )
+        self._brand_logo.hide()
+        self._header.setGeometry(0, 0, width, BAR + 8)
+        self._brand_logo.move(18, 12)
+        self._brand_title.setText("Mote")
+        self._brand_title.setFixedSize(41, 24)
+        self._brand_title.setStyleSheet("")
+        self._brand_title.move(48, 12)
+        self._brand_title.setVisible(width >= 1040)
+        self._pages.move(98 if not self._brand_title.isHidden() else 54, 8)
+        self._tab_tasks_btn.setChecked(cal)
+        self._tab_chat_btn.setChecked(not cal)
+        origin = self._pages.x() + self._pages.width()
+        self._new_group.move(origin + 8, 8)
+        self._agenda_group.move(origin + 48, 8)
+        self._agenda_btn.setChecked(page._view_mode == "agenda")
+        self._new_group.setVisible(cal)
+        self._agenda_group.setVisible(cal)
+        self._seg_wrap.setVisible(cal)
+        self._inspector_btn.setChecked(
+            not page._right_col.isHidden() if cal else self.chat_page.plan_visible()
+        )
+        label = (
+            pick(self._lang, "专注、伙伴与近期截止", "Focus, companion and deadlines")
+            if cal
+            else pick(self._lang, "今日安排和专注", "Today's schedule and focus")
+        )
+        self._inspector_btn.setToolTip(label)
+        self._inspector_btn.setAccessibleName(label)
+        inset = 10 if width < 950 else 16
+        self._search_group.move(width - inset - 32, 8)
+        self._inspector_group.move(width - inset - 72, 8)
+        compact = cal and width < 980
+        self._undo_btn.setVisible(not compact and (cal or self._can_undo))
+        self._agents_btn.setVisible(cal and not compact)
+        self._settings_btn.setVisible(not compact)
+        self._tools.setFixedWidth(32 * sum(not button.isHidden() for button in self._tools.buttons))
+        self._tools.move(width - inset - 80 - self._tools.width(), 8)
+        self.chat_page.toolbar.setVisible(not cal)
+        if not cal:
+            self.chat_page.toolbar.setGeometry(origin + 16, 4, self._tools.x() - origin - 25, 40)
+            self.chat_page.align_toolbar()
+        if cal:
+            seg = self._seg_wrap
+            x = (sidebar + width - seg.width()) // 2
+            x = min(x, self._tools.x() - seg.width() - 12)
+            seg.move(max(origin + 88, x), 8)
+            mode = page._view_mode
+            index = self._calendar_modes.index(mode) if mode in self._calendar_modes else -1
+            if seg._active != index:
+                seg.set_index(index)
+        if self._toast_frame.isVisible():
+            self._position_toast()
+
+    def _layout_columns(self, width):
+        self.setWindowTitle(
+            pick(self._lang, "Mote Planner · 日历与 AI 对话", "Mote Planner · Calendar and AI chat")
+        )
+        height = 56
+        self._header.setGeometry(0, 0, width, height)
+        self._toolbar_line.setGeometry(0, height - 1, width, 1)
+        left = round(width / 4)
+        right = width - left
+        gutter = 16 if left >= 253 else 12
+        self._brand_logo.setVisible(self._ui_mode == "standard")
+        self._brand_logo.move(gutter, 16)
+        self._brand_title.setText("Mote")
+        self._brand_title.setFixedSize(68, 32)
+        self._brand_title.setStyleSheet("font-size:20px; font-weight:600;")
+        self._brand_title.show()
+        self._brand_title.move(gutter + (32 if self._ui_mode == "standard" else 0), 12)
+        self._undo_btn.setVisible(self._can_undo and left >= 245)
+        self._agents_btn.hide()
+        self._settings_btn.show()
+        self._tools.setFixedWidth(32 * sum(not b.isHidden() for b in self._tools.buttons))
+        self._tools.move(left - self._tools.width() - gutter + 4, 12)
+
+        for group in (self._new_group, self._agenda_group, self._seg_wrap, self._search_group):
+            group.show()
+        self._agenda_btn.setChecked(self.task_page._view_mode == "agenda")
+        self._calendar_zoom.move(right - 44, 12)
+        self._search_group.move(right - 80, 12)
+        seg = self._seg_wrap
+        calendar = self.task_page.calendar
+        compact = right - left < (616 if self._lang == "en" else 568)
+        calendar.set_toolbar_host(None if compact else self._header)
+        if compact:
+            self._new_group.move(left + 12, 12)
+            self._agenda_group.move(left + 48, 12)
+            seg.set_section_width(min(56, (right - left - 184) // 4))
+            seg.move((width - seg.width()) // 2, 12)
+        else:
+            self._new_group.move(right - 152, 12)
+            self._agenda_group.move(right - 116, 12)
+            seg.set_section_width(
+                min(56, max(36, (right - left - 438 - (44 if self._lang == "en" else 0)) // 4))
+            )
+            seg.move(right - 168 - seg.width(), 12)
+            available = seg.x() - left - 16 - calendar.date_controls.width() - 20
+            title_width = min(calendar.title.sizeHint().width(), available)
+            calendar.title.setGeometry(left + 16, 5, title_width, 46)
+            calendar.date_controls.move(left + 24 + title_width, 12)
+        mode = self.task_page._view_mode
+        index = self._calendar_modes.index(mode) if mode in self._calendar_modes else -1
+        if seg._active != index:
+            seg.set_index(index)
+        self._chat_caption.move(right + gutter, 12)
+        self._chat_zoom.move(width - gutter - 28, 12)
+        self.chat_page.toolbar.show()
+        self.chat_page.align_toolbar()
 
     def _apply_initial_screen_geometry(self) -> None:
-        """Open spaciously sized for 1K (1080p) and 2K (1440p) screens without overflowing."""
         screen = QGuiApplication.primaryScreen()
-        if screen is None:
-            self.resize(1520, 920)
-            self.task_page.apply_screen_scale(1520, 920)
+        if not screen:
+            self.resize(1280, 810)
             return
-        avail = screen.availableGeometry()
-        if avail.width() >= 2100 or avail.height() >= 1200:
-            # 2K / 4K spacious desktop
-            w = min(1820, max(1560, int(avail.width() * 0.78)))
-            h = min(1060, max(920, int(avail.height() * 0.84)))
-        else:
-            # 1K (1920x1080 at 100% or 125% scaling)
-            w = min(1580, max(1180, avail.width() - 36))
-            h = min(940, max(720, avail.height() - 40))
+        area = screen.availableGeometry()
+        w = min(1380, max(self.minimumWidth(), area.width() - 80))
+        h = min(880, max(self.minimumHeight(), area.height() - 64))
         self.resize(w, h)
-        self.move(
-            avail.x() + max(0, (avail.width() - w) // 2),
-            avail.y() + max(0, (avail.height() - h) // 2),
-        )
+        self.move(area.x() + max(0, (area.width() - w) // 2), area.y() + max(0, (area.height() - h) // 2))
         self.task_page.apply_screen_scale(w, h)
+        self._layout_toolbar()
 
-    def resizeEvent(self, event) -> None:  # noqa: N802
+    def resizeEvent(self, event):
         super().resizeEvent(event)
         if hasattr(self, "task_page"):
             self.task_page.apply_screen_scale(self.width(), self.height())
+            self._layout_toolbar()
 
     def _wire_signals(self) -> None:
         # Page 1: 2D Calendar + Timetable signals
@@ -362,18 +543,48 @@ class MoteMainWindow(QMainWindow):
         self.task_page.task_edit_requested.connect(self._on_task_edit)
         self.task_page.task_delete_requested.connect(self._on_task_delete)
         self.task_page.task_focus_requested.connect(self._on_task_focus)
-        self.task_page.open_onboarding_requested.connect(self.open_onboarding)
+        self.task_page.open_onboarding_requested.connect(lambda: self.open_onboarding(quick=True))
+        self.task_page.next_steps_requested.connect(self._open_next_steps)
         self.task_page.open_settings_requested.connect(self.open_settings)
         self.task_page.open_agents_requested.connect(self.open_agent_hub)
         self.task_page.avatar_quick_selected.connect(self._on_quick_avatar_select)
         self.task_page.timetable_orientation_toggled.connect(self._on_timetable_orientation_changed)
         self.task_page.filter_changed.connect(self._on_filter_changed)
 
-        # Page 2: AI Chat signals
+        # The same pet, deadlines and focus timer drive all three layouts.
+        overview = self.overview
+        overview.open_task.connect(self._open_chat_task)
+        overview.new_task.connect(lambda: self._add_task(False))
+        overview.connect_agent.connect(self.open_agent_hub)
+        overview.select_avatar.connect(self._on_quick_avatar_select)
+        overview.pat.connect(self._pat_overview)
+        overview.focus_overview.connect(self._open_focus_overview)
+        self.task_page.tasks_changed.connect(lambda: overview.set_tasks(self.task_page._tasks))
+        self.task_page.calendar.day_changed.connect(lambda: overview.set_tasks(self.task_page._tasks))
+
         self.chat_page.send_text.connect(self._on_chat_send)
+        self.chat_page.send_voice.connect(lambda text: self._send_chat_message(text, "voice"))
+        self.chat_page.cancel_voice.connect(self._cancel_voice)
+        self.chat_page.input_bar.voice_file.connect(self._open_voice_file)
+        self.chat_page.plan_visibility_changed.connect(self._layout_toolbar)
+        plan = self.chat_page.plan
+        plan.open_task.connect(self._open_chat_task)
+        plan.open_day.connect(self._open_chat_date)
+        plan.add_requested.connect(self._add_chat_task)
+        self.task_page.tasks_changed.connect(
+            lambda: plan.set_tasks(self.task_page._tasks, self.task_page._week_start == "monday")
+        )
+        self.task_page.calendar.day_changed.connect(plan.update_today)
+        timer = self.task_page.focus_card()
+        overview.toggle_focus.connect(timer._toggle_btn.click)
+        overview.reset_focus.connect(timer._reset_btn.click)
+        timer.clock_changed.connect(overview.set_timer)
+        overview.set_timer(timer._clock.text(), timer._running, timer._timer_text())
+        plan.focus_toggled.connect(timer._toggle_btn.click)
+        timer.clock_changed.connect(plan.set_timer)
+        plan.set_timer(timer._clock.text(), timer._running, timer._timer_text())
         self.chat_page.retry_requested.connect(self._retry_chat)
         self.chat_page.voice_record_toggled.connect(self._on_voice_toggled)
-        self.chat_page.voice_sample_requested.connect(self._on_voice_sample)
         self.chat_page.image_attached.connect(self._on_chat_image)
         self.chat_page.quick_signal_clicked.connect(self._on_quick_signal)
         self.chat_page.proposal_apply_clicked.connect(self._on_proposal_apply)
@@ -414,6 +625,9 @@ class MoteMainWindow(QMainWindow):
                 self._busy_requests -= 1
                 if not self._busy_requests:
                     self._set_busy(False)
+                    if self._voice_turns:
+                        # Release the chat slot only after its success/error handler runs.
+                        QTimer.singleShot(0, self, self._send_next_voice_turn)
 
         def _ok(result: Any) -> None:
             _release_busy()
@@ -425,6 +639,8 @@ class MoteMainWindow(QMainWindow):
                 self._sync_pet(self._pet)
             if on_error:
                 on_error(msg)
+            elif self._onboarding_dlg and self._onboarding_dlg.isVisible():
+                self._onboarding_dlg.show_error(msg)
             elif self._agent_dlg and self._agent_dlg.isVisible():
                 self._agent_dlg.show_notice(msg)
             else:
@@ -438,35 +654,69 @@ class MoteMainWindow(QMainWindow):
     def _set_busy(self, busy: bool) -> None:
         self._undo_btn.setEnabled(self._can_undo and not busy)
         self._demo_btn.setEnabled(not busy)
+        self._create_btn.setEnabled(not busy)
         self._agents_btn.setEnabled(not busy)
         self._settings_btn.setEnabled(not busy)
         self.task_page.set_busy(busy)
         self.chat_page.set_busy(busy)
+        self.overview.set_busy(busy)
         if self._onboarding_dlg and self._onboarding_dlg.isVisible():
             self._onboarding_dlg.set_busy(busy)
         if self._agent_dlg and self._agent_dlg.isVisible():
             self._agent_dlg.set_busy(busy)
 
     # ------------------------------------------------------------------ Navigation & Toast
-    def switch_page(self, index: int) -> None:
-        self._stack.setCurrentIndexAnimated(index)
-        self._tab_tasks_btn.setChecked(index == 0)
-        self._tab_chat_btn.setChecked(index == 1)
+    def switch_page(self, index: int | None) -> None:
+        """Explicit zoom controls. Ordinary actions keep all three columns open."""
+        if self._zoom == index:
+            return
+        if index == 0:
+            self._finish_visible_voice()
+        self.task_page.search.dismiss(restore=False)
+        self.task_page.date_picker.dismiss(restore=False)
+        self.task_page.details.dismiss(restore=False)
+        self._zoom = index
+        split = index is None
+        if not split:
+            self.task_page.calendar.set_toolbar_host(None)
+        self.overview.set_planner(self.task_page.sidebar if split else None)
+        self.overview.setVisible(split)
+        self.task_page.set_embedded(split)
+        self.chat_page.set_embedded(split)
+        self.chat_page.toolbar.setParent(self.chat_page if split else self._header)
+        self.task_page.setVisible(index != 1)
+        self.chat_page.setVisible(index != 0)
+        self._columns.activate()
+        self.task_page.apply_screen_scale(self.width(), self.height())
+        self._layout_toolbar()
         if index == 1:
-            self.chat_page.scroll_to_bottom()
+            self.chat_page.focus_composer()
 
-    def show_toast(self, message: str, tone: str = "brand", duration_ms: int = 4200) -> None:
-        bg = COLORS["coral_soft"] if tone == "danger" else COLORS["lemon_soft"]
-        self._toast_frame.setStyleSheet(
-            f"QFrame {{ background: {bg}; border-bottom: 1.5px solid {COLORS['line']}; }}"
-            "QLabel { border: none; background: transparent; }"
+    def _show_area(self, index):
+        if self._zoom is not None and self._zoom != index:
+            self.switch_page(index)
+
+    def _position_toast(self):
+        toast = self._toast_frame
+        label = self._toast_label
+        available = min(520, self.width() - 120)
+        length = label.fontMetrics().horizontalAdvance(label.text())
+        width = min(available, max(170, length + 87))
+        height = max(42, label.heightForWidth(width - 82) + 22)
+        toast.setGeometry((self.width() - width) // 2, BAR + 4, width, min(height, self.height() // 2))
+
+    def show_toast(self, message: str, tone: str = "brand", duration_ms: int = 4200):
+        error = tone == "danger"
+        self._toast_badge.setPixmap(
+            icon_pixmap("info" if error else "check", COLORS["danger" if error else "ink"], 18)
         )
-        badge_txt = "!" if tone == "danger" else (
-            "Mote" if self._ui_mode == "standard" else (self._persona_en if self._lang == "en" else self._persona_zh)
-        )
-        set_badge(self._toast_badge, badge_txt, "danger" if tone == "danger" else "brand")
         self._toast_label.setText(message)
-        self._toast_frame.setVisible(True)
+        self._toast_label.setToolTip(message)
+        self._toast_frame.hide()
+        self._position_toast()
+        self._toast_frame.set_sample(self._central.grab(self._toast_frame.geometry()))
+        self._toast_frame.show()
+        self._toast_frame.raise_()
         self._toast_timer.start(duration_ms)
 
     def _hide_toast(self) -> None:
@@ -476,6 +726,7 @@ class MoteMainWindow(QMainWindow):
         self._lang = "en" if self._lang == "zh" else "zh"
         self.task_page.set_language(self._lang)
         self.chat_page.set_language(self._lang)
+        self.overview.set_language(self._lang)
         if self._onboarding_dlg:
             self._onboarding_dlg.set_language(self._lang)
         if self._agent_dlg:
@@ -490,39 +741,53 @@ class MoteMainWindow(QMainWindow):
 
     def _apply_ui_mode(self, mode: str | None = None) -> None:
         um = normalize_ui_mode(mode if mode is not None else self._ui_mode)
-        std = um == "standard"
         self._ui_mode = um
         set_active_ui_mode(um)
-        self._settings_btn.setIcon(make_icon("settings" if std else "sparkle", COLORS["peach"], 14))
-        self._brand_logo.setVisible(std)
-        aid, _ = active_avatar()
-        self._mini_pet.setVisible((not std) and aid != "none")
-        self.chat_page.pet.setVisible(std or aid != "none")
-        self.chat_page.hero_pet.setVisible(std or aid != "none")
+        self._settings_btn.setIcon(make_icon("settings", COLORS["ink"], 18))
         self.task_page.set_ui_mode(um)
         self.chat_page.set_ui_mode(um)
+        self.overview.set_pet(self._pet,self._preferences.get("unlocked_avatars"))
         self._apply_nav_texts()
 
     def _apply_nav_texts(self) -> None:
         lang = self._lang
-        self.setWindowTitle(_tr(self._mkey("title"), lang))
-        self._brand_sub.setText(_tr(self._mkey("subtitle"), lang))
-        open_cnt = sum(1 for t in self._tasks if t.get("status") in ("todo", "in_progress"))
-        pending_cnt = sum(
-            1
+        self._chat_caption.setText(pick(lang, "AI 对话", "AI Chat"))
+        self._tab_chat_btn.setText(pick(lang, "AI 对话", "AI Chat"))
+        self._tab_tasks_btn.setText(pick(lang, "日历", "Calendar"))
+        pending = sum(
+            isinstance(m.get("proposal"), dict) and m["proposal"].get("status") == "pending"
             for m in self._messages
-            if isinstance(m.get("proposal"), dict) and m["proposal"].get("status") == "pending"
         )
-        t_lbl = _tr("tab_tasks", lang)
-        c_lbl = _tr("tab_chat", lang)
-        self._tab_tasks_btn.setText(f"{t_lbl} ({open_cnt})" if open_cnt else t_lbl)
-        self._tab_chat_btn.setText(f"{c_lbl} · {pending_cnt}" if pending_cnt else c_lbl)
-        self._settings_btn.setText(_tr("settings", lang))
-        self._undo_btn.setText(_tr("undo", lang))
-        self._demo_btn.setText(_tr("demo", lang))
+        for b, zh, en in (
+            (self._calendar_zoom, "展开日历  Ctrl+1", "Expand calendar  Ctrl+1"),
+            (self._chat_zoom, "展开对话  Ctrl+2", "Expand conversation  Ctrl+2"),
+            (self._restore_columns, "恢复三栏  Ctrl+0", "Restore three columns  Ctrl+0"),
+            (self._tab_tasks_btn, "日历与侧栏  Ctrl+1", "Calendar and sidebar  Ctrl+1"),
+            (self._tab_chat_btn, "对话  Ctrl+2", "Chat  Ctrl+2"),
+            (self._create_btn, "新建任务  Ctrl+N", "New task  Ctrl+N"),
+            (self._agenda_btn, "时间表  Alt+5", "Agenda  Alt+5"),
+            (self._settings_btn, "设置  Ctrl+,", "Settings  Ctrl+,"),
+            (self._undo_btn, "撤销排期  Ctrl+Z", "Undo schedule  Ctrl+Z"),
+            (self._demo_btn, "更多操作", "More actions"),
+            (self._inspector_btn, "专注、伙伴与近期截止", "Focus, companion and deadlines"),
+            (self._search_btn, "搜索任务  Ctrl+F", "Search tasks  Ctrl+F"),
+            (self._toast_close, "关闭", "Close"),
+        ):
+            text = pick(lang, zh, en)
+            if b is self._tab_chat_btn and pending:
+                text += pick(lang, f"  ·  {pending} 个待确认方案", f"  ·  {pending} pending")
+            b.setToolTip(text)
+            b.setAccessibleName(text)
+        self._tab_chat_btn.setIcon(make_icon("chat", COLORS["brand"] if pending else COLORS["ink"], 18))
+        for i, (b, zh, en) in enumerate(
+            zip(self._seg_wrap.buttons, ("日", "周", "月", "年"), ("Day", "Week", "Month", "Year"))
+        ):
+            b.setText(pick(lang, zh, en))
+            b.setToolTip(f"{b.text()}  Alt+{i + 1}")
+        self._layout_toolbar()
         self._act_demo_week.setText(_tr("demo_week", lang))
         self._act_demo_fresh.setText(_tr("demo_fresh", lang))
-        self._lang_btn.setText(_tr("lang_btn", lang))
+        self._lang_btn.setText(pick(lang, "English", "简体中文"))
         self._update_agent_badge()
 
     def _active_agent(self) -> dict[str, Any] | None:
@@ -531,15 +796,16 @@ class MoteMainWindow(QMainWindow):
     def _update_agent_badge(self) -> None:
         active = self._active_agent()
         base = _tr("agents", self._lang)
-        self._agents_btn.setText(f"{base} · {active['name']}" if active else base)
+        self._agents_btn.setToolTip(f"{base} · {active['name']}" if active else base)
+        self._agents_btn.setAccessibleName(self._agents_btn.toolTip())
         if self._ui_mode == "standard":
             if active:
                 matched, _, _ = detect_agent_persona(active)
                 self._agents_btn.setIcon(vendor_icon(matched or "ai_mote", 15, framed=False))
             else:
-                self._agents_btn.setIcon(make_icon("nodes", "#4B5563", 14))
+                self._agents_btn.setIcon(make_icon("nodes",COLORS["ink"],18))
         else:
-            self._agents_btn.setIcon(make_icon("shield", COLORS["brand"], 14))
+            self._agents_btn.setIcon(make_icon("nodes",COLORS["ink"],18))
         self.chat_page.set_active_agent(active)
         self.task_page.set_active_agent(active)
 
@@ -550,8 +816,11 @@ class MoteMainWindow(QMainWindow):
     def _sync_persona_from_agent(self, *, auto_switch_avatar: bool = False) -> None:
         active = self._active_agent()
         prefs = self._preferences
-        unlocked = list(dict.fromkeys(aid for ag in self._agents if is_connected(ag)
-                                      if (aid := detect_agent_persona(ag)[0])))
+        unlocked = list(
+            dict.fromkeys(
+                aid for ag in self._agents if is_connected(ag) if (aid := detect_agent_persona(ag)[0])
+            )
+        )
         pins = [aid for aid in (prefs.get("pinned_avatars") or []) if aid in unlocked]
         matched, zh, en = detect_agent_persona(active)
         if matched and auto_switch_avatar and matched not in pins:
@@ -569,20 +838,22 @@ class MoteMainWindow(QMainWindow):
                 before_pm = card.grab()
         set_active_avatar(avatar, prefs.get("custom_avatar_path"), style=prefs.get("avatar_style"))
         std = self._ui_mode == "standard"
-        self._brand_logo.setVisible(std)
-        self._mini_pet.setVisible((not std) and avatar != "none")
-        self.chat_page.pet.setVisible(std or avatar != "none")
-        self.chat_page.hero_pet.setVisible(std or avatar != "none")
         self._persona_zh, self._persona_en = zh, en
         self.task_page.set_active_agent(active, refresh=False)
         self.task_page.set_persona_name(zh, en)
         self.chat_page.set_persona_name(zh, en)
         self.task_page.set_preferences(prefs)
+        self.overview.set_pet(self._pet, unlocked)
         if auto_switch_avatar and active:
             if self._pet and not std:
                 mood = self._pet.get("mood") or "calm"
-                self._sync_pet({**self._pet, "whisper": persona_whisper_text(avatar, mood, "zh"),
-                                "whisper_en": persona_whisper_text(avatar, mood, "en")})
+                self._sync_pet(
+                    {
+                        **self._pet,
+                        "whisper": persona_whisper_text(avatar, mood, "zh"),
+                        "whisper_en": persona_whisper_text(avatar, mood, "en"),
+                    }
+                )
             if avatar != prev_avatar:
                 self.task_page.trigger_avatar_switch_anim(before_pm)
             if not std:
@@ -627,6 +898,9 @@ class MoteMainWindow(QMainWindow):
         self._undo_btn.setEnabled(self._can_undo and not self._busy_requests)
         self.task_page.set_energy_mode(str(self._preferences.get("energy_mode") or "normal"))
         self.task_page.set_tasks(self._tasks)
+        if not getattr(self,"_positioned",False):
+            self._positioned = True
+            QTimer.singleShot(0,self.task_page.calendar,self.task_page.calendar.scroll_to_start)
         self._sync_pet(self._pet)
         self.chat_page.set_messages(self._messages + ([self._pending_chat] if self._pending_chat else []))
         if self._agent_dlg:
@@ -634,15 +908,6 @@ class MoteMainWindow(QMainWindow):
         self._apply_nav_texts()
         if not self._model_catalog and self._active_agent():
             self._run_api(self.api.discover_agents, self._on_agents_discovered, set_busy=False)
-
-        # Ultra-minimal 3-second preference picker on very first launch only
-        if (
-            not self._welcome_shown
-            and not self._preferences.get("onboarding_completed")
-            and os.environ.get("MOTE_SKIP_WELCOME") != "1"
-        ):
-            self._welcome_shown = True
-            QTimer.singleShot(180, self._open_quick_welcome)
 
     def _open_quick_welcome(self) -> None:
         dlg = QuickWelcomeDialog(lang=self._lang, parent=self)
@@ -674,13 +939,11 @@ class MoteMainWindow(QMainWindow):
         if not pet:
             return
         self._pet = pet
-        mood = str(pet.get("mood") or "calm")
-        self._mini_pet.set_mood(mood)
         self.task_page.set_pet(pet)
         self.chat_page.set_pet(pet)
+        self.overview.set_pet(pet, self._preferences.get("unlocked_avatars"))
 
     def load_bootstrap(self) -> None:
-        # Never auto-pop onboarding modal; start cleanly on the adorable empty 2D calendar.
         self._run_api(self.api.bootstrap, self._apply_bootstrap_payload)
 
     def _refresh_all_state(self) -> None:
@@ -696,13 +959,14 @@ class MoteMainWindow(QMainWindow):
             self._failed_chat.clear()
             self.chat_page.set_replying(False)
             self._apply_bootstrap_payload(data)
-            self.switch_page(0)
+            self._show_area(1)
             self.show_toast(_tr("toast_demo_reset", self._lang))
 
         self._run_api(lambda: self.api.reset_demo(mode), _done)
 
     # ------------------------------------------------------------------ Settings
     def open_settings(self) -> None:
+        self._finish_visible_voice()
         dlg = SettingsDialog(preferences=self._preferences, lang=self._lang, parent=self)
         dlg.settings_saved.connect(self._on_settings_saved)
         dlg.exec()
@@ -798,6 +1062,9 @@ class MoteMainWindow(QMainWindow):
         self._run_api(self.api.auto_schedule, done, on_error=failed, thinking_pet=True)
 
     def _on_task_quick_batch(self, payload: dict[str, Any]) -> None:
+        if payload.get("_review"):
+            self.open_onboarding(quick=True, prefill=payload)
+            return
         language = self._lang
         text = payload.get("text") or ""
         image = payload.get("image_bytes")
@@ -814,7 +1081,7 @@ class MoteMainWindow(QMainWindow):
         self._run_api(preview, self._show_batch_preview, thinking_pet=True)
 
     def _show_batch_preview(self, message: dict) -> None:
-        self.switch_page(1)
+        self._show_area(1)
         self._messages.append(message)
         self.chat_page.set_messages(self._messages)
         self._apply_nav_texts()
@@ -915,6 +1182,44 @@ class MoteMainWindow(QMainWindow):
     def _on_task_lock_toggle(self, task_id: str) -> None:
         self._run_api(lambda: self.api.toggle_lock(task_id), lambda _: self._refresh_all_state())
 
+    def _open_next_steps(self) -> None:
+        if self._busy_requests:
+            return
+        tasks = ranked_tasks(self._tasks)
+        if not tasks:
+            self.show_toast("暂无可拆解的待办。先快速录入一项任务，未来的固定日程会保留。"
+                            if self._lang == "zh" else "Capture a task first. Future locked appointments are excluded.")
+            return
+        can_time = self._ui_mode == "standard" and self._preferences.get("layout_preset") != "focus_wide"
+        dialog = NextStepsDialog(tasks, self._lang, self, can_time=can_time)
+
+        def save(task_id, patch, start):
+            def work():
+                result = self.api.update_task(task_id, patch, include_state=True)
+                return result, self.api.bootstrap()
+
+            def saved(payload):
+                result, state = payload
+                dialog.accept()
+                self._apply_bootstrap_payload(state)
+                task = result["task"]
+                self.task_page.reveal_task(task)
+                if start and task["status"] != "done":
+                    step = next_action(task, self._lang)
+                    if can_time and step:
+                        self.task_page.focus_card().start_for_task({
+                            **task, "title": step["title"], "estimated_minutes": step["minutes"], "_step": True})
+                    self._run_api(lambda: self.api.interact_pet("focus_start"), self._sync_pet, set_busy=False)
+                    self.show_toast(("开始专注 · " if self._lang == "zh" else "Starting · ") + step["title"])
+                else:
+                    self.show_toast("步骤已保存" if self._lang == "zh" else "Steps saved")
+
+            self._run_api(work, saved, on_error=dialog.show_error)
+
+        dialog.save_requested.connect(save)
+        dialog.exec()
+        dialog.deleteLater()
+
     def _on_task_focus(self, task_id: str, *, from_timer: bool = False) -> None:
         existing = next((t for t in self._tasks if t.get("id") == task_id), None)
         if self._ui_mode == "standard" and not from_timer and existing:
@@ -933,6 +1238,9 @@ class MoteMainWindow(QMainWindow):
         self._run_api(_run, _done)
 
     # ------------------------------------------------------------------ Companion Pet Actions
+    def _pat_overview(self):
+        self._run_api(lambda: self.api.interact_pet("pat"), self._sync_pet, set_busy=False)
+
     def _on_pet_patted(self) -> None:
         if self._ui_mode == "standard":
             return
@@ -966,6 +1274,14 @@ class MoteMainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ Quick Replan & Proposals
     def _on_quick_signal(self, signal: str, payload: dict[str, Any]) -> None:
+        if self._busy_requests:
+            return
+        if signal in ("running_late", "low_energy") and not any(
+            t.get("status") in ("todo", "in_progress") and not t.get("locked") for t in self._tasks
+        ):
+            self.show_toast("没有可移动的待办。已锁定和已完成的任务会保留。"
+                            if self._lang == "zh" else "No movable tasks. Locked and completed tasks stay in place.")
+            return
         extra = dict(payload or {})
         if "estimated_minutes" in extra and "minutes_delta" not in extra:
             extra["minutes_delta"] = int(extra.pop("estimated_minutes"))
@@ -978,9 +1294,8 @@ class MoteMainWindow(QMainWindow):
             self._mini_pet.set_expression("surprised", hold_seconds=3.6)
             self.task_page.set_pet_expression("surprised", hold_seconds=4.0)
 
-        self.switch_page(1)
-
         def _done(res: dict[str, Any]) -> None:
+            self._show_area(1)
             for key in ("user_message", "assistant_message"):
                 if res.get(key):
                     self._messages.append(res[key])
@@ -988,7 +1303,12 @@ class MoteMainWindow(QMainWindow):
             if res.get("pet"):
                 self._sync_pet(res["pet"])
             self._apply_nav_texts()
-            self.show_toast(_tr("toast_replan_ready", self._lang))
+            changes = len((res.get("proposal") or {}).get("diffs", []))
+            if changes:
+                self.show_toast(f"预览中有 {changes} 处变化，应用前日历保持不变。" if self._lang == "zh"
+                                else f"Review {changes} changes. Your calendar is unchanged until you apply.")
+            else:
+                self.show_toast("没有需要调整的时段。" if self._lang == "zh" else "No time slots need to change.")
 
         self._run_api(
             lambda: self.api.quick_replan(signal, extra=cleaned, language=self._lang),
@@ -1053,7 +1373,19 @@ class MoteMainWindow(QMainWindow):
                 self._sync_pet(res["pet"])
             self._mini_pet.trigger_bounce()
             self.show_toast(_tr("toast_applied", self._lang))
-            self._refresh_all_state()
+            changed = [d.get("task_id") for d in (updated_prop or {}).get("diffs", [])]
+            by_id = {t["id"]: t for t in self._tasks}
+            target = next((tid for tid in changed if tid in by_id), None)
+            if target:
+                self._show_area(0)
+                self.task_page.reveal_task(by_id[target])
+
+            def refreshed(data):
+                self._apply_bootstrap_payload(data)
+                if target and self._zoom != 1:
+                    self.task_page.reveal_task(by_id[target])
+
+            self._run_api(self.api.bootstrap, refreshed)
 
         self._run_api(lambda: self.api.apply_proposal(proposal_id), _done, on_error=self._on_proposal_error)
 
@@ -1094,11 +1426,19 @@ class MoteMainWindow(QMainWindow):
         self._run_api(self.api.undo_schedule, _done)
 
     # ------------------------------------------------------------------ Page 2: Multimodal AI Chat
+    def _add_chat_task(self, day):
+        self._finish_visible_voice()
+        self.task_page._create_interval(day, -1, 45)
+
+    def _open_chat_date(self, day):
+        self._calendar_mode("day")
+        self.task_page.select_date(day)
+
     def _open_chat_task(self, task_id: str) -> None:
         task = next((t for t in self._tasks if t["id"] == task_id), None)
-        if task and task.get("scheduled_start"):
-            self.task_page.select_date(datetime.fromisoformat(task["scheduled_start"]).astimezone().date())
-        self.switch_page(0)
+        self._show_area(0)
+        if task:
+            self.task_page.reveal_task(task)
 
     def _on_chat_send(self, text: str) -> None:
         self._send_chat_message(text, "text")
@@ -1162,6 +1502,8 @@ class MoteMainWindow(QMainWindow):
             self.chat_page.set_replying(False)
             detail = message.partition(": ")[2] if message.startswith("HTTP ") else message
             failure = dict(pending, reply_status="failed", reply_error=detail[:300], _attachment=attachment)
+            if self._voice_chat and mode == "voice":
+                self._cancel_voice()
             self._failed_chat[mid] = failure
             self._messages.append(failure)
             self.chat_page.set_messages(self._messages)
@@ -1192,64 +1534,176 @@ class MoteMainWindow(QMainWindow):
         if box.clickedButton() is open_btn:
             open_microphone_settings()
 
+    def _toggle_voice(self):
+        if self._zoom == 0:
+            self.switch_page(None)
+        self.chat_page.input_bar._on_mic()
+
+    def _set_voice_stage(self, stage, msg=""):
+        self._abort_voice.setEnabled(stage not in ("idle", "review"))
+        self.chat_page.input_bar.set_stage(stage, msg)
+
+    def _restore_voice(self):
+        self._set_voice_stage("review" if self.chat_page.input_bar._has_dictation else "idle")
+
+    def _cancel_voice(self):
+        self._voice_chat = False
+        self._voice_request = None
+        self._voice_cancelled = True
+        if self._voice_worker is not None:
+            self._voice_worker.stop_listening()
+        self._restore_voice()
+        # A turn waiting for the preceding reply must never go out after Stop.
+        if self._voice_turns:
+            draft = "\n".join(self._voice_turns)
+            self._voice_turns.clear()
+            self.chat_page.input_bar.accept_transcript(draft)
+
+    def _finish_visible_voice(self):
+        stage = self.chat_page.input_bar._voice_stage
+        if self._voice_chat or stage in ("preparing", "downloading"):
+            self._cancel_voice()
+        elif stage == "recording":
+            self._on_voice_toggled(False)
+
     def _on_voice_toggled(self, recording: bool) -> None:
         worker = self._voice_worker
         if not recording:
-            if worker and worker.isRunning():
-                if worker.stage == "downloading":
-                    worker.stop_listening()
-                    self.chat_page.set_recording(False, "")
-                elif worker.stage in ("init", "recording"):
-                    worker.stop_and_transcribe()
-                    self.chat_page.set_recording(True, "Transcribing…" if self._lang == "en" else "正在识别…")
-                else:
-                    self.chat_page.set_recording(True, "Transcribing…" if self._lang == "en" else "正在识别…")
-                return
-            self.chat_page.set_recording(False, "")
+            if (
+                worker
+                and worker.stage == "recording"
+                and self.chat_page.input_bar._voice_stage != "transcribing"
+            ):
+                self._set_voice_stage("transcribing", pick(self._lang, "正在转写…", "Transcribing…"))
+                worker.stop_and_transcribe()
+            else:
+                self._cancel_voice()
+            return
+        if self._voice_request is not None or self.chat_page.input_bar._busy:
+            return
+        if worker is not None:
+            self.show_toast(
+                pick(
+                    self._lang,
+                    "正在结束上次录音，请稍后重试。",
+                    "Finishing the previous recording. Try again shortly.",
+                )
+            )
             return
 
-        if worker and worker.isRunning():
-            return
+        bar = self.chat_page.input_bar
+        continuous = not bar.text().strip() and bar.attachment() is None
+        request = self._voice_request = object()
+        self._set_voice_stage("preparing", pick(self._lang, "正在连接麦克风…", "Opening microphone…"))
 
         def _start() -> None:
-            w = VoiceDictationWorker(lang=self._lang, parent=self)
-            self._voice_worker = w
-
-            def _on_status(msg: str) -> None:
-                if self._voice_worker is w:
-                    self.chat_page.set_recording(True, msg)
-
-            def _on_text(transcript: str, _elapsed: float) -> None:
-                if self._voice_worker is not w:
-                    return
-                self.chat_page.set_recording(False, "")
-                cur = self.chat_page.input_bar.text().strip()
-                self.chat_page.input_bar.prefill_text(f"{cur} {transcript}" if cur else transcript)
-
-            def _on_failed(reason: str) -> None:
-                if self._voice_worker is not w:
-                    return
-                self.chat_page.set_recording(False, "")
-                self.show_toast(reason, tone="danger")
-
-            w.status_changed.connect(_on_status)
-            w.transcribed.connect(_on_text)
-            w.failed.connect(_on_failed)
-            w.finished.connect(lambda wk=w: setattr(self, "_voice_worker", None) if self._voice_worker is wk else None)
-            w.finished.connect(w.deleteLater)
-            w.start()
+            if self._voice_request is not request:
+                return
+            self._voice_request = None
+            if continuous and (
+                bar.text().strip()
+                or bar.attachment() is not None
+                or not self.isActiveWindow()
+                or not self.chat_page.isVisible()
+            ):
+                self._restore_voice()
+                return
+            self._voice_chat = continuous
+            self._start_voice_worker(
+                VoiceDictationWorker(lang=self._lang, parent=self, continuous=continuous)
+            )
 
         def _denied(reason: str) -> None:
-            self.chat_page.set_recording(False, "")
+            if self._voice_request is not request:
+                return
+            self._voice_request = None
+            self._restore_voice()
             self._show_mic_denied(reason)
 
         request_microphone_permission(_start, _denied)
 
-    def _on_voice_sample(self) -> None:
-        self._submit_voice_transcript(SAMPLE_VOICE_TRANSCRIPTS[self._lang], 4.5)
+    def _open_voice_file(self, path):
+        if not path or self._voice_worker or self._voice_request or self._busy_requests:
+            return
+        self._show_area(1)
+        self._set_voice_stage("transcribing", pick(self._lang, "正在读取录音…", "Reading recording…"))
+        self._start_voice_worker(VoiceDictationWorker(lang=self._lang, parent=self, audio_path=path))
 
-    def _submit_voice_transcript(self, transcript: str, duration_sec: float) -> None:
-        self._send_chat_message(transcript, "voice")
+    def _start_voice_worker(self, worker):
+        self._voice_cancelled = False
+        self._voice_worker = worker
+        worker.status_changed.connect(self._voice_status)
+        if hasattr(worker, "level_changed"):
+            worker.level_changed.connect(self._voice_level)
+        worker.transcribed.connect(self._voice_text)
+        worker.failed.connect(self._voice_failed)
+        worker.finished.connect(self._voice_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _voice_status(self, status):
+        worker = self.sender()
+        if worker is not self._voice_worker or self._voice_cancelled:
+            return
+        stage = {"init": "preparing", "loading": "preparing" if self._voice_chat else "transcribing"}.get(
+            worker.stage, worker.stage
+        )
+        if self.chat_page.input_bar._voice_stage == "transcribing" and stage not in (
+            "transcribing",
+            "downloading",
+        ):
+            return
+        self._set_voice_stage(stage, status)
+
+    def _voice_level(self, level):
+        if self.sender() is self._voice_worker and self.chat_page.input_bar._voice_stage in (
+            "recording",
+            "conversation",
+        ):
+            self.chat_page.set_level(level)
+
+    def _voice_text(self, transcript, elapsed):
+        if self.sender() is not self._voice_worker or self._voice_cancelled:
+            return
+        if not self._voice_chat:
+            self._abort_voice.setEnabled(False)
+            self.chat_page.input_bar.accept_transcript(transcript)
+            return
+        if transcript.strip():
+            self._voice_turns.append(transcript.strip())
+            self._send_next_voice_turn()
+
+    def _send_next_voice_turn(self):
+        """Serialize turns through the same chat endpoint as messages typed by hand."""
+        if not self._voice_chat or not self._voice_turns:
+            return
+        bar = self.chat_page.input_bar
+        if (
+            not self.chat_page.isVisible()
+            or self.isMinimized()
+            or not self.isActiveWindow()
+            or QApplication.activeModalWidget() is not None
+            or bar.text().strip()
+            or bar.attachment() is not None
+        ):
+            self._cancel_voice()
+            return
+        if not self._pending_chat and not self._busy_requests:
+            self._send_chat_message(self._voice_turns.popleft(), "voice")
+        bar.set_waiting_turns(len(self._voice_turns))
+
+    def _voice_failed(self, reason):
+        if self.sender() is self._voice_worker and not self._voice_cancelled:
+            self._cancel_voice()
+            self.show_toast(reason, tone="danger")
+
+    def _voice_finished(self):
+        if self.sender() is self._voice_worker:
+            self._voice_worker = None
+            if self._voice_chat:
+                self._cancel_voice()
+            elif self.chat_page.input_bar._recording:
+                self._restore_voice()
 
     def _on_chat_image(self, filename: str, raw_bytes: bytes, hint: str) -> None:
         self._send_chat_message(hint, "image", (filename, raw_bytes))
@@ -1280,41 +1734,54 @@ class MoteMainWindow(QMainWindow):
         self._run_api(self.api.clear_chat, _done)
 
     # ------------------------------------------------------------------ 1-3 Min Onboarding Dialog
-    def open_onboarding(self, rhythm=None) -> None:
-        dlg = OnboardingDialog(lang=self._lang, parent=self, rhythm=rhythm)
+    def open_onboarding(self, rhythm=None, *, quick=False, prefill=None) -> None:
+        self._finish_visible_voice()
+        if self._busy_requests or self._onboarding_dlg:
+            return
+        dlg = OnboardingDialog(lang=self._lang, parent=self, rhythm=rhythm, quick=quick)
         self._onboarding_dlg = dlg
         dlg.intake_text_requested.connect(self._on_onboard_text)
         dlg.intake_voice_requested.connect(self._on_onboard_voice)
         dlg.intake_image_requested.connect(self._on_onboard_image)
         dlg.onboarding_finished.connect(self._on_onboarding_finished)
+        if prefill:
+            dlg.batch_start = prefill.get("default_start")
+            if prefill.get("image_bytes"):
+                dlg._select_mode("photo")
+                dlg._set_image(prefill["image_filename"], prefill["image_bytes"])
+                dlg._hint_edit.setText(prefill.get("text") or "")
+            else:
+                dlg._text_edit.setPlainText(prefill.get("text") or "")
+            QTimer.singleShot(0, dlg, dlg._on_primary)
         dlg.exec()
         self._onboarding_dlg = None
+        dlg.deleteLater()
+
+    def _review_callback(self):
+        dialog = self._onboarding_dlg
+
+        def ready(result):
+            if dialog is not None and self._onboarding_dlg is dialog:
+                dialog.review_extraction(result)
+
+        return ready
 
     def _on_onboard_text(self, text: str) -> None:
         self._run_api(
             lambda: self.api.intake_text(text, language=self._lang, auto_propose=False),
-            lambda res: self._onboarding_dlg.set_extracted_drafts(res.get("extracted_tasks") or [])
-            if self._onboarding_dlg
-            else None,
+            self._review_callback(),
         )
 
     def _on_onboard_voice(self, transcript: str) -> None:
         self._run_api(
             lambda: self.api.intake_voice(transcript, duration_sec=6.0, language=self._lang, auto_propose=False),
-            lambda res: self._onboarding_dlg.set_extracted_drafts(res.get("extracted_tasks") or [])
-            if self._onboarding_dlg
-            else None,
+            self._review_callback(),
         )
 
     def _on_onboard_image(self, filename: str, raw_bytes: bytes, hint: str) -> None:
         self._run_api(
             lambda: self.api.intake_image(filename, raw_bytes, hint=hint, language=self._lang, auto_propose=False),
-            lambda res: self._onboarding_dlg.set_extracted_drafts(
-                res.get("extracted_tasks") or [],
-                extracted_note=str(res.get("extracted_text") or ""),
-            )
-            if self._onboarding_dlg
-            else None,
+            self._review_callback(),
         )
 
     def _on_onboarding_finished(self, payload: dict[str, Any]) -> None:
@@ -1322,16 +1789,21 @@ class MoteMainWindow(QMainWindow):
         drafts = payload["confirmed_drafts"]
         rhythm = {key: payload[key] for key in ("daily_focus_minutes", "preferred_window",
                                                 "max_block_minutes", "break_minutes", "elapsed_seconds")}
+        if dialog and dialog.quick:
+            rhythm = None  # Reuse current settings without changing the user's preferences.
+
         def ready(message):
             if self._onboarding_dlg is dialog and dialog:
                 dialog.accept()
             self._show_batch_preview(message)
 
-        self._run_api(lambda: self.api.preview_batch(drafts, onboarding=rhythm, source=payload["source"],
+        start = dialog.batch_start if dialog else None
+        self._run_api(lambda: self.api.preview_batch(drafts, start=start, onboarding=rhythm, source=payload["source"],
                                                      language=self._lang), ready, thinking_pet=True)
 
     # ------------------------------------------------------------------ Multi-Agent Hub
     def open_agent_hub(self) -> None:
+        self._finish_visible_voice()
         if self._block_during_reply():
             return
         dlg = AgentHubDialog(lang=self._lang, parent=self)
@@ -1379,6 +1851,8 @@ class MoteMainWindow(QMainWindow):
         clean = str(model_name or "").strip()
         if not clean:
             return
+        self._finish_visible_voice()
+
         def _done(updated: dict[str, Any]) -> None:
             self._on_agent_config_saved(updated)
             if self._agent_dlg:
@@ -1440,6 +1914,7 @@ class MoteMainWindow(QMainWindow):
         active = self._active_agent()
         if active and active.get("id") == agent_id:
             return
+        self._finish_visible_voice()
 
         def _done(res: dict[str, Any]) -> None:
             self._sync_agents(res.get("agents") or [], auto_switch_avatar=True)
@@ -1498,7 +1973,27 @@ class MoteMainWindow(QMainWindow):
         self._sync_persona_from_agent(auto_switch_avatar=auto_switch_avatar)
         self._update_agent_badge()
 
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if (
+            event.type() == event.Type.ActivationChange
+            and not self.isActiveWindow()
+            and getattr(self, "_voice_chat", False)
+        ):
+            self._cancel_voice()
+        if event.type() == event.Type.WindowStateChange and self.isMinimized() and hasattr(self, "chat_page"):
+            self._finish_visible_voice()
+
+    def hideEvent(self, event):
+        if self._voice_chat:
+            self._cancel_voice()
+        super().hideEvent(event)
+
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._voice_request = None
+        self._voice_cancelled = True
+        self._voice_chat = False
+        self._voice_turns.clear()
         workers = list(self._workers)
         if self._voice_worker is not None:
             try:
@@ -1508,7 +2003,7 @@ class MoteMainWindow(QMainWindow):
             workers.append(self._voice_worker)
             self._voice_worker = None
         for w in workers:
-            for sig_name in ("succeeded", "failed", "transcribed", "fallback_ready", "status_changed"):
+            for sig_name in ("succeeded", "failed", "transcribed", "fallback_ready", "status_changed", "level_changed"):
                 sig = getattr(w, sig_name, None)
                 if sig is not None:
                     try:

@@ -3,14 +3,14 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import QElapsedTimer, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QDateTime, QElapsedTimer, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
-    QDialog,
+    QDateTimeEdit,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 from .chat_widgets import RoundedImage, _image_to_png_bytes
 from .pet_widget import MotePetWidget
 from .task_widgets import IconChip, _category_label
+from .glass import GlassDialog
 from .theme import (
     COLORS,
     PRIORITY_STYLES,
@@ -38,13 +39,15 @@ from .theme import (
     clear_layout,
     ensure_styled,
     format_datetime,
-    format_minutes,
     icon_pixmap,
     make_badge,
     make_button,
     make_icon,
     make_label,
     normalize_lang,
+    parse_iso,
+    preset_deadline,
+    to_iso,
     set_badge,
     set_prop,
     style_pill,
@@ -54,9 +57,9 @@ _T: dict[str, tuple[str, str]] = {
     "window": ("快速上手", "Quick start"),
     "title": ("1–3 分钟，搭好你的 DDL 计划", "Build your DDL plan in 1–3 minutes"),
     "subtitle": ("倒出脑子里的事 → 定下节奏 → 确认启动。", "Dump what's on your mind → set your rhythm → review & launch."),
-    "step1": ("倒出任务", "Capture"),
+    "step1": ("录入任务", "Capture"),
     "step2": ("10 秒节奏", "Rhythm"),
-    "step3": ("确认启动", "Review"),
+    "step3": ("核对任务", "Review"),
     # capture
     "m_text": ("文字速记", "Brain dump"),
     "m_text_d": ("随手写下所有待办", "Type everything on your mind"),
@@ -64,8 +67,8 @@ _T: dict[str, tuple[str, str]] = {
     "m_voice_d": ("说一段话，Mote 来整理", "Talk it through; Mote sorts it"),
     "m_photo": ("拍照识别", "Snap a photo"),
     "m_photo_d": ("课表、作业单、白板", "Syllabus, worksheet, whiteboard"),
-    "text_ph": ("想到什么写什么，比如：周五前交统计实验报告，大概 90 分钟；每天 7 点练琴，那段不能动…",
-                "Write whatever comes to mind, e.g. Stats lab report due Friday, ~90 min; piano at 7pm daily, that slot is fixed…"),
+    "text_ph": ("粘贴课程通知，或每行写一项任务。例如\n周五前交课程报告 50 分钟\n周六 18:00 前准备小组展示 30 分钟",
+                "Paste a notice or type one task per line.\nCourse report due Friday 50 min\nGroup slides due Saturday 6pm 30 min"),
     "templates": ("一键模板", "Starter templates"),
     "tpl_finals": ("期末周", "Finals week"),
     "tpl_sprint": ("项目冲刺", "Project sprint"),
@@ -110,8 +113,8 @@ _T: dict[str, tuple[str, str]] = {
                   "{focus} of focus daily · best in the {window} · {block} blocks + {brk} breaks"),
     "next_review": ("下一步：确认任务", "Next: review tasks"),
     # review
-    "v_title": ("确认任务，然后启动", "Review your tasks, then launch"),
-    "v_sub": ("取消勾选不需要的，标题、优先级和时长都可以直接改。", "Untick anything you don't need; titles, priority and duration are editable."),
+    "v_title": ("核对任务和截止时间", "Check tasks and deadlines"),
+    "v_sub": ("取消勾选可跳过任务。预览后点「应用方案」才会写入日历。", "Uncheck tasks to skip them. Only Apply changes your calendar."),
     "selected": ("已选 {a}/{b}", "{a}/{b} selected"),
     "select_all": ("全选", "Select all"),
     "select_none": ("全不选", "Select none"),
@@ -400,6 +403,7 @@ class _DraftRow(QFrame):
         super().__init__(parent)
         self.setObjectName("Card")
         self._draft = dict(draft)
+        self._lang = lang
         lay = QHBoxLayout(self)
         lay.setContentsMargins(14, 10, 14, 10)
         lay.setSpacing(10)
@@ -418,6 +422,34 @@ class _DraftRow(QFrame):
             f"QLineEdit:focus {{ border: 1px solid {COLORS['brand']}; background: #FFFFFF; }}"
         )
         col.addWidget(self.title)
+        times = QHBoxLayout()
+        times.setSpacing(6)
+        self.has_due = QCheckBox()
+        self.due = QDateTimeEdit()
+        self.due.setCalendarPopup(True)
+        self.due.setDisplayFormat("yyyy-MM-dd HH:mm")
+        date = parse_iso(self._draft.get("deadline"))
+        self.has_due.setChecked(bool(date))
+        self.due.setDateTime(QDateTime((date or preset_deadline("tomorrow")).replace(tzinfo=None)))
+        self.confirm = QCheckBox()
+        # Date-only entries and colloquial parts of day use fallback clocks.
+        # Never silently accept those estimates as precise submission times.
+        self._needs_check = self._draft.get("_estimated_clock", bool(date and (date.hour, date.minute) in (
+            (23, 59), (22, 0), (9, 0))))
+        self.confirm.setChecked(bool(self._draft.get("_checked", False)))
+        self.has_due.toggled.connect(self._sync)
+        self.has_due.toggled.connect(self.toggled)
+        self.confirm.toggled.connect(self.toggled)
+        self.confirm.toggled.connect(self._sync)
+        self.title.textChanged.connect(lambda _: self.toggled.emit())
+        self.due.dateTimeChanged.connect(lambda _: self.confirm.setChecked(True))
+        times.addWidget(self.has_due)
+        times.addWidget(self.due)
+        times.addWidget(self.confirm)
+        times.addStretch(1)
+        col.addLayout(times)
+        self.notes = QLineEdit(str(self._draft.get("notes") or ""))
+        col.addWidget(self.notes)
         meta_host = QWidget(self)
         meta_host.setObjectName("Transparent")
         self._meta = FlowLayout(meta_host, 6, 6)
@@ -455,20 +487,32 @@ class _DraftRow(QFrame):
 
     def _sync(self) -> None:
         on = self.include.isChecked()
-        for w in (self.title, self.priority, self.minutes):
+        self.due.setEnabled(on and self.has_due.isChecked())
+        self.confirm.setVisible(self._needs_check and self.has_due.isChecked())
+        for w in (self.title, self.priority, self.minutes, self.has_due, self.confirm, self.notes):
             w.setEnabled(on)
         self.setStyleSheet("" if on else "QFrame#Card { background: #FAFCFB; }")
+        pending = self._needs_check and self.has_due.isChecked() and not self.confirm.isChecked()
+        self.conf.setText("核对时间" if self._lang == "zh" else "Check time")
+        self.conf.setVisible(on and pending)
+        style_pill(self.conf, "#A54804", COLORS["warning_soft"])
 
     def set_language(self, lang: str) -> None:
         self.minutes.setSuffix(" 分钟" if lang == "zh" else " min")
         clear_layout(self._meta)
         host = self._meta.parentWidget()
-        dl = self._draft.get("deadline")
+        self.has_due.setText("截止" if lang == "zh" else "Due")
+        self.due.setAccessibleName("截止时间" if lang == "zh" else "Deadline")
+        self.confirm.setText("已核对时间" if lang == "zh" else "Verified")
+        self.notes.setPlaceholderText("提交要求、当前进度（可选）" if lang == "zh" else "Requirements or progress (optional)")
+        self.notes.setAccessibleName(self.notes.placeholderText())
+        self.priority.setAccessibleName("优先级" if lang == "zh" else "Priority")
+        self.minutes.setAccessibleName("剩余用时" if lang == "zh" else "Time left")
+        self.title.setAccessibleName("任务名称" if lang == "zh" else "Task name")
         start = self._draft.get("fixed_start")
-        when = format_datetime(dl, lang) if dl else _t("no_deadline", lang)
         if start:
             when = ("固定开始 " if lang == "zh" else "Fixed start ") + format_datetime(start, lang)
-        self._meta.addWidget(IconChip("clock", when, "plain", host))
+            self._meta.addWidget(IconChip("clock", when, "plain", host))
         energy = self._draft.get("energy_required")
         if energy in ("low", "medium", "high"):
             labels = {"low": ("低精力", "Low energy"), "medium": ("中精力", "Medium energy"), "high": ("高精力", "High energy")}
@@ -477,24 +521,22 @@ class _DraftRow(QFrame):
                                           en if lang == "en" else zh, "plain", host))
         if self._draft.get("category"):
             self._meta.addWidget(IconChip("", _category_label(str(self._draft["category"]), lang), "plain", host))
-        try:
-            conf = float(self._draft.get("confidence") if self._draft.get("confidence") is not None else 1.0)
-        except (TypeError, ValueError):
-            conf = 1.0
-        pct = int(round(conf * 100)) if conf <= 1 else int(conf)
-        if pct >= 85:
-            fg, bg = COLORS["brand_pressed"], COLORS["brand_soft"]
-        elif pct >= 60:
-            fg, bg = "#B45F06", COLORS["warning_soft"]
-        else:
-            fg, bg = "#C23B33", COLORS["danger_soft"]
-        self.conf.setText(_t("conf", lang, n=pct))
-        style_pill(self.conf, fg, bg)
-        self.conf.setToolTip(_t("conf_tip", lang) if pct < 85 else "")
+
+
+    def is_ready(self):
+        return bool(self.title.text().strip()) and (
+            not self._needs_check or not self.has_due.isChecked() or self.confirm.isChecked())
 
     def result(self) -> dict:
         out = {k: v for k, v in self._draft.items() if not k.startswith("_")}
         out["title"] = self.title.text().strip() or out.get("title", "")
+        out["notes"] = self.notes.text().strip()
+        original = parse_iso(out.get("deadline"))
+        value = self.due.dateTime().toPython()
+        if not self.has_due.isChecked():
+            out["deadline"] = None
+        elif not original or original.replace(tzinfo=None, microsecond=0) != value.replace(microsecond=0):
+            out["deadline"] = to_iso(value)
         out["priority"] = self.priority.currentData() or "P2"
         out["estimated_minutes"] = int(self.minutes.value())
         return out
@@ -502,17 +544,20 @@ class _DraftRow(QFrame):
     def snapshot(self) -> dict:
         data = self.result()
         data["_include"] = self.include.isChecked()
+        data["_checked"] = self.confirm.isChecked()
         return data
 
 
-class OnboardingDialog(QDialog):
+class OnboardingDialog(GlassDialog):
     intake_text_requested = Signal(str)
     intake_voice_requested = Signal(str)
     intake_image_requested = Signal(str, bytes, str)
     onboarding_finished = Signal(dict)
 
-    def __init__(self, lang: str = "zh", parent: QWidget | None = None, *, rhythm=None):
+    def __init__(self, lang: str = "zh", parent: QWidget | None = None, *, rhythm=None, quick=False):
         super().__init__(parent)
+        self.quick = quick
+        self.batch_start = None
         self._initial_rhythm = rhythm or {}
         ensure_styled(self)
         self._lang = normalize_lang(lang)
@@ -528,8 +573,9 @@ class OnboardingDialog(QDialog):
         self._voice_worker = None
         self.setModal(True)
         self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
-        self.setMinimumSize(780, 600)
-        self.resize(860, 660)
+        area = self.screen().availableGeometry()
+        self.setMinimumSize(760, 460)
+        self.resize(min(878, area.width()-32), min(714, area.height()-40))
 
         self._elapsed = QElapsedTimer()
         self._elapsed.start()
@@ -568,14 +614,21 @@ class OnboardingDialog(QDialog):
         self._stack.addWidget(self._build_capture())
         self._stack.addWidget(self._build_rhythm())
         self._stack.addWidget(self._build_review())
-        root.addWidget(self._stack, 1)
+        if area.height() < 700:
+            body = QScrollArea(self)
+            body.setFrameShape(QFrame.Shape.NoFrame)
+            body.setWidgetResizable(True)
+            body.setWidget(self._stack)
+            root.addWidget(body, 1)
+        else:
+            root.addWidget(self._stack, 1)
 
         foot = QHBoxLayout()
         foot.setSpacing(8)
         self._back_btn = make_button("", "GhostButton", icon="chevron_left", icon_size=14)
-        self._back_btn.clicked.connect(lambda: self._go(self._step - 1))
+        self._back_btn.clicked.connect(lambda: self._go(0 if self.quick else self._step - 1))
         self._skip_btn = make_button("", "GhostButton")
-        self._skip_btn.clicked.connect(lambda: self._go(1))
+        self._skip_btn.clicked.connect(self.reject if quick else lambda: self._go(1))
         self._next_btn = make_button("", "PrimaryButton")
         self._next_btn.setIconSize(QSize(16, 16))
         self._next_btn.clicked.connect(self._on_primary)
@@ -796,7 +849,10 @@ class OnboardingDialog(QDialog):
         nl.setSpacing(8)
         nic = QLabel(self._note_card)
         nic.setPixmap(icon_pixmap("sparkle", COLORS["brand"], 16))
-        self._note_lbl = make_label("", "Body", wrap=True)
+        self._note_lbl = QPlainTextEdit()
+        self._note_lbl.setReadOnly(True)
+        self._note_lbl.setFixedHeight(56)
+        self._note_lbl.setStyleSheet("background: transparent; border: none; padding: 0;")
         nl.addWidget(nic, 0, Qt.AlignmentFlag.AlignTop)
         nl.addWidget(self._note_lbl, 1)
         self._note_card.hide()
@@ -816,22 +872,36 @@ class OnboardingDialog(QDialog):
         return page
 
     # ================================================================ public
+    def review_extraction(self, result):
+        drafts = result.get("extracted_tasks") or []
+        if "verify_deadlines" in result:
+            checks = set(result["verify_deadlines"])
+            drafts = [dict(draft, _estimated_clock=i in checks) for i, draft in enumerate(drafts)]
+        self.set_extracted_drafts(drafts, str(result.get("extracted_text") or ""))
+
     def set_extracted_drafts(self, drafts: list[dict], extracted_note: str = "") -> None:
         self._drafts = [dict(d, _include=True) for d in (drafts or [])]
-        self._note = extracted_note or ""
+        self._note = extracted_note or (self._voice_edit.toPlainText() if self._mode == "voice"
+                                        else self._text_edit.toPlainText() if self._mode == "text" else "")
         self.set_busy(False)
         self._rebuild_rows()
         if self._step == 0:
-            self._go(1)
+            self._go(2 if self.quick else 1)
 
     def set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
+        if busy:
+            self._subtitle.setStyleSheet("")
+            self._subtitle.setText(("预览完成前不会更改日历。" if self._lang == "zh" else "Your calendar stays unchanged.")
+                                   if self.quick else _t("subtitle", self._lang))
         self._busy_host.setVisible(self._busy)
         self._busy_bar.set_running(self._busy)
         for card in self._mode_cards.values():
             card.setEnabled(not self._busy)
         self._mode_stack.setEnabled(not self._busy)
         self._skip_btn.setEnabled(not self._busy)
+        self._back_btn.setEnabled(not self._busy)
+        self._stack.widget(2).setEnabled(not self._busy)
         self.pet.set_mood("thinking" if self._busy else ("cheering" if self._step == 2 and self._drafts else "calm"))
         self._sync_primary()
 
@@ -842,7 +912,15 @@ class OnboardingDialog(QDialog):
         self.setWindowTitle(_t("window", lang))
         self._title.setText(_t("title", lang))
         self._subtitle.setText(_t("subtitle", lang))
-        self._steps.set_labels([_t("step1", lang), _t("step2", lang), _t("step3", lang)])
+        if self.quick:
+            self.setWindowTitle("快速录入" if lang == "zh" else "Quick capture")
+            self._title.setText(self.windowTitle())
+            self._subtitle.setText("每行一项，按现有专注设置预览。确认前不会改变日历。" if lang == "zh" else
+                                   "One task per line. Preview with your current focus settings before applying.")
+            self._steps.set_labels([_t("step1", lang), _t("step3", lang), _t("launch", lang)])
+            self._timer_pill.hide()
+        else:
+            self._steps.set_labels([_t("step1", lang), _t("step2", lang), _t("step3", lang)])
         for key, card in self._mode_cards.items():
             card.title.setText(_t(f"m_{key}", lang))
             card.desc.setText(_t(f"m_{key}_d", lang))
@@ -871,7 +949,7 @@ class OnboardingDialog(QDialog):
         self._v_title.setText(_t("v_title", lang))
         self._v_sub.setText(_t("v_sub", lang))
         self._back_btn.setText(_t("back", lang))
-        self._skip_btn.setText(_t("skip", lang))
+        self._skip_btn.setText(("取消" if lang == "zh" else "Cancel") if self.quick else _t("skip", lang))
         if self._image:
             self._set_image(*self._image)
         self._rebuild_rows()
@@ -908,7 +986,13 @@ class OnboardingDialog(QDialog):
             w.stop_listening()
             w.wait(500)
 
+    def show_error(self, message):
+        self.set_busy(False)
+        self._subtitle.setText(message[:180])
+        self._subtitle.setStyleSheet(f"color:{COLORS['coral_text']};")
+
     def done(self, result: int) -> None:
+        self._timer.stop()
         self._stop_voice_worker()
         super().done(result)
 
@@ -1047,6 +1131,15 @@ class OnboardingDialog(QDialog):
             return
         if self._step == 0:
             self._next_btn.setEnabled(self._can_extract() and not self._busy)
+        elif self._step == 2:
+            chosen = [r for r in self._rows if r.include.isChecked()]
+            ready = all(r.is_ready() for r in chosen) and (bool(chosen) or not self.quick)
+            self._next_btn.setEnabled(ready and not self._busy)
+            if not ready:
+                self._v_sub.setText("请勾选任务，填写标题，并核对预估的截止时间。可修改时间或取消「截止」。"
+                                    if self._lang == "zh" else "Select a task, check its title and verify or clear estimated deadlines.")
+            else:
+                self._v_sub.setText(_t("v_sub", self._lang))
         else:
             self._next_btn.setEnabled(not self._busy)
 
@@ -1054,13 +1147,13 @@ class OnboardingDialog(QDialog):
         if self._step == 0:
             if not self._can_extract() or self._busy:
                 return
+            self.set_busy(True)
             if self._mode == "text":
                 self.intake_text_requested.emit(self._text_edit.toPlainText().strip())
             elif self._mode == "voice":
                 self.intake_voice_requested.emit(self._voice_edit.toPlainText().strip())
             elif self._image:
                 self.intake_image_requested.emit(self._image[0], self._image[1], self._hint_edit.text().strip())
-            self.set_busy(True)
         elif self._step == 1:
             self._go(2)
         else:
@@ -1070,7 +1163,7 @@ class OnboardingDialog(QDialog):
         step = max(0, min(2, step))
         self._step = step
         self._stack.setCurrentIndex(step)
-        self._steps.set_step(step)
+        self._steps.set_step(1 if self.quick and step == 2 else step)
         if step == 2:
             self.pet.set_mood("cheering" if self._drafts else "calm")
         elif not self._busy:
@@ -1108,7 +1201,7 @@ class OnboardingDialog(QDialog):
         clear_layout(self._rows_lay)
         self._rows = []
         lang = self._lang
-        self._note_lbl.setText(self._note)
+        self._note_lbl.setPlainText(self._note)
         self._note_card.setVisible(bool(self._note))
         if not self._drafts:
             empty = make_label(_t("empty_drafts", lang), "Muted", wrap=True)
@@ -1130,6 +1223,7 @@ class OnboardingDialog(QDialog):
         self._sel_badge.setVisible(total > 0)
         self._sel_all.setVisible(total > 0)
         self._sel_all.setText(_t("select_none" if chosen == total and total else "select_all", self._lang))
+        self._sync_primary()
 
     def _toggle_all(self) -> None:
         target = not all(r.include.isChecked() for r in self._rows)
@@ -1137,6 +1231,8 @@ class OnboardingDialog(QDialog):
             r.include.setChecked(target)
 
     def _finish(self) -> None:
+        if self._busy or (self._step == 2 and not self._next_btn.isEnabled()):
+            return
         payload = {
             "daily_focus_minutes": int(self._g_focus.value()),
             "preferred_window": str(self._g_window.value()),

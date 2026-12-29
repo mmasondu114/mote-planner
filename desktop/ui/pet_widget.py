@@ -18,7 +18,7 @@ from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, Q
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from backend.app.pet_engine import agent_avatar_id
-from .theme import COLORS, MOOD_PALETTES, avatars_dir, blend, heart_path, icon_pixmap, normalize_ui_mode, sparkle_path
+from .theme import COLORS, MOOD_PALETTES, avatars_dir, blend, heart_path, icon_pixmap, normalize_ui_mode, reduced_motion, sparkle_path
 from .vendor_icons import paint_vendor_badge
 
 _TAU = math.tau
@@ -359,14 +359,14 @@ def _auto_face(pm: QPixmap) -> tuple[float, float, float]:
     if not spans:
         result = (w * 0.5, h * 0.3, min(w, h) * 0.3)
     else:
-        max_w = max((r - l) for _y, l, r in spans)
+        max_w = max((right - left) for _y, left, right in spans)
         # Skip thin top ahoge/ears (< 30% of max silhouette width) so circular face crops center on eyes!
         head_spans = [s for s in spans if (s[2] - s[1]) >= max_w * 0.30] or spans
         top, bottom = head_spans[0][0], spans[-1][0]
         fig_h = max(1, bottom - top)
         band = [s for s in head_spans if top + fig_h * 0.10 <= s[0] <= top + fig_h * 0.28] or head_spans[:5]
-        widths = sorted(r - l for _y, l, r in band)
-        mids = sorted((l + r) / 2 for _y, l, r in band)
+        widths = sorted(right - left for _y, left, right in band)
+        mids = sorted((left + right) / 2 for _y, left, right in band)
         head_w = widths[len(widths) // 2]
         fr = max(8.0, min(head_w * 0.46, fig_h * 0.30))
         result = (mids[len(mids) // 2], top + fr * 1.18, fr)
@@ -530,7 +530,7 @@ def persona_whisper_text(avatar_id: str | None, mood: str = "calm", lang: str = 
         zh, en = persona_whisper(_valid_avatar_id(avatar_id), mood)
         return en if str(lang).startswith("en") else zh
     except Exception:
-        return "Let's plan today!" if str(lang).startswith("en") else "今天想先从哪件小事开始呀？"
+        return "What would you like to start with?" if str(lang).startswith("en") else "今天想先做什么？"
 
 
 # ---------------------------------------------------------------------------
@@ -665,7 +665,7 @@ class MotePetWidget(QWidget):
         self._expr_prev = self._expr_cur
         self._expr_cur = target
         self._expr_fade_dur = 0.045 if (fast or target == "blink" or self._expr_prev == "blink") else 0.11
-        self._expr_fade = 0.0
+        self._expr_fade = 1.0 if reduced_motion() else 0.0
         self.expression_changed.emit(target)
 
     def set_avatar(self, avatar_id: str, custom_path: str | None = None, style: str | None = None) -> None:
@@ -706,7 +706,7 @@ class MotePetWidget(QWidget):
         if mood == self._mood:
             return
         self._mood_from = self._backdrop_mood_color()
-        self._mood_t = 0.0
+        self._mood_t = 1.0 if reduced_motion() else 0.0
         self._mood = mood
         self._sq_v -= 0.7
         if mood == "cheering":
@@ -742,7 +742,14 @@ class MotePetWidget(QWidget):
             self._expr_override = mapped
             self._expr_override_until = self._now + max(0.3, float(hold_seconds))
         self._apply_displayed_expression(mapped)
-        if animate:
+        if reduced_motion() and hold_seconds is not None:
+            # Timed expressions must still clear without the animation loop.
+            until = self._expr_override_until
+            def release():
+                if self._expr_override_until == until and self._expr_override == mapped:
+                    self.set_expression(None)
+            QTimer.singleShot(int(max(.3, hold_seconds)*1000), self, release)
+        elif animate and not reduced_motion():
             self._trigger_expression_motion(mapped)
         self.update()
 
@@ -827,7 +834,7 @@ class MotePetWidget(QWidget):
             return
         if event.button() == Qt.MouseButton.LeftButton:
             self._pressed = True
-            self._sq = max(self._sq, 0.08)
+            self._sq = 0.0 if reduced_motion() else max(self._sq, 0.08)
             self._sq_v = 0.0
             self.update()
             event.accept()
@@ -853,6 +860,8 @@ class MotePetWidget(QWidget):
 
     # ----------------------------------------------------------- animation
     def _start_timer(self) -> None:
+        if reduced_motion():
+            return
         self._last = self._clock.elapsed() / 1000.0
         if not self._timer.isActive():
             self._timer.start()
@@ -862,6 +871,8 @@ class MotePetWidget(QWidget):
         return blend(self._mood_from, MOOD_PALETTES[self._mood]["soft"], t)
 
     def _burst(self, count: int, hearts: bool) -> None:
+        if reduced_motion():
+            return
         side = float(self.width())
         palette = [QColor(COLORS["lemon"]), QColor(COLORS["sky"]), QColor(COLORS["mint"]), QColor("#FFFFFF")]
         for i in range(count):

@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import sys
 import threading
 import time
+import wave
+from collections import deque
 from ctypes import byref, c_char_p, c_int, c_size_t, c_uint16, c_uint32, c_void_p, sizeof
 from pathlib import Path
+from queue import SimpleQueue
 from typing import Callable
 
 import httpx
@@ -113,8 +117,13 @@ def _ensure_model(on_progress: Callable[[int], None], is_cancelled: Callable[[],
             continue
         part = root / (name + ".part")
         try:
-            with httpx.stream("GET", f"{_HF_BASE}/{name}", timeout=httpx.Timeout(30.0, read=120.0),
-                              follow_redirects=True, trust_env=True) as resp:
+            with httpx.stream(
+                "GET",
+                f"{_HF_BASE}/{name}",
+                timeout=httpx.Timeout(30.0, read=120.0),
+                follow_redirects=True,
+                trust_env=True,
+            ) as resp:
                 resp.raise_for_status()
                 total = int(resp.headers.get("content-length") or 0)
                 done = 0
@@ -197,8 +206,26 @@ class _WaveHdr(ctypes.Structure):
     ]
 
 
-def _record_winmm(stop_event: threading.Event, max_seconds: float = 60.0) -> bytes:
+def pcm_level(pcm: bytes) -> float:
+    """16-bit mono RMS, from the noise floor (-55 dBFS) to a loud voice (-8 dBFS)."""
+    if len(pcm) < 2:
+        return 0.0
+    samples = memoryview(pcm)[: len(pcm) & ~1].cast("h")
+    power = sum(x * x for x in samples) / (len(samples) * 32768.0**2)
+    return min(1.0, max(0.0, (10 * math.log10(max(1e-9, power)) + 55) / 47))
+
+
+def _record_winmm(
+    stop_event: threading.Event,
+    max_seconds: float | None = 60.0,
+    *,
+    on_level: Callable[[float], None] | None = None,
+    on_ready: Callable[[], None] | None = None,
+    on_chunk: Callable[[bytes], None] | None = None,
+) -> bytes:
     """Capture 16 kHz mono 16-bit PCM from the default Windows input device using winmm.dll."""
+    if stop_event.is_set():
+        return b""
     winmm = ctypes.WinDLL("winmm")
     k32 = ctypes.WinDLL("kernel32")
 
@@ -209,7 +236,14 @@ def _record_winmm(stop_event: threading.Event, max_seconds: float = 60.0) -> byt
     k32.CloseHandle.argtypes = [c_void_p]
     k32.CloseHandle.restype = c_int
 
-    winmm.waveInOpen.argtypes = [ctypes.POINTER(c_void_p), c_uint32, ctypes.POINTER(_WaveFormatEx), c_size_t, c_size_t, c_uint32]
+    winmm.waveInOpen.argtypes = [
+        ctypes.POINTER(c_void_p),
+        c_uint32,
+        ctypes.POINTER(_WaveFormatEx),
+        c_size_t,
+        c_size_t,
+        c_uint32,
+    ]
     winmm.waveInOpen.restype = c_uint32
     for fn in (winmm.waveInPrepareHeader, winmm.waveInAddBuffer, winmm.waveInUnprepareHeader):
         fn.argtypes = [c_void_p, ctypes.POINTER(_WaveHdr), c_uint32]
@@ -226,72 +260,182 @@ def _record_winmm(stop_event: threading.Event, max_seconds: float = 60.0) -> byt
     buf_bytes = SAMPLE_RATE * 2 // 10  # 100 ms per buffer
     raw_bufs = [ctypes.create_string_buffer(buf_bytes) for _ in range(4)]
     hdrs = [_WaveHdr(lpData=ctypes.cast(b, c_char_p), dwBufferLength=buf_bytes) for b in raw_bufs]
-    prepared = False
+    queued = deque()
     chunks: list[bytes] = []
+
+    def consume(i):
+        count = hdrs[i].dwBytesRecorded
+        if count:
+            chunk = raw_bufs[i].raw[:count]
+            if on_chunk is None:
+                chunks.append(chunk)
+            else:
+                on_chunk(chunk)
+            if on_level is not None:
+                on_level(pcm_level(chunk))
+
+    def queue(i):
+        header = hdrs[i]
+        header.dwBytesRecorded = 0
+        header.dwFlags &= ~0x1  # WHDR_DONE from the previous use
+        if winmm.waveInAddBuffer(hwi, byref(header), sizeof(header)) != 0:
+            raise RuntimeError("waveInAddBuffer failed")
+        queued.append(i)
+
     try:
-        rc = winmm.waveInOpen(byref(hwi), 0xFFFFFFFF, byref(fmt), int(ev), 0, 0x00050000)  # WAVE_MAPPER, CALLBACK_EVENT
+        rc = winmm.waveInOpen(
+            byref(hwi), 0xFFFFFFFF, byref(fmt), int(ev), 0, 0x00050000
+        )  # WAVE_MAPPER, CALLBACK_EVENT
         if rc != 0:
             raise RuntimeError(f"waveInOpen failed ({rc})")
-        for hdr in hdrs:
+        for i, hdr in enumerate(hdrs):
             if winmm.waveInPrepareHeader(hwi, byref(hdr), sizeof(hdr)) != 0:
                 raise RuntimeError("waveInPrepareHeader failed")
-            prepared = True
-            if winmm.waveInAddBuffer(hwi, byref(hdr), sizeof(hdr)) != 0:
-                raise RuntimeError("waveInAddBuffer failed")
+            queue(i)
+        if stop_event.is_set():
+            return b""
         if winmm.waveInStart(hwi) != 0:
             raise RuntimeError("waveInStart failed")
-        deadline = time.monotonic() + max_seconds
+        deadline = time.monotonic() + max_seconds if max_seconds is not None else math.inf
+        if on_ready is not None:
+            on_ready()
         while not stop_event.is_set() and time.monotonic() < deadline:
             k32.WaitForSingleObject(ev, 100)
-            for buf, hdr in zip(raw_bufs, hdrs):
-                if hdr.dwFlags & 0x1:  # WHDR_DONE
-                    if hdr.dwBytesRecorded:
-                        chunks.append(buf.raw[:hdr.dwBytesRecorded])
-                    if not stop_event.is_set() and time.monotonic() < deadline:
-                        hdr.dwFlags &= ~0x1
-                        winmm.waveInAddBuffer(hwi, byref(hdr), sizeof(hdr))
+            # WinMM returns buffers in queue order, which can wrap during
+            # one wait. Reading array order splices words across the wrap.
+            while queued and hdrs[queued[0]].dwFlags & 0x1:
+                idx = queued.popleft()
+                consume(idx)
+                if not stop_event.is_set() and time.monotonic() < deadline:
+                    queue(idx)
         winmm.waveInStop(hwi)
-        winmm.waveInReset(hwi)
-        for buf, hdr in zip(raw_bufs, hdrs):
-            if (hdr.dwFlags & 0x1) and hdr.dwBytesRecorded:
-                chunks.append(buf.raw[:hdr.dwBytesRecorded])
     finally:
         if hwi.value:
-            if prepared:
-                for hdr in hdrs:
-                    if hdr.dwFlags & 0x2:  # WHDR_PREPARED
-                        winmm.waveInUnprepareHeader(hwi, byref(hdr), sizeof(hdr))
+            # Reset releases even partial buffers on an error. Only buffers
+            # still owned by the driver can contain unconsumed audio.
+            winmm.waveInReset(hwi)
+            for idx in queued if on_chunk is None else ():
+                if hdrs[idx].dwFlags & 0x1:
+                    count = hdrs[idx].dwBytesRecorded
+                    if count:
+                        chunks.append(raw_bufs[idx].raw[:count])
+            for hdr in hdrs:
+                if hdr.dwFlags & 0x2:  # WHDR_PREPARED
+                    winmm.waveInUnprepareHeader(hwi, byref(hdr), sizeof(hdr))
             winmm.waveInClose(hwi)
         k32.CloseHandle(ev)
     return b"".join(chunks)
 
 
-def _transcribe_pcm(pcm: bytes, root: Path) -> str:
+def _read_wave(path: str, max_sec: int) -> tuple[bytes, int]:
+    """Read a short PCM voice note without touching the capture device."""
+    with wave.open(path, "rb") as note:
+        rate, channels, frames = note.getframerate(), note.getnchannels(), note.getnframes()
+        if (
+            note.getsampwidth() != 2
+            or channels not in (1, 2)
+            or not 8000 <= rate <= 96000
+            or not rate // 4 <= frames <= rate * max_sec
+        ):
+            raise ValueError("Unsupported voice note")
+        pcm = note.readframes(frames)
+        if len(pcm) != frames * 2 * channels:
+            raise ValueError("Truncated voice note")
+    if channels == 2:
+        import numpy as np
+
+        stereo = np.frombuffer(pcm, dtype="<i2").reshape((-1, 2))
+        pcm = stereo.mean(axis=1, dtype=np.float32).astype("<i2").tobytes()
+    return pcm, rate
+
+
+def _transcribe_pcm(pcm: bytes, root: Path, sample_rate: int = SAMPLE_RATE) -> str:
     import numpy as np
 
     samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
     rec = _load_recognizer(root)
     stream = rec.create_stream()
-    stream.accept_waveform(SAMPLE_RATE, samples)
+    stream.accept_waveform(sample_rate, samples)
     rec.decode_stream(stream)
     return str(stream.result.text or "").strip()
+
+
+class SpeechSegmenter:
+    """Turn a 16 kHz mono PCM stream into utterances. Idle memory stays constant."""
+
+    FRAME = SAMPLE_RATE * 2 // 50  # 20 ms, signed 16-bit samples
+    PAUSE = 40  # 800 ms plus the voice detector's own hangover
+
+    def __init__(self, emit: Callable[[bytes], None], max_sec: int = 60):
+        import webrtcvad
+
+        self._vad = webrtcvad.Vad(2)
+        self._emit = emit
+        self._limit = max_sec * 50
+        self._tail = b""
+        self._lead = deque(maxlen=24)
+        self._recent = deque(maxlen=10)
+        self._speech: list[bytes] = []
+        self._silence = 0
+        self._voiced = 0
+
+    def feed(self, chunk: bytes) -> None:
+        audio = self._tail + chunk
+        end = len(audio) // self.FRAME * self.FRAME
+        self._tail = audio[end:]
+        for i in range(0, end, self.FRAME):
+            frame = audio[i : i + self.FRAME]
+            talk = self._vad.is_speech(frame, SAMPLE_RATE) and pcm_level(frame) > 0
+            if not self._speech:
+                self._lead.append(frame)
+                self._recent.append(talk)
+                if sum(self._recent) < 6:
+                    continue
+                self._speech.extend(self._lead)
+                self._voiced = sum(self._recent)
+                self._lead.clear()
+                self._recent.clear()
+                continue
+            self._speech.append(frame)
+            self._voiced += int(talk)
+            self._silence = 0 if talk else self._silence + 1
+            if self._silence < self.PAUSE and len(self._speech) < self._limit:
+                continue
+            if self._voiced >= 10:
+                # Keep a small tail but avoid decoding the entire pause.
+                end_frame = len(self._speech) - max(0, self._silence - 10)
+                self._emit(b"".join(self._speech[:end_frame]))
+            self._speech.clear()
+            self._silence = 0
+            self._voiced = 0
 
 
 class VoiceDictationWorker(QThread):
     """Downloads SenseVoiceSmall on first use, captures mic PCM until stopped, and transcribes offline."""
 
     status_changed = Signal(str)
+    level_changed = Signal(float)
     transcribed = Signal(str, float)
     failed = Signal(str)
     fallback_ready = Signal(str)  # kept for legacy signal disconnect cleanup
 
-    def __init__(self, lang: str = "zh", max_sec: int = 60, parent: QObject | None = None) -> None:
+    def __init__(
+        self,
+        lang: str = "zh",
+        max_sec: int = 60,
+        parent: QObject | None = None,
+        *,
+        audio_path: str | None = None,
+        continuous: bool = False,
+    ) -> None:
         super().__init__(parent)
         self.lang = lang
         self.max_sec = max_sec
+        self.audio_path = audio_path
+        self.continuous = continuous and not audio_path
         self._cancel = False
         self._stop_event = threading.Event()
-        self.stage = "init"  # "downloading" | "recording" | "loading" | "transcribing"
+        self.stage = "init"
 
     def _msg(self, zh: str, en: str) -> str:
         return en if self.lang == "en" else zh
@@ -308,14 +452,79 @@ class VoiceDictationWorker(QThread):
         self._cancel = True
         self._stop_event.set()
 
+    def _conversation(self, root: Path) -> None:
+        """Keep a single input stream open while the worker decodes previous turns."""
+        if _RECOGNIZER is None or _RECOGNIZER_DIR != root:
+            self.stage = "loading"
+            self.status_changed.emit(self._msg("正在加载语音模型…", "Loading speech model…"))
+            _load_recognizer(root)
+        if self._cancel:
+            return
+        turns: SimpleQueue[bytes | Exception | None] = SimpleQueue()
+        segmenter = SpeechSegmenter(turns.put, self.max_sec)
+
+        def ready():
+            self.stage = "conversation"
+            self.status_changed.emit(self._msg("正在听，停顿后自动发送", "Listening… pauses send"))
+
+        def capture():
+            try:
+                _record_winmm(
+                    self._stop_event,
+                    max_seconds=None,
+                    on_level=self.level_changed.emit,
+                    on_ready=ready,
+                    on_chunk=segmenter.feed,
+                )
+            except Exception as exc:
+                turns.put(exc)
+            finally:
+                turns.put(None)
+
+        self.stage = "init"
+        source = threading.Thread(target=capture, name="MoteVoiceInput", daemon=True)
+        source.start()
+        try:
+            while not self._cancel:
+                pcm = turns.get()
+                if pcm is None or self._cancel:
+                    return
+                if isinstance(pcm, Exception):
+                    raise RuntimeError(str(pcm)) from pcm
+                text = _transcribe_pcm(pcm, root)
+                if not self._cancel and any(ch.isalnum() for ch in text):
+                    self.transcribed.emit(text, len(pcm) / (SAMPLE_RATE * 2))
+        finally:
+            self._stop_event.set()
+            source.join()
+
     def run(self) -> None:
         try:
+            rate = SAMPLE_RATE
+            if self.audio_path:
+                try:
+                    pcm, rate = _read_wave(self.audio_path, self.max_sec)
+                except (wave.Error, ValueError, OSError, EOFError):
+                    self.failed.emit(
+                        self._msg(
+                            f"请选择 {self.max_sec} 秒以内的 16 位 PCM WAV 录音。",
+                            f"Choose a 16-bit PCM WAV recording up to {self.max_sec} seconds long.",
+                        )
+                    )
+                    return
+            if self._cancel:
+                return
             if not model_ready():
                 self.stage = "downloading"
-                self.status_changed.emit(self._msg("首次使用，正在下载离线语音模型 0%…", "Downloading offline speech model 0%…"))
+                self.status_changed.emit(
+                    self._msg("首次使用，正在下载离线语音模型 0%…", "Downloading offline speech model 0%…")
+                )
                 root = _ensure_model(
                     lambda pct: self.status_changed.emit(
-                        self._msg(f"首次使用，正在下载离线语音模型 {pct}%…", f"Downloading offline speech model {pct}%…")
+                        self._msg(
+                            f"首次使用，正在下载离线语音模型 {pct}%…",
+                            f"Downloading offline speech model {pct}%…",
+                        )
                     ),
                     lambda: self._cancel,
                 )
@@ -324,15 +533,34 @@ class VoiceDictationWorker(QThread):
             if self._cancel:
                 return
 
-            self.stage = "recording"
-            self.status_changed.emit(self._msg("正在聆听… 再点一次结束并转写", "Listening… click again to transcribe"))
-            t0 = time.monotonic()
-            pcm = _record_winmm(self._stop_event, max_seconds=self.max_sec)
-            elapsed = max(0.1, round(time.monotonic() - t0, 1))
+            if self.continuous:
+                self._conversation(root)
+                return
+            if self.audio_path:
+                elapsed = len(pcm) / (rate * 2)
+            else:
+
+                def listening():
+                    self.stage = "recording"
+                    self.status_changed.emit(
+                        self._msg("正在聆听… 再点一次结束并转写", "Listening… click again to transcribe")
+                    )
+
+                self.stage = "init"
+                t0 = time.monotonic()
+                pcm = _record_winmm(
+                    self._stop_event,
+                    max_seconds=self.max_sec,
+                    on_level=self.level_changed.emit,
+                    on_ready=listening,
+                )
+                elapsed = max(0.1, round(time.monotonic() - t0, 1))
             if self._cancel:
                 return
-            if len(pcm) < SAMPLE_RATE // 2:  # < 0.25 s
-                self.failed.emit(self._msg("录音时间太短，请再试一次。", "Recording too short. Please try again."))
+            if len(pcm) < rate // 2:  # < 0.25 s
+                self.failed.emit(
+                    self._msg("录音时间太短，请再试一次。", "Recording too short. Please try again.")
+                )
                 return
 
             if _RECOGNIZER is None or _RECOGNIZER_DIR != root:
@@ -341,19 +569,28 @@ class VoiceDictationWorker(QThread):
             else:
                 self.stage = "transcribing"
                 self.status_changed.emit(self._msg("正在识别…", "Transcribing…"))
-            text = _transcribe_pcm(pcm, root)
+            text = _transcribe_pcm(pcm, root, rate)
             if self._cancel:
                 return
             if text:
                 self.transcribed.emit(text, elapsed)
             else:
-                self.failed.emit(self._msg("未检测到清晰语音，请再试一次。", "No speech detected. Please try again."))
+                self.failed.emit(
+                    self._msg("未检测到清晰语音，请再试一次。", "No speech detected. Please try again.")
+                )
         except RuntimeError as exc:
             if str(exc) != "cancelled" and not self._cancel:
-                self.failed.emit(self._msg(f"语音录音失败：{exc}", f"Voice capture failed: {exc}"))
+                if self.stage in ("init", "recording", "conversation"):
+                    self.failed.emit(self._msg(f"语音录音失败：{exc}", f"Voice capture failed: {exc}"))
+                else:
+                    self.failed.emit(self._msg(f"语音识别失败：{exc}", f"Speech recognition failed: {exc}"))
         except httpx.HTTPError as exc:
             if not self._cancel:
-                self.failed.emit(self._msg(f"语音模型下载失败，请检查网络：{exc}", f"Failed to download speech model: {exc}"))
+                self.failed.emit(
+                    self._msg(
+                        f"语音模型下载失败，请检查网络：{exc}", f"Failed to download speech model: {exc}"
+                    )
+                )
         except Exception as exc:
             if not self._cancel:
                 self.failed.emit(self._msg(f"语音识别失败：{exc}", f"Speech recognition failed: {exc}"))
