@@ -797,3 +797,111 @@ def test_compact_proposal_keeps_apply_visible_and_undo_is_atomic(connected_windo
     assert window._undo_btn.isHidden()
     QTest.keyClick(window, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
     assert not window.api.bootstrap()["tasks"]
+
+
+def _chat_actions(window, index=-1):
+    card = window.chat_page._bubbles[index].proposal_card()
+    return {b.text(): b for b in card.findChildren(QPushButton) if not b.isHidden() and b.isEnabled()}
+
+
+def test_chat_delete_review_and_undo_target(connected_window):
+    from PySide6.QtWidgets import QLabel
+
+    w = connected_window
+    w._on_chat_send("添加整理作品集30分钟")
+    initial = w.api.bootstrap()
+    assert "撤销本次" in _chat_actions(w)
+    w._on_chat_send("删除整理作品集")
+    assert w.api.bootstrap()["tasks"] == initial["tasks"]
+    assert set(_chat_actions(w)) == {"确认删除", "暂不需要"}
+    from PySide6.QtCore import Qt
+    QTest.keyClick(_chat_actions(w)["确认删除"], Qt.Key.Key_Escape)
+    assert w._messages[-1]["proposal"]["status"] == "dismissed"
+    assert w.api.bootstrap()["undoable_proposal_id"] == initial["undoable_proposal_id"]
+    w._on_chat_send("删除整理作品集")
+    _chat_actions(w)["确认删除"].click()
+    assert not w.api.bootstrap()["tasks"]
+    assert "撤销本次" not in _chat_actions(w, -5)
+    assert set(_chat_actions(w)) == {"撤销本次"}
+    _chat_actions(w)["撤销本次"].click()
+    assert w.api.bootstrap()["tasks"] == initial["tasks"]
+    card = w.chat_page._bubbles[-1].proposal_card()
+    labels = [l.text() for l in card.findChildren(QLabel)]
+    assert "已恢复" in labels and "No task" not in labels
+    assert "撤销本次" not in _chat_actions(w)
+    assert "撤销本次" in _chat_actions(w, -5)
+    _chat_actions(w, -5)["撤销本次"].click()
+    assert not w._tasks and not w._can_undo
+
+
+def test_chat_refresh_and_manual_edit_invalidation(connected_window):
+    w = connected_window
+    w._on_chat_send("添加整理作品集30分钟")
+    w._on_chat_send("把整理作品集推到明天")
+    assert "应用方案" in _chat_actions(w)
+    w._on_task_edit(w._tasks[0]["id"], {"notes": "保留手动内容"})
+    assert not w._can_undo and "撤销本次" not in _chat_actions(w, -3)
+    assert set(_chat_actions(w)) == {"暂不需要", "重新预览"}
+    before = w.api.bootstrap()["tasks"]
+    _chat_actions(w)["重新预览"].click()
+    assert not w._can_undo and w._tasks == before
+    assert w._messages[-2]["proposal"]["replaced_by"] == w._messages[-1]["proposal"]["id"]
+    _chat_actions(w)["应用方案"].click()
+    assert w._tasks[0]["scheduled_start"] != before[0]["scheduled_start"]
+    _chat_actions(w)["撤销本次"].click()
+    assert w._tasks == before and not w._can_undo
+
+
+def test_calendar_push_with_deadline_keeps_original_slot(connected_window):
+    w = connected_window
+    w._on_chat_send("添加明天整理作品集30分钟")
+    first = w.api.bootstrap()
+    w._on_task_push_tomorrow(first["tasks"][0]["id"])
+    after = w.api.bootstrap()
+    assert after["tasks"] == first["tasks"]
+    assert after["undoable_proposal_id"] == first["undoable_proposal_id"]
+    assert after["messages"][-1]["proposal"]["status"] == "pending"
+
+
+def test_legacy_deleted_row_displays_restoration(window):
+    from PySide6.QtWidgets import QLabel
+    from desktop.ui.chat_widgets import ProposalDiffCard
+
+    card = ProposalDiffCard({
+        "id": "legacy", "status": "undone",
+        "operations": [{"op": "DELETE_TASK", "task_id": "t1"}],
+        "diffs": [{"task_id": "t1", "title": "Read", "change_type": "updated",
+                   "before_summary": "Read 10:00", "after_summary": "No task"}],
+    }, lang="en", parent=window)
+    labels = [l.text() for l in card.findChildren(QLabel)]
+    assert "Restored" in labels and "No task" not in labels and "Read 10:00" in labels
+
+
+
+def test_editor_keeps_the_version_it_opened_with(connected_window, monkeypatch):
+    from desktop.api_client import ApiWorker
+
+    w = connected_window
+    task = w.api.create_task({"title": "英语作业", "estimated_minutes": 45})
+    w._apply_bootstrap_payload(w.api.bootstrap())
+    latest, errors = [], []
+
+    def edit(dialog):
+        dialog._title_edit.setText("旧窗口的改动")
+        latest.append(w.api.update_task(task["id"], {"title": "英语练习", "locked": True}))
+        w._apply_bootstrap_payload(w.api.bootstrap())
+        return QDialog.DialogCode.Accepted
+
+    def run_api(work, done, *, on_error=None, **_):
+        worker = ApiWorker(work)
+        worker.succeeded.connect(done)
+        worker.failed.connect(errors.append)
+        if on_error:
+            worker.failed.connect(on_error)
+        worker.run()
+
+    monkeypatch.setattr(TaskDialog, "exec", edit)
+    monkeypatch.setattr(w, "_run_api", run_api)
+    w.task_page._open_edit_dialog(task)
+    assert len(errors) == 1 and errors[0].startswith("HTTP 409:")
+    assert w.api.bootstrap()["tasks"] == w._tasks == latest

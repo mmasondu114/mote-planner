@@ -41,7 +41,7 @@ def seeded_week(client):
 def test_bootstrap_seed_and_reset(client):
     assert client.get("/api/health").json() == {"status": "ok", "version": "1.0.0", "protocol": "MACP/1.0"}
     data = state(client)
-    assert set(data) == {"tasks", "preferences", "pet", "messages", "agents", "can_undo"}
+    assert set(data) == {"tasks", "preferences", "pet", "messages", "agents", "can_undo", "undoable_proposal_id"}
     # Default boot starts clean with zero example tasks.
     assert data["tasks"] == [] and not data["preferences"]["onboarding_completed"]
     assert data["preferences"]["week_start"] == "sunday"
@@ -936,7 +936,7 @@ def test_auth_token_trust_boundaries_half_interval_and_custom_avatar(tmp_path, m
         assert prefs["active_agent_id"] == ok_agent["id"] and prefs["avatar_id"] == "custom" and prefs["custom_avatar_path"] == "C:/my.png"
 
 
-def test_chat_auto_add_keeps_existing_edits_and_casual_survives_409(client, monkeypatch):
+def test_chat_reviews_mixed_edits_and_casual_survives_409(client, monkeypatch):
     from backend.app import db, schemas
 
     rep = schemas.ComplianceReport(agent_id="a", agent_name="a", raw_valid_json=True, repair_attempts=0, fallback_used=False, score=100, latency_ms=1)
@@ -951,7 +951,12 @@ def test_chat_auto_add_keeps_existing_edits_and_casual_survives_409(client, monk
     with monkeypatch.context() as mp:
         mp.setattr("backend.app.main.plan", mixed_plan)
         resp = post(client, "chat/send", {"content": "添加一个New任务顺便把Old往后挪"})
-        assert resp["proposal"]["status"] == "applied" and len(resp["proposal"]["operations"]) == 2
+        assert resp["proposal"]["status"] == "pending" and len(resp["proposal"]["operations"]) == 2
+        preview = state(client)
+        assert preview["tasks"] == [old] and not preview["can_undo"]
+        after = post(client, "proposals/" + resp["proposal"]["id"] + "/apply")
+        assert after["undoable_proposal_id"] == resp["proposal"]["id"]
+        assert {t["title"] for t in after["tasks"]} == {"Old", "New"}
         assert stamp(next(t for t in state(client)["tasks"] if t["id"] == old["id"])["scheduled_start"]) == stamp("2026-12-21T18:00:00+08:00")
         assert resp["assistant_message"]["model_name"] == "mote-deterministic-v1"
         assert state(client)["messages"][-1]["model_name"] == "mote-deterministic-v1"
@@ -959,7 +964,7 @@ def test_chat_auto_add_keeps_existing_edits_and_casual_survives_409(client, monk
             raw_doc = conn.execute("SELECT data FROM messages WHERE id=?", (resp["assistant_message"]["id"],)).fetchone()[0]
             assert "model_name" not in raw_doc and "agent_name" not in raw_doc
         post(client, "schedule/undo")
-        assert next(t for t in state(client)["tasks"] if t["id"] == old["id"])["scheduled_start"] == old["scheduled_start"]
+        assert state(client)["tasks"] == [old] and not state(client)["can_undo"]
 
     # Default chat scheduling keeps a 60m task intact (no auto-split), honors '明天' + '下午', and leaves existing unlocked tasks put.
     fresh(client)
@@ -988,3 +993,130 @@ def test_chat_auto_add_keeps_existing_edits_and_casual_survives_409(client, monk
     monkeypatch.setattr("backend.app.main.plan", casual_during_edit)
     resp = post(client, "chat/send", {"content": "你好"})
     assert resp["assistant_message"]["content"] == "Just chatting!"
+
+
+@pytest.mark.parametrize("content", [
+    "请添加明晚20分钟AI学习，不要超过21点",
+    "帮我安排明晚AI学习20分钟，别超过九点",
+    "Please add AI study tomorrow 20 min, don't go past 9pm",
+    "Add AI study tomorrow 20 min, do not exceed 21:00",
+    "Add AI study tomorrow 20 min, no later than 9pm",
+])
+def test_chat_end_limit_is_add_intent(content):
+    from backend.app.agent_framework.adapters import chat_wants_tasks
+
+    assert chat_wants_tasks(content)
+
+
+@pytest.mark.parametrize("language, content", [
+    ("zh", "不要添加任务"),
+    ("zh", "别添加AI学习"),
+    ("zh", "不用安排AI学习"),
+    ("zh", "只是想聊聊AI学习计划"),
+    ("zh", "不要超过21点"),
+    ("zh", "请添加AI学习，不要超过21点，但不要添加任务"),
+    ("zh", "明天有什么安排？"),
+    ("en", "Please don't add AI study"),
+    ("en", "Please don’t add AI study"),
+    ("en", "Do not schedule AI study"),
+    ("en", "Do not add AI study after 9pm"),
+    ("en", "No need to add AI study"),
+    ("en", "Don't go past 9pm"),
+    ("en", "Add AI study, don't go past 9pm, but do not add a task"),
+    ("en", "What is on my schedule?"),
+])
+def test_chat_end_limit_does_not_bypass_refusal_or_question(client, language, content):
+    from backend.app.agent_framework.adapters import chat_wants_tasks
+
+    fresh(client)
+    post(client, "tasks", {"title": "Existing task"})
+    before = state(client)["tasks"]
+    assert not chat_wants_tasks(content)
+    result = post(client, "chat/send", {"content": content, "language": language})
+    assert result["proposal"] is None
+    assert state(client)["tasks"] == before
+
+
+@pytest.mark.parametrize("language, content, title", [
+    ("zh", "请添加明晚20分钟AI学习，不要超过21点", "AI学习"),
+    ("en", "Please add AI study tomorrow 20 min, don't go past 9pm", "AI study"),
+])
+@pytest.mark.parametrize("blocked", [False, True])
+def test_chat_end_limit_is_deadline_and_preserves_calendar(client, monkeypatch, language, content, title, blocked):
+    from datetime import timezone
+
+    from backend.app import schemas
+
+    now = datetime(2030, 1, 2, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(schemas, "local_now", lambda: now)
+    fresh(client)
+    start = now.replace(hour=18) + timedelta(days=1)
+    deadline = start.replace(hour=21)
+    existing = post(client, "tasks", {"title": "Existing appointment", "locked": blocked,
+                                     "estimated_minutes": 180 if blocked else 30,
+                                     "scheduled_start": start.isoformat()})
+    result = post(client, "chat/send", {"content": content, "language": language})
+    assert result["proposal"]["status"] == "applied"
+    creates = [op for op in result["proposal"]["operations"] if op["op"] == "CREATE_TASK"]
+    op, = creates
+    assert op["title"] == title and op["estimated_minutes"] == 20
+    assert op["fixed_start"] is None and stamp(op["deadline"]) == deadline
+    tasks = state(client)["tasks"]
+    assert existing in tasks
+    task, = [t for t in tasks if t["id"] != existing["id"]]
+    assert task["title"] == title and task["estimated_minutes"] == 20
+    assert stamp(task["deadline"]) == deadline and not task["locked"]
+    if blocked:
+        assert task["scheduled_start"] is None and task["scheduled_end"] is None
+        assert task["risk_flag"] == "conflict"
+    else:
+        assert stamp(existing["scheduled_end"]) <= stamp(task["scheduled_start"])
+        assert start <= stamp(task["scheduled_start"]) < stamp(task["scheduled_end"]) <= deadline
+        assert stamp(task["scheduled_end"]) - stamp(task["scheduled_start"]) == timedelta(minutes=20)
+    assert post(client, "schedule/undo")["tasks"] == [existing]
+
+
+@pytest.mark.parametrize("language, content", [
+    ("zh", "请添加明晚20分钟AI学习，不要超过21点"),
+    ("en", "Add AI study tomorrow for 20 minutes, do not go past 9pm"),
+])
+@pytest.mark.parametrize("repair", [False, True])
+def test_chat_end_limit_enforcer_retries_or_rejects_missing_deadline(client, monkeypatch, language, content, repair):
+    import json
+    from datetime import timezone
+
+    from backend.app import schemas
+    from backend.app.agent_framework.adapters import WebhookMACPAdapter
+
+    now = datetime(2030, 1, 2, 12, tzinfo=timezone.utc)
+    deadline = now.replace(hour=21) + timedelta(days=1)
+    monkeypatch.setattr(schemas, "local_now", lambda: now)
+    feedbacks = []
+
+    async def generate(self, context, request, feedback=None):
+        feedbacks.append(feedback)
+        op = {"op": "CREATE_TASK", "title": "AI study", "estimated_minutes": 20, "reason": "Requested"}
+        if feedback:
+            op["deadline"] = (deadline if repair else deadline + timedelta(hours=1)).isoformat()
+        return json.dumps({"assistant_message": "OK", "pet_mood": "calm",
+                           "pet_whisper": "OK", "operations": [op]})
+
+    monkeypatch.setattr(WebhookMACPAdapter, "generate", generate)
+    fresh(client)
+    monkeypatch.setattr("backend.app.main.check_connection", connection_ok)
+    agent = post(client, "agents?connect=true", {"name": "Test planner", "provider": "webhook_macp",
+                                    "endpoint_url": "https://planner.test"})
+    before = state(client)
+    response = client.post("/api/chat/send", json={"content": content, "language": language, "agent_id": agent["id"]})
+    assert len(feedbacks) == 2 and feedbacks[0] is None and "end limits" in feedbacks[1]
+    if repair:
+        assert response.status_code == 200 and response.json()["proposal"]["status"] == "applied"
+        task, = state(client)["tasks"]
+        assert stamp(task["deadline"]) == deadline and stamp(task["scheduled_end"]) <= deadline
+    else:
+        # Current chat keeps readable replies and explicitly reports that no
+        # calendar change was made when the corrected answer is still invalid.
+        assert response.status_code == 200 and response.json()["proposal"] is None
+        notice = "No calendar changes" if language == "en" else "没有写入日历"
+        assert notice in response.json()["assistant_message"]["content"]
+        assert state(client)["tasks"] == before["tasks"]

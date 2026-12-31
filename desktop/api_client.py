@@ -58,7 +58,9 @@ class MoteApiClient:
     ) -> Any:
         url = f"{self.base_url}{path}"
         timeout = httpx.Timeout(self.timeout, read=read_timeout or self.timeout)
-        with httpx.Client(timeout=timeout, trust_env=False, verify=self._verify) as client:
+        # Retry only connection setup. Never replay a request after any bytes were sent.
+        transport = httpx.HTTPTransport(verify=self._verify, trust_env=False, retries=1)
+        with httpx.Client(timeout=timeout, trust_env=False, transport=transport) as client:
             resp = client.request(
                 method,
                 url,
@@ -76,10 +78,10 @@ class MoteApiClient:
         return self._request("GET", "/api/health")
 
     def bootstrap(self) -> dict[str, Any]:
-        return self._request("GET", "/api/bootstrap")
+        return self._request("GET", "/api/bootstrap", params={"schema_version": "2"})
 
     def reset_demo(self, mode: str) -> dict[str, Any]:
-        return self._request("POST", "/api/demo/reset", json={"mode": mode})
+        return self._request("POST", "/api/demo/reset", json={"mode": mode}, params={"schema_version": "2"})
 
     # Tasks
     def list_tasks(self, sort: str = "priority", status: str = "all") -> dict[str, Any]:
@@ -88,17 +90,23 @@ class MoteApiClient:
     def create_task(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._request("POST", "/api/tasks", json=payload)
 
-    def update_task(self, task_id: str, payload: dict[str, Any], *, include_state=False) -> dict[str, Any]:
-        return self._request("PATCH", f"/api/tasks/{task_id}", json=payload, params={"include_state": include_state})
+    @staticmethod
+    def _task_version(value: str | None) -> dict[str, str]:
+        return {"expected_updated_at": value} if value is not None else {}
 
-    def delete_task(self, task_id: str) -> dict[str, Any]:
-        return self._request("DELETE", f"/api/tasks/{task_id}")
+    def update_task(self, task_id: str, payload: dict[str, Any], *, include_state=False,
+                    expected_updated_at: str | None = None) -> dict[str, Any]:
+        params = {"include_state": include_state, **self._task_version(expected_updated_at)}
+        return self._request("PATCH", f"/api/tasks/{task_id}", json=payload, params=params)
 
-    def toggle_complete(self, task_id: str) -> dict[str, Any]:
-        return self._request("POST", f"/api/tasks/{task_id}/complete")
+    def delete_task(self, task_id: str, *, expected_updated_at: str | None = None) -> dict[str, Any]:
+        return self._request("DELETE", f"/api/tasks/{task_id}", params=self._task_version(expected_updated_at))
 
-    def toggle_lock(self, task_id: str) -> dict[str, Any]:
-        return self._request("POST", f"/api/tasks/{task_id}/lock")
+    def toggle_complete(self, task_id: str, *, expected_updated_at: str | None = None) -> dict[str, Any]:
+        return self._request("POST", f"/api/tasks/{task_id}/complete", params=self._task_version(expected_updated_at))
+
+    def toggle_lock(self, task_id: str, *, expected_updated_at: str | None = None) -> dict[str, Any]:
+        return self._request("POST", f"/api/tasks/{task_id}/lock", params=self._task_version(expected_updated_at))
 
     # Scenario 1: 1-3 Min Onboarding & Multimodal Intake
     def intake_text(
@@ -199,8 +207,12 @@ class MoteApiClient:
     def auto_schedule(self) -> dict[str, Any]:
         return self._request("POST", "/api/schedule/auto", read_timeout=90)
 
-    def undo_schedule(self) -> dict[str, Any]:
-        return self._request("POST", "/api/schedule/undo")
+    def refresh_proposal(self, proposal_id: str) -> dict[str, Any]:
+        return self._request("POST", f"/api/proposals/{proposal_id}/refresh", read_timeout=210)
+
+    def undo_schedule(self, expected_proposal_id: str | None = None) -> dict[str, Any]:
+        body = {"expected_proposal_id": expected_proposal_id} if expected_proposal_id else None
+        return self._request("POST", "/api/schedule/undo", json=body)
 
     # AI Chat
     def list_messages(self) -> dict[str, Any]:

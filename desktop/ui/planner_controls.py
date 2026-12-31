@@ -44,6 +44,7 @@ from .theme import (
     make_button,
     make_divider,
     make_icon,
+    make_icon_button,
     make_label,
     now_local,
     parse_iso,
@@ -479,8 +480,12 @@ class EventDetails(Popover):
     def __init__(self, page):
         super().__init__(page)
         self.page = page
-        self.setFixedWidth(308)
-        root = QVBoxLayout(self)
+        self.setFixedWidth(324)
+        self.card = None
+        QVBoxLayout(self).setContentsMargins(0, 0, 0, 0)
+
+    def _build_card(self, card):
+        root = QVBoxLayout(card)
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(8)
         top = QHBoxLayout()
@@ -506,30 +511,43 @@ class EventDetails(Popover):
         actions.setSpacing(6)
         self.done = make_button("", "PrimaryButton", icon="check")
         self.edit = make_button("", "SecondaryButton", icon="edit")
-        self.more = tool_button("more", "更多", self)
+        lang = self.page._lang
+        self.more = tool_button("more", "更多", card)
+        delete = make_icon_button("trash", pick(lang, "删除", "Delete"), parent=card)
         actions.addWidget(self.done, 1)
         actions.addWidget(self.edit, 1)
+        actions.addWidget(delete)
         actions.addWidget(self.more)
         root.addLayout(actions)
-        self.done.clicked.connect(self.complete)
-        self.edit.clicked.connect(self.edit_task)
-        self.more.clicked.connect(self.show_menu)
-
-    def complete(self):
-        self.dismiss()
-        self.page.task_complete_clicked.emit(self.task["id"])
-
-    def edit_task(self):
-        self.dismiss()
-        self.page._open_edit_dialog(self.task)
-
-    def show_menu(self):
-        pos = self.more.mapToGlobal(QPoint(0, self.more.height()))
-        self.dismiss()
-        self.page._task_menu(self.task, pos)
+        self.done.clicked.connect(lambda: card.complete_clicked.emit(card.task_id()))
+        self.edit.clicked.connect(lambda: card.edit_clicked.emit(card.task()))
+        self.more.clicked.connect(card._more)
+        delete.clicked.connect(lambda: card.delete_clicked.emit(card.task_id()))
+        task = card.task()
+        if task.get("status") not in ("todo", "in_progress") or task.get("locked"):
+            return
+        root.addWidget(make_divider())
+        hint = pick(lang, "改期预览 · 确认后生效", "Preview a move · Confirm to apply")
+        root.addWidget(make_label(hint, "Caption"))
+        moves = QHBoxLayout()
+        root.addLayout(moves)
+        for caption, signal in (
+            (pick(lang, "顺延一小时", "Move 1 hour"), card.push_later_clicked),
+            (pick(lang, "直接顺延一天", "Move 1 day"), card.push_tomorrow_clicked),
+        ):
+            button = make_button(caption)
+            button.setAccessibleName(f"{hint} · {caption}")
+            button.setToolTip(hint)
+            button.clicked.connect(lambda _checked=False, action=signal: action.emit(card.task_id()))
+            moves.addWidget(button, 1)
 
     def open_task(self, task, anchor):
-        self.task = task
+        if self.card is not None:
+            self.card.hide()
+            self.layout().removeWidget(self.card)
+            self.card.deleteLater()
+        self.card = self.page._task_card(task, self, build_content=self._build_card)
+        self.layout().addWidget(self.card)
         lang = self.page._lang
         zh, en, accent, ink, fill = CALENDARS[category(task)]
         self.label.setText(pick(lang, zh, en) + "   ·   " + str(task.get("priority") or "P2"))

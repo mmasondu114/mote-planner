@@ -523,8 +523,11 @@ def test_conversation_keeps_one_source_open_while_decoding(monkeypatch):
     monkeypatch.setattr(speech, "_transcribe_pcm", decode)
     worker = speech.VoiceDictationWorker(continuous=True)
     worker.transcribed.connect(lambda text, secs: decoded.append(text))
+    numbered = []
+    worker.turn_ready.connect(lambda index, text, secs: numbered.append((index, text)))
     worker.run()
     assert decoded == ["20", "33"]
+    assert numbered == [(1, "20"), (2, "33")]
 
 
 def test_cancel_permission_and_leave_chat(window, monkeypatch):

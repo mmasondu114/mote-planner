@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from datetime import datetime
+from time import monotonic
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -68,7 +69,7 @@ _NAV_T: dict[str, tuple[str, str]] = {
     "clear_chat_detail": ("将删除全部对话记录。日历任务会保留。", "Delete all conversation history? Your calendar tasks will be kept."),
     "cancel": ("取消", "Cancel"),
     "lang_btn": ("EN", "中文"),
-    "toast_applied": ("已应用排期提案，随时可点击顶部「撤销」回退。", "Proposal applied. Use Undo anytime to revert."),
+    "toast_applied": ("已应用变更，可撤销最近一批。", "Changes applied. You can undo the latest batch."),
     "toast_dismissed": ("已忽略该提案。", "Proposal dismissed."),
     "toast_no_undo": ("没有可撤销的排期调整。", "No schedule changes left to undo."),
     "toast_undone": ("已撤销上一次排期调整，任务已恢复。", "Reverted last schedule change."),
@@ -143,6 +144,8 @@ class MoteMainWindow(QMainWindow):
 
         self._workers: list[ApiWorker] = []
         self._busy_requests = 0
+        self._refresh_serial = 0
+        self._local_revision = 0
         self._voice_worker: VoiceDictationWorker | None = None
         self._voice_request = None
         self._voice_cancelled = False
@@ -224,7 +227,7 @@ class MoteMainWindow(QMainWindow):
             self._seg_wrap.add(name=title)
         self._seg_wrap.chosen.connect(lambda i: self.task_page.set_view(self._calendar_modes[i]))
         self._tools = GlassGroup(header)
-        self._undo_btn = self._tools.add("undo", "撤销", self._on_undo)
+        self._undo_btn = self._tools.add("undo", "撤销", lambda: self._on_undo())
         self._undo_btn.setEnabled(False)
         self._agents_btn = self._tools.add("nodes", "Agent", self.open_agent_hub)
         self._settings_btn = self._tools.add("settings", "设置", self.open_settings)
@@ -588,6 +591,8 @@ class MoteMainWindow(QMainWindow):
         self.chat_page.image_attached.connect(self._on_chat_image)
         self.chat_page.quick_signal_clicked.connect(self._on_quick_signal)
         self.chat_page.proposal_apply_clicked.connect(self._on_proposal_apply)
+        self.chat_page.proposal_undo_clicked.connect(self._on_undo)
+        self.chat_page.proposal_refresh_clicked.connect(self._on_proposal_refresh)
         self.chat_page.proposal_dismiss_clicked.connect(self._on_proposal_dismiss)
         self.chat_page.proposal_replan_clicked.connect(self._on_proposal_replan)
         self.chat_page.open_agents_requested.connect(self.open_agent_hub)
@@ -875,6 +880,7 @@ class MoteMainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ State Sync
     def _apply_bootstrap_payload(self, data: dict[str, Any]) -> None:
+        self._refresh_serial += 1
         self._tasks = list(data.get("tasks") or [])
         self._preferences = dict(data.get("preferences") or {})
         self._pet = dict(data.get("pet") or {})
@@ -882,13 +888,16 @@ class MoteMainWindow(QMainWindow):
         pending_id = (self._pending_chat or {}).get("id")
         messages = {m["id"]: m for m in data.get("messages") or [] if m["id"] != pending_id}
         for mid, failed in list(self._failed_chat.items()):
-            if mid in messages and messages[mid].get("reply_status", "complete") == "complete":
+            if ((mid in messages and messages[mid].get("reply_status", "complete") == "complete")
+                    or (mid not in messages and failed.get("_server_conflict"))):
+                # A cleared turn must not return as a local retry after a conflict.
                 del self._failed_chat[mid]
             elif mid != pending_id:
                 messages[mid] = failed
         self._messages = list(messages.values())
         self._agents = list(data.get("agents") or [])
         self._can_undo = bool(data.get("can_undo", False))
+        self.chat_page.set_undo_target(data.get("undoable_proposal_id"))
 
         self._apply_ui_mode(self._preferences.get("ui_mode"))
         self._sync_persona_from_agent()
@@ -947,7 +956,19 @@ class MoteMainWindow(QMainWindow):
         self._run_api(self.api.bootstrap, self._apply_bootstrap_payload)
 
     def _refresh_all_state(self) -> None:
-        self._run_api(self.api.bootstrap, self._apply_bootstrap_payload, set_busy=False)
+        self._refresh_serial += 1
+        serial, revision = self._refresh_serial, self._local_revision
+
+        def refreshed(data):
+            if serial != self._refresh_serial:
+                return  # A newer full read already owns this refresh.
+            if revision != self._local_revision:
+                # An edit or a new reply landed while the old GET was in flight.
+                self._refresh_all_state()
+                return
+            self._apply_bootstrap_payload(data)
+
+        self._run_api(self.api.bootstrap, refreshed, set_busy=False)
 
     def _reset_demo(self, mode: str) -> None:
         action = "demo_week" if mode == "realistic_week" else "demo_fresh"
@@ -1087,38 +1108,70 @@ class MoteMainWindow(QMainWindow):
         self._apply_nav_texts()
         self._refresh_all_state()
 
+    def _displayed_version(self, task_id: str) -> str | None:
+        return next((t.get("updated_at") for t in self._tasks if t.get("id") == task_id), None)
+
+    def _on_task_write_error(self, message: str) -> None:
+        if message.startswith(("HTTP 404:", "HTTP 409:")):
+            self._refresh_all_state()
+            message = ("任务已变化或不存在，本次修改未保存。请核对最新日历。" if self._lang == "zh" else
+                       "Task changed or is missing. No edits saved. Check the updated calendar.")
+        self.show_toast(message, tone="danger")
+
     def _on_task_edit(self, task_id: str, payload: dict[str, Any]) -> None:
+        changes = dict(payload)
+        version = changes.pop("_expected_updated_at", None) or self._displayed_version(task_id)
+        if not version:
+            self._refresh_all_state()
+            return
+
         def _done(result: dict[str, Any]) -> None:
             task = result["task"]
             for index, old in enumerate(self._tasks):
                 if old["id"] == task_id:
                     if datetime.fromisoformat(old["updated_at"]) > datetime.fromisoformat(task["updated_at"]):
                         return
+                    self._local_revision += 1
                     self._tasks[index] = task
                     self.task_page.update_task(task)
                     if old["updated_at"] != task["updated_at"]:
-                        self._mark_batch_previews_stale()
+                        self._mark_previews_stale()
                     break
             self._can_undo = result["can_undo"]
+            self.chat_page.set_undo_target(result.get("undoable_proposal_id"))
             self._undo_btn.setEnabled(self._can_undo and not self._busy_requests)
             self._sync_pet(result["pet"])
             self.show_toast(_tr("toast_task_updated", self._lang))
 
-        self._run_api(lambda: self.api.update_task(task_id, payload, include_state=True), _done, set_busy=False)
+        self._run_api(
+            lambda: self.api.update_task(task_id, changes, include_state=True, expected_updated_at=version),
+            _done, set_busy=False, on_error=self._on_task_write_error,
+        )
 
-    def _on_task_delete(self, task_id: str) -> None:
+    def _on_task_delete(self, task_id: str, version: str) -> None:
         def _done(_res: dict[str, Any]) -> None:
             self.show_toast(_tr("toast_task_deleted", self._lang))
             self._refresh_all_state()
 
-        self._run_api(lambda: self.api.delete_task(task_id), _done)
+        def _failed(message: str) -> None:
+            if message.startswith(("HTTP 404:", "HTTP 409:")):
+                self._refresh_all_state()
+                message = ("任务已变化或不存在，未删除。请核对最新日历。" if self._lang == "zh" else
+                           "Task changed or is missing. Nothing was deleted. Check the updated calendar.")
+            self.show_toast(message, tone="danger")
+
+        self._run_api(lambda: self.api.delete_task(task_id, expected_updated_at=version), _done, on_error=_failed)
 
     def _on_task_complete_toggle(self, task_id: str) -> None:
         existing = next((t for t in self._tasks if t.get("id") == task_id), None)
-        if existing and existing.get("status") == "done":
+        if not existing or not existing.get("updated_at"):
+            self._refresh_all_state()
+            return
+        version = existing["updated_at"]
+        if existing.get("status") == "done":
             self._run_api(
-                lambda: self.api.update_task(task_id, {"status": "todo"}),
-                lambda _: self._refresh_all_state(),
+                lambda: self.api.update_task(task_id, {"status": "todo"}, expected_updated_at=version),
+                lambda _: self._refresh_all_state(), on_error=self._on_task_write_error,
             )
             return
 
@@ -1129,12 +1182,18 @@ class MoteMainWindow(QMainWindow):
                 self._sync_pet(res["pet"])
             self._refresh_all_state()
 
-        self._run_api(lambda: self.api.toggle_complete(task_id), _done)
+        self._run_api(lambda: self.api.toggle_complete(task_id, expected_updated_at=version), _done,
+                      on_error=self._on_task_write_error)
 
     def _on_task_early_complete(self, task_id: str) -> None:
         """Per-task '提前完成': completes this task & celebrates."""
+        version = self._displayed_version(task_id)
+        if not version:
+            self._refresh_all_state()
+            return
+
         def _run() -> dict[str, Any]:
-            self.api.toggle_complete(task_id)
+            self.api.toggle_complete(task_id, expected_updated_at=version)
             return self.api.bootstrap()
 
         def _done(boot: dict[str, Any]) -> None:
@@ -1143,44 +1202,21 @@ class MoteMainWindow(QMainWindow):
             self.task_page.set_pet_expression("happy", hold_seconds=3.8)
             self.show_toast(_tr(self._mkey("toast_early_done"), self._lang))
 
-        self._run_api(_run, _done)
+        self._run_api(_run, _done, on_error=self._on_task_write_error)
 
     def _on_task_push_tomorrow(self, task_id: str) -> None:
-        """Per-task '推到明天': proposes & applies atomically with 1-click Undo enabled."""
-        def _run() -> dict[str, Any]:
-            res = self.api.quick_replan("push_tomorrow", extra={"task_id": task_id}, language=self._lang)
-            prop = res.get("proposal")
-            if isinstance(prop, dict) and prop.get("id") and prop.get("status") == "pending":
-                self.api.apply_proposal(prop["id"])
-            return self.api.bootstrap()
-
-        def _done(boot: dict[str, Any]) -> None:
-            self._apply_bootstrap_payload(boot)
-            self.show_toast(_tr("toast_pushed_tomorrow", self._lang))
-
-        self._run_api(_run, _done, thinking_pet=True)
+        self._on_quick_signal("push_tomorrow", {"task_id": task_id})
 
     def _on_task_push_later(self, task_id: str) -> None:
-        """Per-task '推到后面': pushes task to a later open slot with 1-click Undo enabled."""
-        def _run() -> dict[str, Any]:
-            res = self.api.quick_replan(
-                "push_later",
-                extra={"task_id": task_id, "minutes_delta": 60},
-                language=self._lang,
-            )
-            prop = res.get("proposal")
-            if isinstance(prop, dict) and prop.get("id") and prop.get("status") == "pending":
-                self.api.apply_proposal(prop["id"])
-            return self.api.bootstrap()
-
-        def _done(boot: dict[str, Any]) -> None:
-            self._apply_bootstrap_payload(boot)
-            self.show_toast(_tr("toast_pushed_later", self._lang))
-
-        self._run_api(_run, _done, thinking_pet=True)
+        self._on_quick_signal("push_later", {"task_id": task_id, "minutes_delta": 60})
 
     def _on_task_lock_toggle(self, task_id: str) -> None:
-        self._run_api(lambda: self.api.toggle_lock(task_id), lambda _: self._refresh_all_state())
+        version = self._displayed_version(task_id)
+        if not version:
+            self._refresh_all_state()
+            return
+        self._run_api(lambda: self.api.toggle_lock(task_id, expected_updated_at=version),
+                      lambda _: self._refresh_all_state(), on_error=self._on_task_write_error)
 
     def _open_next_steps(self) -> None:
         if self._busy_requests:
@@ -1191,11 +1227,13 @@ class MoteMainWindow(QMainWindow):
                             if self._lang == "zh" else "Capture a task first. Future locked appointments are excluded.")
             return
         can_time = self._ui_mode == "standard" and self._preferences.get("layout_preset") != "focus_wide"
+        versions = {task["id"]: task["updated_at"] for task in tasks}
         dialog = NextStepsDialog(tasks, self._lang, self, can_time=can_time)
 
         def save(task_id, patch, start):
             def work():
-                result = self.api.update_task(task_id, patch, include_state=True)
+                result = self.api.update_task(task_id, patch, include_state=True,
+                                              expected_updated_at=versions[task_id])
                 return result, self.api.bootstrap()
 
             def saved(payload):
@@ -1214,7 +1252,14 @@ class MoteMainWindow(QMainWindow):
                 else:
                     self.show_toast("步骤已保存" if self._lang == "zh" else "Steps saved")
 
-            self._run_api(work, saved, on_error=dialog.show_error)
+            def failed(message):
+                if message.startswith(("HTTP 404:", "HTTP 409:")):
+                    self._refresh_all_state()
+                    message = ("任务已变化，步骤未保存。请关闭后重新打开。" if self._lang == "zh" else
+                               "Task changed. Steps were not saved. Close and reopen this dialog.")
+                dialog.show_error(message)
+
+            self._run_api(work, saved, on_error=failed)
 
         dialog.save_requested.connect(save)
         dialog.exec()
@@ -1222,20 +1267,29 @@ class MoteMainWindow(QMainWindow):
 
     def _on_task_focus(self, task_id: str, *, from_timer: bool = False) -> None:
         existing = next((t for t in self._tasks if t.get("id") == task_id), None)
-        if self._ui_mode == "standard" and not from_timer and existing:
-            self.task_page.focus_card().start_for_task(existing)
+        if not existing or not existing.get("updated_at"):
+            self._refresh_all_state()
+            return
+        version = existing["updated_at"]
 
         def _run() -> dict[str, Any]:
-            if existing and existing.get("status") == "todo":
-                self.api.update_task(task_id, {"status": "in_progress"})
+            if existing.get("status") == "todo":
+                self.api.update_task(task_id, {"status": "in_progress"}, expected_updated_at=version)
             return self.api.interact_pet("focus_start")
 
         def _done(pet: dict[str, Any]) -> None:
+            if self._ui_mode == "standard" and not from_timer:
+                self.task_page.focus_card().start_for_task(existing)
             self._sync_pet(pet)
             self.show_toast(_tr(self._mkey("toast_focus_start"), self._lang))
             self._refresh_all_state()
 
-        self._run_api(_run, _done)
+        def _failed(message: str) -> None:
+            if from_timer:
+                self.task_page.focus_card().stop_timer()
+            self._on_task_write_error(message)
+
+        self._run_api(_run, _done, on_error=_failed)
 
     # ------------------------------------------------------------------ Companion Pet Actions
     def _pat_overview(self):
@@ -1295,6 +1349,7 @@ class MoteMainWindow(QMainWindow):
             self.task_page.set_pet_expression("surprised", hold_seconds=4.0)
 
         def _done(res: dict[str, Any]) -> None:
+            self._local_revision += 1
             self._show_area(1)
             for key in ("user_message", "assistant_message"):
                 if res.get(key):
@@ -1316,11 +1371,10 @@ class MoteMainWindow(QMainWindow):
             thinking_pet=True,
         )
 
-    def _mark_batch_previews_stale(self) -> None:
+    def _mark_previews_stale(self) -> None:
         for message in self._messages:
             proposal = message.get("proposal")
-            if (proposal and proposal["status"] == "pending" and not proposal.get("stale")
-                    and proposal.get("compliance") is None):
+            if proposal and proposal["status"] == "pending" and not proposal.get("stale"):
                 proposal["stale"] = True
                 self.chat_page.update_proposal(proposal)
 
@@ -1357,10 +1411,25 @@ class MoteMainWindow(QMainWindow):
 
         self._run_api(refresh, self._apply_bootstrap_payload, on_error=failed)
 
+    def _on_proposal_refresh(self, proposal_id: str) -> None:
+        if self._busy_requests:
+            return
+
+        def _refresh():
+            self.api.refresh_proposal(proposal_id)
+            return self.api.bootstrap()
+
+        self._run_api(_refresh, self._apply_bootstrap_payload, on_error=self._on_proposal_error, thinking_pet=True)
+
     def _on_proposal_apply(self, proposal_id: str) -> None:
+        if self._busy_requests:
+            return
+
         def _done(res: dict[str, Any]) -> None:
+            self._local_revision += 1
             self._tasks = list(res.get("tasks") or [])
             self._can_undo = bool(res.get("can_undo", False))
+            self.chat_page.set_undo_target(res.get("undoable_proposal_id"))
             self._undo_btn.setEnabled(self._can_undo and not self._busy_requests)
             updated_prop = res.get("proposal")
             if updated_prop:
@@ -1376,7 +1445,7 @@ class MoteMainWindow(QMainWindow):
             changed = [d.get("task_id") for d in (updated_prop or {}).get("diffs", [])]
             by_id = {t["id"]: t for t in self._tasks}
             target = next((tid for tid in changed if tid in by_id), None)
-            if target:
+            if target and not (self._zoom == 1 and (updated_prop or {}).get("refreshable")):
                 self._show_area(0)
                 self.task_page.reveal_task(by_id[target])
 
@@ -1390,7 +1459,11 @@ class MoteMainWindow(QMainWindow):
         self._run_api(lambda: self.api.apply_proposal(proposal_id), _done, on_error=self._on_proposal_error)
 
     def _on_proposal_dismiss(self, proposal_id: str) -> None:
+        if self._busy_requests:
+            return
+
         def _done(res: dict[str, Any]) -> None:
+            self._local_revision += 1
             updated_prop = res.get("proposal")
             if updated_prop:
                 for msg in self._messages:
@@ -1409,21 +1482,33 @@ class MoteMainWindow(QMainWindow):
             return
         self._on_undo()
 
-    def _on_undo(self) -> None:
+    def _on_undo(self, proposal_id: str | None = None) -> None:
         if not self._can_undo or self._busy_requests:
+            return
+        # Bind toolbar and shortcut undo to what the user actually saw, too.
+        proposal_id = proposal_id or self.chat_page.undo_target()
+        if not proposal_id:
+            self._refresh_all_state()
             return
 
         def _done(res: dict[str, Any]) -> None:
+            self._local_revision += 1
+            prior = {task["id"]: task.get("scheduled_start") for task in self._tasks}
             self._tasks = list(res.get("tasks") or [])
             self._can_undo = bool(res.get("can_undo", False))
+            self.chat_page.set_undo_target(res.get("undoable_proposal_id"))
             self._undo_btn.setEnabled(self._can_undo and not self._busy_requests)
             self.task_page.set_tasks(self._tasks)
+            restored = next((task for task in self._tasks if task.get("scheduled_start")
+                             and task["scheduled_start"] != prior.get(task["id"])), None)
+            if restored and self._zoom != 1:
+                self.task_page.reveal_task(restored)
             if res.get("pet"):
                 self._sync_pet(res["pet"])
             self.show_toast(_tr("toast_undone" if res["undone"] else "toast_no_undo", self._lang))
             self._refresh_all_state()
 
-        self._run_api(self.api.undo_schedule, _done)
+        self._run_api(lambda: self.api.undo_schedule(proposal_id), _done, on_error=self._on_proposal_error)
 
     # ------------------------------------------------------------------ Page 2: Multimodal AI Chat
     def _add_chat_task(self, day):
@@ -1436,9 +1521,11 @@ class MoteMainWindow(QMainWindow):
 
     def _open_chat_task(self, task_id: str) -> None:
         task = next((t for t in self._tasks if t["id"] == task_id), None)
+        if not task:
+            self.show_toast("任务已不在日历中。" if self._lang == "zh" else "This task is no longer on the calendar.")
+            return
         self._show_area(0)
-        if task:
-            self.task_page.reveal_task(task)
+        self.task_page.reveal_task(task, inspect=True)
 
     def _on_chat_send(self, text: str) -> None:
         self._send_chat_message(text, "text")
@@ -1482,6 +1569,7 @@ class MoteMainWindow(QMainWindow):
         def sent(result):
             if self._pending_chat is not pending:
                 return
+            self._local_revision += 1
             self._pending_chat = None
             self._failed_chat.pop(mid, None)
             self.chat_page.set_replying(False)
@@ -1502,12 +1590,15 @@ class MoteMainWindow(QMainWindow):
             self.chat_page.set_replying(False)
             detail = message.partition(": ")[2] if message.startswith("HTTP ") else message
             failure = dict(pending, reply_status="failed", reply_error=detail[:300], _attachment=attachment)
-            if self._voice_chat and mode == "voice":
+            conflict = message.startswith("HTTP 409:")
+            if conflict:
+                failure["_server_conflict"] = True
+            if self._voice_chat and (mode == "voice" or conflict):
                 self._cancel_voice()
             self._failed_chat[mid] = failure
             self._messages.append(failure)
             self.chat_page.set_messages(self._messages)
-            if message.startswith("HTTP 409"):
+            if conflict:
                 self._refresh_all_state()
 
         self._run_api(send, sent, on_error=failed, thinking_pet=True)
@@ -1609,9 +1700,11 @@ class MoteMainWindow(QMainWindow):
                 self._restore_voice()
                 return
             self._voice_chat = continuous
-            self._start_voice_worker(
-                VoiceDictationWorker(lang=self._lang, parent=self, continuous=continuous)
-            )
+            if continuous:
+                worker = VoiceDictationWorker(lang=self._lang, parent=self, continuous=True)
+            else:
+                worker = VoiceDictationWorker(lang=self._lang, parent=self)
+            self._start_voice_worker(worker)
 
         def _denied(reason: str) -> None:
             if self._voice_request is not request:
@@ -1635,7 +1728,13 @@ class MoteMainWindow(QMainWindow):
         worker.status_changed.connect(self._voice_status)
         if hasattr(worker, "level_changed"):
             worker.level_changed.connect(self._voice_level)
-        worker.transcribed.connect(self._voice_text)
+        self._last_voice_sequence = 0
+        self._legacy_voice_events = {}
+        if self._voice_chat and hasattr(worker, "turn_ready"):
+            # Connect only one signal. The worker also serves older observers.
+            worker.turn_ready.connect(self._voice_turn_ready)
+        else:
+            worker.transcribed.connect(self._voice_text)
         worker.failed.connect(self._voice_failed)
         worker.finished.connect(self._voice_finished)
         worker.finished.connect(worker.deleteLater)
@@ -1662,13 +1761,35 @@ class MoteMainWindow(QMainWindow):
         ):
             self.chat_page.set_level(level)
 
+    def _voice_turn_ready(self, sequence, transcript, elapsed):
+        if self.sender() is not self._voice_worker or self._voice_cancelled or not self._voice_chat:
+            return
+        if sequence <= self._last_voice_sequence:
+            return
+        self._last_voice_sequence = sequence
+        self._queue_voice_text(transcript)
+
     def _voice_text(self, transcript, elapsed):
         if self.sender() is not self._voice_worker or self._voice_cancelled:
             return
         if not self._voice_chat:
+            if self._last_voice_sequence:
+                return
+            self._last_voice_sequence = 1
             self._abort_voice.setEnabled(False)
             self.chat_page.input_bar.accept_transcript(transcript)
             return
+        # Legacy continuous providers have no event ID. Coalesce short retries
+        # in this worker only. Numbered speech segments never use this heuristic.
+        now = monotonic()
+        self._legacy_voice_events = {k: t for k, t in self._legacy_voice_events.items() if now - t < 3}
+        event = (transcript.strip(), elapsed)
+        if event in self._legacy_voice_events:
+            return
+        self._legacy_voice_events[event] = now
+        self._queue_voice_text(transcript)
+
+    def _queue_voice_text(self, transcript):
         if transcript.strip():
             self._voice_turns.append(transcript.strip())
             self._send_next_voice_turn()
@@ -1726,6 +1847,7 @@ class MoteMainWindow(QMainWindow):
         def _done(_res: dict[str, Any]) -> None:
             self._pending_chat = None
             self._failed_chat.clear()
+            self._local_revision += 1
             self._messages = []
             self.chat_page.set_messages([])
             self._apply_nav_texts()
@@ -2003,7 +2125,7 @@ class MoteMainWindow(QMainWindow):
             workers.append(self._voice_worker)
             self._voice_worker = None
         for w in workers:
-            for sig_name in ("succeeded", "failed", "transcribed", "fallback_ready", "status_changed", "level_changed"):
+            for sig_name in ("succeeded", "failed", "transcribed", "turn_ready", "fallback_ready", "status_changed", "level_changed"):
                 sig = getattr(w, sig_name, None)
                 if sig is not None:
                     try:

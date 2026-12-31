@@ -71,6 +71,8 @@ Exports:
   - Signals: `signal_triggered = Signal(str, dict)` (emits `(signal_name, extra_payload)`)
   - Methods: `set_language(self, lang: str) -> None`, `set_energy_mode(self, mode: str) -> None`
   - Buttons for all 5 signals: `running_late` (+45m default or quick choice), `low_energy`, `urgent_dropin` (opens `UrgentDropInDialog`), `finished_early`, `push_tomorrow`.
+- The current day and week views use `EventButton`. The event menu sends its task ID and requests a preview before either postponement action. The Delete key and the delete menu item open the same confirmation dialog with Cancel as the default.
+- In the three-column view, quick actions are `QAction` entries under the chat composer's plus button. The sidebar's quick capture opens the review dialog.
 - `TaskCardWidget(QFrame)`:
   - Signals: `complete_clicked = Signal(str)`, `lock_clicked = Signal(str)`, `edit_clicked = Signal(dict)`, `delete_clicked = Signal(str)`, `focus_clicked = Signal(str)`
   - Constructor: `__init__(self, task: dict, lang: str = "zh", parent=None)`
@@ -98,11 +100,11 @@ Exports:
 ### 4. `desktop/ui/chat_widgets.py`
 Exports:
 - `ProposalDiffCard(QFrame)`:
-  - Signals: `apply_clicked = Signal(str)`, `dismiss_clicked = Signal(str)`
+  - Signals: `apply_clicked = Signal(str)`, `dismiss_clicked = Signal(str)`, `undo_clicked = Signal(str)`, `refresh_clicked = Signal(str)`
   - Constructor: `__init__(self, proposal: dict, lang: str = "zh", parent=None)`
-  - Displays proposal summary, status badge, before->after diff rows with color-coded tags, **MACP Compliance Shield** section (agent name, score `XX/100`, JSON repair badge, expandable/visible list of violations caught & resolved), and `Apply Plan` / `Dismiss` buttons (disabled/styled nicely when already applied/dismissed/undone).
+  - Shows the proposal state and affected tasks. Pending changes offer review and dismissal. Deletions name the affected task and use an explicit confirmation. A stale chat preview must be refreshed and confirmed again. Only the latest eligible card offers Undo. A newer task edit or reply takes precedence over an in-flight background reload.
 - `ChatBubbleWidget(QFrame)`:
-  - Signals: `proposal_apply_clicked = Signal(str)`, `proposal_dismiss_clicked = Signal(str)`
+  - Signals: `proposal_apply_clicked = Signal(str)`, `proposal_dismiss_clicked = Signal(str)`, `proposal_undo_clicked = Signal(str)`, `proposal_refresh_clicked = Signal(str)`
   - Displays user (right-aligned soft teal bubble) or assistant (left-aligned crisp white card bubble) message, input-mode pill (`Text`, `Voice`, `Photo`, `Quick Signal`), optional image thumbnail preview (from base64 or path), and optional `ProposalDiffCard`.
 - `MultimodalInputBar(QFrame)`:
   - Signals:

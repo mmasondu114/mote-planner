@@ -416,6 +416,9 @@ class VoiceDictationWorker(QThread):
     status_changed = Signal(str)
     level_changed = Signal(float)
     transcribed = Signal(str, float)
+    # Each independent speech segment gets its own sequence, even when two
+    # consecutive utterances have identical text and duration.
+    turn_ready = Signal(int, str, float)
     failed = Signal(str)
     fallback_ready = Signal(str)  # kept for legacy signal disconnect cleanup
 
@@ -484,6 +487,7 @@ class VoiceDictationWorker(QThread):
         self.stage = "init"
         source = threading.Thread(target=capture, name="MoteVoiceInput", daemon=True)
         source.start()
+        sequence = 0
         try:
             while not self._cancel:
                 pcm = turns.get()
@@ -493,7 +497,10 @@ class VoiceDictationWorker(QThread):
                     raise RuntimeError(str(pcm)) from pcm
                 text = _transcribe_pcm(pcm, root)
                 if not self._cancel and any(ch.isalnum() for ch in text):
-                    self.transcribed.emit(text, len(pcm) / (SAMPLE_RATE * 2))
+                    sequence += 1
+                    seconds = len(pcm) / (SAMPLE_RATE * 2)
+                    self.turn_ready.emit(sequence, text, seconds)
+                    self.transcribed.emit(text, seconds)  # legacy observers
         finally:
             self._stop_event.set()
             source.join()

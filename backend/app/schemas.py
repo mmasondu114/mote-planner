@@ -241,7 +241,8 @@ class AgentOperation(Model):
 class ProposalDiffItem(Model):
     task_id: str
     title: str
-    change_type: Literal["added", "rescheduled", "updated", "completed", "split", "conflict_flagged"]
+    before_title: str | None = None
+    change_type: Literal["added", "rescheduled", "updated", "deleted", "completed", "split", "conflict_flagged"]
     before_summary: str
     after_summary: str
     risk_flag: RiskFlag = "none"
@@ -278,7 +279,21 @@ class ScheduleProposal(Model):
     batch_start: Timestamp | None = None
     replaced_by: str | None = None
     stale: bool = False
+    refreshable: bool = False
     created_at: Timestamp = Field(default_factory=local_now)
+
+    def timing_expired(self) -> bool:
+        """Only a boundary crossed since planning can invalidate a preview.
+
+        A slot offered for "now" is still reviewable until its end. An overdue
+        deadline already shown as a conflict is not a new change.
+        """
+        now = local_now()
+        return any(
+            moment is not None and self.created_at < moment <= now
+            for operation in self.operations
+            for moment in (operation.scheduled_start, operation.scheduled_end, operation.deadline)
+        )
 
 
 class ChatMessage(Model):
@@ -410,10 +425,14 @@ class PetPreferences(Model):
     pet: PetState
 
 
-class Bootstrap(PetPreferences, TaskList):
+class BootstrapV1(PetPreferences, TaskList):
     messages: list[ChatMessage]
     agents: list[AgentConfig]
     can_undo: bool
+
+
+class Bootstrap(BootstrapV1):
+    undoable_proposal_id: str | None = None
 
 
 class AutoScheduleResponse(Model):
@@ -454,11 +473,17 @@ class ProposalResponse(Model):
 class ApplyResponse(TaskList, ProposalResponse):
     pet: PetState
     can_undo: bool
+    undoable_proposal_id: str | None = None
+
+
+class UndoRequest(Model):
+    expected_proposal_id: Nonblank | None = None
 
 
 class UndoResponse(TaskList):
     pet: PetState
     can_undo: bool
+    undoable_proposal_id: str | None = None
     undone: bool
 
 
@@ -472,6 +497,7 @@ class CompleteResponse(TaskResponse):
 
 class TaskEditResponse(CompleteResponse):
     can_undo: bool
+    undoable_proposal_id: str | None = None
 
 
 class DeletedResponse(Model):

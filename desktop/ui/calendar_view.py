@@ -1363,7 +1363,7 @@ class CalendarView(QWidget):
             for button, _, _ in self.head._buttons
         )
 
-    def reveal(self, task):
+    def reveal(self, task, *, inspect=False):
         if self.mode in ("year", "month"):
             self.drill.emit(task_day(task, now_local().date()), "day")
         if self.mode == "agenda":
@@ -1373,7 +1373,7 @@ class CalendarView(QWidget):
                 if btn.slot:
                     self.scroll.ensureWidgetVisible(btn, 0, 48)
                 btn.setFocus(Qt.FocusReason.OtherFocusReason)
-                if self.mode == "day":
+                if self.mode == "day" or inspect:
                     self.inspect.emit(task, btn)
                 return
         if self.mode in ("day", "week") and not task.get("scheduled_start"):

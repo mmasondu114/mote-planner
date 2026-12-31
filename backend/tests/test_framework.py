@@ -481,6 +481,7 @@ def test_local_cli_cmd_uses_stdin_handles_shims_ps1_and_url_encoding(monkeypatch
     tools = discovery.discover_local_agents()
     ep = next(t["endpoint_url"] for t in tools if t["tool_id"] == "gemini")
     assert adapters._parse_local_cli_endpoint(ep) == ("agy", str(tricky))
+    assert adapters._parse_local_cli_endpoint(f"local://agy?path={tricky}") == ("agy", str(tricky))
 
     # Legacy unencoded Windows path matches newly percent-encoded discovery endpoint in check_connection.
     plain = tmp_path / "agy.exe"

@@ -10,7 +10,7 @@ from time import perf_counter
 from pydantic import ValidationError
 
 from .. import scheduler
-from ..intake import chat_plan_start, chat_plan_window, chat_wants_split, parse_tasks
+from ..intake import chat_plan_start, chat_plan_window, chat_wants_split, normalize_chat_end_limits, parse_tasks
 from ..schemas import AgentOperation, ComplianceReport, ComplianceViolation, TaskDraft
 from .adapters import ADAPTERS, AgentError, asks_for_new_plan, chat_blocks_tasks, chat_wants_tasks, explicit_delete, reference_plan
 from .protocol import AgentActionPlan, build_context_snapshot
@@ -110,10 +110,22 @@ class ConstraintEnforcer:
         match = re.search(r" \(part \d+\)$", task.title)
         if not match:
             return False
+        content = self.request.get("content", "").strip()
+        if content in {"写入", "确认", "确认写入"}:
+            content = next((msg["content"] for msg in reversed(self.request.get("history", []))
+                            if msg.get("role") == "user"), "")
+        if not re.search(r"合并|不要拆开|不要拆分|\bmerge\b|\bcombine\b", content, re.I):
+            return False
         base = task.title[:match.start()]
-        deleted = {op.task_id for op in proposed if op.op == "DELETE_TASK"}
-        return any(t.id not in deleted and (t.title == base or t.title.startswith(base + " (part "))
-                   for t in self.context.tasks)
+        group = {t.id: t for t in self.context.tasks
+                 if t.title == base or re.fullmatch(re.escape(base) + r" \(part \d+\)", t.title)}
+        deleted = {op.task_id for op in proposed if op.op == "DELETE_TASK" and op.task_id in group}
+        remaining = group.keys() - deleted
+        if len(remaining) != 1 or any(t.locked for t in group.values()):
+            return False
+        survivor, = remaining
+        updates = [op for op in proposed if op.task_id == survivor and op.op == "UPDATE_TASK"]
+        return len(updates) == 1 and updates[0].estimated_minutes == sum(t.estimated_minutes for t in group.values())
 
     def record(self, rule, severity, problem, resolution):
         entry = ComplianceViolation(rule_id=rule, severity=severity, message=problem, resolution=resolution)
@@ -125,6 +137,16 @@ class ConstraintEnforcer:
         ops = []
         reroute_locked = False
         proposed = scheduler.ensure_operation_ids(candidate.operations)
+        if self.request["kind"] == "chat":
+            # A blocked deletion must not leave behind the other half of a merge or mixed command.
+            by_id = {t.id: t for t in tasks}
+            for op in proposed:
+                if op.op != "DELETE_TASK":
+                    continue
+                task = by_id.get(op.task_id)
+                if not (explicit_delete(self.request, task, tasks) or self._is_merge_part_delete(task, proposed)):
+                    self.record("NON_DESTRUCTIVE_GUARD", "blocked", "Unrequested deletion.", "Kept the whole plan unchanged.")
+                    return [], tasks, prefs
         fixed = {op.task_id for op in proposed if op.fixed_start}
         if fixed:
             if self.strict:
@@ -145,9 +167,8 @@ class ConstraintEnforcer:
         for op in proposed:
             task = next((t for t in tasks if t.id == op.task_id), None)
             if self.strict:
-                destructive = (op.op == "DELETE_TASK"
-                               and not explicit_delete(self.request, task, self.context.tasks)
-                               and not self._is_merge_part_delete(task, proposed))
+                # Chat deletion was checked against the entire original batch before projecting it.
+                destructive = op.op == "DELETE_TASK" and self.request["kind"] != "chat"
                 explicit_refix = (self.request["kind"] == "chat" and bool(op.fixed_start)
                                   and op.op in {"UPDATE_TASK", "RESCHEDULE_TASK"})
                 locked = (task and (task.locked or task.id in fixed_seen) and not explicit_refix and op.op in
@@ -190,14 +211,21 @@ class ConstraintEnforcer:
         if not self.strict or (not ops and not reroute_locked):
             return ops, tasks, prefs
         check_prefs = prefs.model_copy(update={"preferred_window": self.window_override}) if self.window_override else prefs
-        late = [t for t in tasks if t.status in scheduler.OPEN and not t.locked and t.deadline
-                and t.scheduled_end and t.scheduled_end > t.deadline]
         existing_ids = {t.id for t in self.context.tasks}
         only_creates = (self.request["kind"] == "chat" and bool(ops) and not reroute_locked
                         and all(op.op in {"CREATE_TASK", "RESCHEDULE_TASK", "SPLIT_TASK", "FLAG_CONFLICT"}
                                 and op.task_id not in existing_ids for op in ops))
-        check_tasks = [t.model_copy(update={"locked": True}) if (only_creates and t.id in existing_ids) else t
-                       for t in tasks]
+        # Fitting an unscheduled addition must not repack every existing event in
+        # a mixed command. A rename, note or priority edit keeps its original slot.
+        fixed_existing = set()
+        if self.request["kind"] == "chat":
+            slot_fields = {"fixed_start", "scheduled_start", "scheduled_end", "estimated_minutes", "deadline"}
+            movable = {op.task_id for op in ops if op.op in {"RESCHEDULE_TASK", "SPLIT_TASK", "FLAG_CONFLICT"}
+                       or (op.op == "UPDATE_TASK" and op.model_fields_set & slot_fields)}
+            fixed_existing = existing_ids - movable
+        check_tasks = [t.model_copy(update={"locked": True}) if t.id in fixed_existing else t for t in tasks]
+        late = [t for t in check_tasks if t.status in scheduler.OPEN and not t.locked and t.deadline
+                and t.scheduled_end and t.scheduled_end > t.deadline]
         capacity = (scheduler.schedule_violations(check_tasks, check_prefs, now, enforce_max_block=self.split_blocks)
                     if ops or reroute_locked else {})
         created = {op.task_id for op in ops if op.op == "CREATE_TASK"}
@@ -284,6 +312,9 @@ class ConstraintEnforcer:
                     op.op == "CREATE_TASK" for op in reference_plan(self.context, self.request).operations):
                 return "The request did not ask to add tasks."
             requested = parse_tasks(self.request["content"], now=self.context.now_iso, chat=True)
+            if normalize_chat_end_limits(self.request["content"]) != self.request["content"]:
+                if Counter(d.deadline for d in requested if d.deadline) - Counter(op.deadline for op in creates):
+                    return "Preserve the user's requested end limits using deadline."
             req_times = [d.fixed_start for d in requested if d.fixed_start]
             if req_times:
                 has_day = bool(re.search(r"\d{4}-\d{1,2}-\d{1,2}|\d{1,2}月\d{1,2}[日号]|今天|明天|后天|今早|明早|明晚|后晚|周[一二三四五六日天]|tomorrow|today|next ", self.request["content"], re.I))
@@ -357,13 +388,8 @@ class ConstraintEnforcer:
                 summary = candidate.assistant_message
                 if self.strict and any(v.rule_id != "SCHEMA_REPAIR" for v in self.violations[prior_violations:]) and operations:
                     # The original prose may claim that a now-blocked action was performed.
-                    if self.request["kind"] == "chat":
-                        summary = ("Updated the calendar with the corrected plan (undoable)."
-                                   if self.request.get("language") == "en"
-                                   else "已按校正后的计划更新日历（可撤销）。")
-                    else:
-                        summary = ("Review the corrected schedule proposal." if self.request.get("language") == "en"
-                                   else "请确认已校正的计划草案。")
+                    summary = ("Review the corrected schedule proposal." if self.request.get("language") == "en"
+                               else "请确认已校正的计划草案。")
                 accepted = True
                 break
             except (AgentError, ValueError, RecursionError, OverflowError) as exc:

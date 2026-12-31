@@ -31,7 +31,7 @@ flowchart TD
     L3 -->|"Schema Error or Invariant Violation"| Repair["Targeted Diagnostic Repair Prompt / Deterministic Solver Fallback"]
     Repair --> L3
     L3 -->|"Verified Action Plan + ComplianceReport"| L4["Layer 4: Staged Proposal Diff & Snapshot Undo"]
-    L4 -->|"User 1-Click Apply"| State["SQLite Schedule State + Mote Pet Mood"]
+    L4 -->|"New tasks only or confirmed changes"| State["SQLite Schedule State + Mote Pet Mood"]
     L3 --> L5["Layer 5: 5-Case Parity Benchmark Suite"]
 ```
 
@@ -67,8 +67,8 @@ Every proposed operation passes through hard invariants before reaching the user
 6. **`REPAIR_AND_FALLBACK`**: When an external agent still emits broken output after targeted repair diagnostics, the deterministic reference solver steps in gracefully so the user always gets a valid, actionable proposal—while the `ComplianceReport` transparently records every violation caught and repaired.
 
 ### Layer 4 — Transactional Staged Proposals & 1-Click Undo
-- Agent output is staged as a `ScheduleProposal` with clear **Before → After** diffs (`ProposalDiffItem[]`) and a visible **MACP Compliance Shield** (`score: 0–100`, `violations[]`, `latency_ms`).
-- Applying a proposal persists a full schedule snapshot to SQLite; clicking **Undo** restores the exact prior state atomically.
+- Each `ScheduleProposal` carries `ProposalDiffItem[]` and a compliance report for agent plans. The chat UI shows the affected tasks. Clear additions can apply immediately. Changes to existing tasks require one confirmation for the entire batch.
+- Applying a proposal persists a full schedule snapshot in SQLite. The latest card can undo its own batch with a transactionally checked proposal ID. Manual task changes invalidate prior snapshots.
 
 ### Layer 5 — Standardized 5-Case Parity Benchmark (`POST /api/agents/{id}/benchmark`)
 To prove and measure cross-agent equivalence empirically, Mote ships with a built-in 5-scenario conformance benchmark executed on an isolated synthetic state:

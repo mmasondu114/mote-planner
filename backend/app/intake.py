@@ -210,15 +210,28 @@ def _spoken_number(match: re.Match) -> str:
 
 
 _DUE = re.compile(r"截止|之前|以前|[点时分\d]前|\b(?:due|by|before|ddl)\b", re.I)
+_CHAT_END_LIMIT = re.compile(
+    r"(?:(?P<zh>不要超过|不要晚于|别超过|别晚于|不超过|不晚于)"
+    r"|\b(?:(?:don['’]t|do not)\s+(?:go (?:past|over|beyond)|exceed|finish after|end after)|no later than|not later than)\b)"
+    r"\s*(?P<clock>" + _CLOCK.pattern + r"|[零一二两三四五六七八九十]+点(?:半)?)"
+    r"(?=\s*(?:$|[,，、;；。.!?！？]|\b(?:and|then)\b))", re.I)
+
+
+def normalize_chat_end_limits(text: str) -> str:
+    """Honor an upper clock limit without changing unrelated negative instructions."""
+    return _CHAT_END_LIMIT.sub(lambda m: ("截止" if m["zh"] else "by ") + m["clock"], text)
 
 
 def chat_plan_start(text: str, now: datetime) -> datetime:
     """A plan for tomorrow should not fill today's open blocks."""
     days = {m[0] for m in _DAY.finditer(text)}
-    if len(days) == 1 and not _DUE.search(text):
+    has_end_limit = normalize_chat_end_limits(text) != text
+    if len(days) == 1 and (has_end_limit or not _DUE.search(text)):
         day, _ = _deadline(days.pop(), now)
         if day:
-            return max(now, day.replace(hour=0, minute=0, second=0, microsecond=0))
+            hour = 18 if has_end_limit and re.search(
+                r"今晚|明晚|后晚|\b(?:tonight|tomorrow (?:evening|night))\b", text, re.I) else 0
+            return max(now, day.replace(hour=hour, minute=0, second=0, microsecond=0))
     return now
 
 
@@ -249,6 +262,7 @@ def parse_tasks(text: str, language: str | None = None, now: datetime | None = N
     # Normalize before splitting so a comma-separated duration stays attached to its task.
     text = re.sub(r"(?<![\d.])(\d{1,5})(?:个半小时|个?小时半)", r"\1.5小时", text)
     text = text.replace("半个小时", "半小时")
+    text = normalize_chat_end_limits(text)
     # Preserve a labelled requirements field (including its internal commas)
     # instead of treating each deliverable as another calendar appointment.
     notes = {}

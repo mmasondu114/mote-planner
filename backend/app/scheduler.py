@@ -181,6 +181,14 @@ def project_operations(tasks, prefs, operations, now=None, *, source="text"):
                 values["locked"] = True
             task = Task.model_validate({**task.model_dump(), **values, "updated_at": now})
         projected[task.id] = evaluate_risk(task, now)
+    # A no-op can be one step of a larger batch. If the net change is only the
+    # update timestamp, keep the exact row the user saw before this proposal.
+    for original in tasks:
+        item = projected.get(original.id)
+        if item is None or item is original:
+            continue
+        if item.model_copy(update={"updated_at": original.updated_at}) == original:
+            projected[original.id] = original
     return list(projected.values()), prefs
 
 
@@ -426,7 +434,9 @@ def _task_summary(task):
         return "No task"
     details = [task.title, task.priority, task.status, f"{task.estimated_minutes} min"]
     if task.scheduled_start and task.scheduled_end:
-        details.append(f"{task.scheduled_start:%Y-%m-%d %H:%M} – {task.scheduled_end:%H:%M}")
+        end = task.scheduled_end
+        last = f"{end:%H:%M}" if end.date() == task.scheduled_start.date() else f"{end:%Y-%m-%d %H:%M}"
+        details.append(f"{task.scheduled_start:%Y-%m-%d %H:%M} – {last}")
     else:
         details.append("Unscheduled")
     if task.risk_flag == "conflict":
@@ -519,7 +529,7 @@ def compute_proposal_diffs(tasks, prefs, operations, now=None):
         elif old is None:
             change = "added"
         elif new is None:
-            change = "updated"
+            change = "deleted"
         elif task_id in splits:
             change = "split"
         elif old.status != new.status and new.status == "done":
@@ -528,16 +538,24 @@ def compute_proposal_diffs(tasks, prefs, operations, now=None):
             change = "rescheduled"
         else:
             change = "updated"
-        before_text, after_text = _task_summary(old), _task_summary(new)
-        if old and new and change == "updated":
-            fields = ("title", "notes", "category", "priority", "deadline", "estimated_minutes", "energy_required")
+        before_text = _task_summary(old) if old else ""
+        after_text = _task_summary(new) if new else ""
+        if old and new:
+            # A simultaneous time and metadata change must expose both in the one review row.
+            fields = ("notes", "category", "deadline", "energy_required", "locked")
+            if change == "updated":
+                fields = ("title", "priority", "estimated_minutes", "status", *fields)
             changes = [key for key in fields if getattr(old, key) != getattr(new, key)]
             if changes:
-                before_text = ", ".join(f"{k} = {getattr(old, k)}" for k in changes)
-                after_text = ", ".join(f"{k} = {getattr(new, k)}" for k in changes)
+                def describe(task, summary):
+                    parts = [] if change == "updated" else [summary]
+                    parts.extend(f"{k} = {getattr(task, k)}" for k in changes)
+                    return "\n".join(parts)
+                before_text, after_text = describe(old, before_text), describe(new, after_text)
             elif before_text == after_text:
                 continue
         diffs.append(ProposalDiffItem(task_id=task_id, title=(new or old).title, change_type=change,
+            before_title=old.title if old and new and old.title != new.title else None,
             before_summary=before_text, after_summary=after_text, risk_flag=new.risk_flag if new else "none"))
     if new_prefs.energy_mode != prefs.energy_mode:
         diffs.append(ProposalDiffItem(task_id="preferences", title="Energy mode", change_type="updated",
@@ -564,22 +582,29 @@ def apply_operations_with_snapshot(conn, proposal: ScheduleProposal, now=None, *
     )
     before = {task.id: task for task in tasks}
     for task in projected:
-        if before.pop(task.id, None) != task:
-            db.put_task(conn, task)
+        previous = before.pop(task.id, None)
+        if task == previous:
+            continue
+        if previous is not None:
+            task = task.model_copy(update={"updated_at": db.next_task_version(previous, task.updated_at)})
+        db.put_task(conn, task)
     conn.executemany("DELETE FROM tasks WHERE id = ?", [(task_id,) for task_id in before])
     if prefs != new_prefs:
         db.put_preferences(conn, new_prefs)
     applied = proposal.model_copy(update={"status": "applied"})
     db.put_proposal(conn, applied)
+    db.expire_previews(conn)
     return applied
 
 
-def undo_last_snapshot(conn):
+def undo_last_snapshot(conn, expected_proposal_id=None):
     from . import db
 
     row = conn.execute(
         "SELECT id, proposal_id, tasks_json, preferences_json FROM snapshots ORDER BY id DESC LIMIT 1"
     ).fetchone()
+    if expected_proposal_id is not None and (row is None or row[1] != expected_proposal_id):
+        raise db.StateChanged("The latest undoable proposal changed. Refresh before undoing.")
     if row is None:
         return False
     version, proposal_id, tasks_json, prefs_json = row
@@ -600,4 +625,5 @@ def undo_last_snapshot(conn):
         db.put_preferences(conn, current.model_copy(update=restore))
     db.put_proposal(conn, proposal.model_copy(update={"status": "undone"}))
     conn.execute("DELETE FROM snapshots WHERE id = ?", (version,))
+    db.expire_previews(conn)
     return True

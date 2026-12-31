@@ -191,11 +191,12 @@ When a fixed appointment conflicts in a batch preview, `suggested_start` is the 
   "batch_start": null,
   "replaced_by": null,
   "stale": false,
+  "refreshable": false,
   "created_at": "2026-11-28T14:10:00+08:00"
 }
 ```
 
-For local batch previews, `compliance` is null. `batch_start` records the selected start time, which may precede the first free slot. `onboarding` holds any reviewed focus settings. Bootstrap and chat history compute `stale` for pending local previews from the current tasks and scheduling preferences. The apply endpoint checks the saved baseline again and returns HTTP 409 if it has changed.
+For local batch previews, `compliance` is null. `batch_start` records the selected start time, which may precede the first free slot. `onboarding` holds any reviewed focus settings. Bootstrap and chat history compute `stale` for every pending preview from the current tasks and scheduling preferences. Once invalidated by a calendar or scheduling change, a preview stays stale even if a subsequent undo restores identical data. The apply endpoint checks the saved baseline and the clock inside the write transaction. It returns HTTP 409 if the preview is stale. A proposed start, end or deadline that was in the future at planning time becomes stale when reached. A slot starting immediately remains reviewable until its end. Refreshing requires another explicit confirmation. UI-only changes such as the week start do not invalidate previews.
 
 ### ChatMessage
 ```json
@@ -257,16 +258,18 @@ For local batch previews, `compliance` is null. `batch_start` records the select
 
 ### Health & Bootstrap
 - `GET /api/health` -> `{ "status": "ok", "version": "1.0.0", "protocol": "MACP/1.0" }`
-- `GET /api/bootstrap` -> `{ "tasks": Task[], "preferences": UserPreferences, "pet": PetState, "messages": ChatMessage[], "agents": AgentConfig[], "can_undo": boolean }`
+- `GET /api/bootstrap` -> `{ "tasks": Task[], "preferences": UserPreferences, "pet": PetState, "messages": ChatMessage[], "agents": AgentConfig[], "can_undo": boolean, "undoable_proposal_id": string | null }`
+- Both bootstrap and demo reset accept the query parameter `schema_version=1` for the original six fields or `schema_version=2` for the shape above. Version 2 is the default. Set `MOTE_BOOTSTRAP_SCHEMA=1` before starting a server for unversioned legacy callers. The desktop explicitly requests version 2 so it always has the batch ID. Other endpoints retain their current shapes.
 - `POST /api/demo/reset` body: `{ "mode": "fresh_onboarding" | "realistic_week" }` -> same shape as `/api/bootstrap`
 
 ### Tasks
 - `GET /api/tasks?sort=priority|deadline|scheduled&status=all|open|done` -> `{ "tasks": Task[] }`
 - `POST /api/tasks` body: `{ "title", "notes?", "category?", "priority?", "deadline?", "estimated_minutes?", "energy_required?", "locked?", "scheduled_start?", "source?" }` -> `Task`
 - `PATCH /api/tasks/{task_id}` -> `Task`
-- `PATCH /api/tasks/{task_id}?include_state=true` returns the updated `task`, `pet` and `can_undo` from the same transaction.
+- `PATCH /api/tasks/{task_id}?include_state=true` returns the updated `task`, `pet`, `can_undo` and `undoable_proposal_id` from the same transaction.
 - `POST /api/tasks/batch/preview` accepts `drafts: TaskDraft[]`, optional `start`, `source` (text, voice or image), `language` and optional `onboarding` rhythm settings. It returns an assistant message with a pending proposal. This local preview has null `compliance`. Applying, dismissing and undoing use the existing proposal endpoints. Task rows and onboarding preferences change together on apply.
-- `DELETE /api/tasks/{task_id}` -> `{ "deleted": true, "id": string }`
+- `DELETE /api/tasks/{task_id}` -> `{ "deleted": true, "id": string }`.
+- For PATCH, DELETE, complete and lock, the desktop sends the task's displayed ISO timestamp as the URL-encoded query parameter `expected_updated_at`. An open editor keeps the version it originally displayed. A mismatch returns HTTP 409 inside the write transaction and leaves tasks, previews and undo history intact. Legacy clients can omit this precondition.
 - `POST /api/tasks/{task_id}/complete` -> `{ "task": Task, "pet": PetState }`
 - `POST /api/tasks/{task_id}/lock` -> `{ "task": Task }`
 
@@ -281,17 +284,25 @@ For local batch previews, `compliance` is null. `batch_start` records the select
 
 ### Scenario 2: Rapid Mid-Flight Replan & Undo
 - `POST /api/replan/quick` body: `{ "signal": QuickSignal, "minutes_delta?": number, "urgent_title?": string, "urgent_deadline?": string, "task_id?": string, "note?": string, "agent_id?": string, "language?": "zh" | "en" }` -> `{ "user_message": ChatMessage, "assistant_message": ChatMessage, "proposal": ScheduleProposal, "pet": PetState }`
+- For `push_tomorrow` or `push_later`, pass the selected task ID. With no ID the server requires exactly one eligible task. A locked or ambiguous selection returns HTTP 409. The preview may include newly split continuations of this task. Other existing IDs are excluded.
 - `POST /api/proposals/{proposal_id}/replan?language=zh` -> `{ "proposal": ScheduleProposal }`. Accepts `zh` or `en`. Recalculates a pending local batch or onboarding preview using its original create operations, start and source. This appends a pending preview to chat and dismisses the old one with `replaced_by` set to the new ID in the same transaction. A retry on the old ID returns that replacement. Agent proposals, other closed previews and cleared chats return HTTP 409. No tasks, settings or undo snapshots change until apply.
 - Pass `preview_only=true` for a read-only trial. Its proposal ID cannot be applied. Send the same edits without that flag to save a new preview against the latest calendar. The optional JSON body maps original task IDs to timing edits, for example `{"tsk_01":{"priority":"P0","estimated_minutes":45,"deadline":null,"fixed_start":"2029-04-03T10:15:00+08:00"}}`. The first three fields are required. Omit `fixed_start` to preserve the requested start or send null to return the task to flexible scheduling. Unrecognized IDs and split remainder IDs return HTTP 422. Conflicting edits on an already replaced preview return HTTP 409.
 - The recalculated `diffs` group split blocks by original task ID. Only changed slots have a nonempty `before_summary`. For older batch entries without a saved start, the scheduler uses the earliest previous slot if available, otherwise the current focus window.
-- `POST /api/proposals/{proposal_id}/apply` -> `{ "proposal": ScheduleProposal, "tasks": Task[], "pet": PetState, "can_undo": boolean }`
+- `POST /api/proposals/{proposal_id}/refresh` returns a new pending preview for a pending chat or quick proposal with `refreshable=true`. It uses the original request and agent against the latest calendar. Confirmation is still required. A superseded proposal, cleared conversation, missing task or changed set of target tasks returns HTTP 409. Older proposals without a saved request require a new message.
+- `POST /api/proposals/{proposal_id}/apply` -> `{ "proposal": ScheduleProposal, "tasks": Task[], "pet": PetState, "can_undo": boolean, "undoable_proposal_id": string | null }`
 - `POST /api/proposals/{proposal_id}/dismiss` -> `{ "proposal": ScheduleProposal }`
-- `POST /api/schedule/undo` -> `{ "undone": boolean, "tasks": Task[], "pet": PetState, "can_undo": boolean }`
+- Each card sends `{"expected_proposal_id":"prop_..."}` when undoing. The ID must match the latest snapshot inside the transaction. HTTP 409 leaves the stack unchanged on mismatch or replay. The current toolbar and Ctrl+Z use the last observed ID as well. Legacy callers can omit the body to undo the latest batch. For those callers an empty stack returns `undone=false`.
+- `POST /api/schedule/undo` -> `{ "undone": boolean, "tasks": Task[], "pet": PetState, "can_undo": boolean, "undoable_proposal_id": string | null }`
 
 ### AI Chat
 - `GET /api/chat/messages` -> `{ "messages": ChatMessage[] }`
+- Explicit additions can apply immediately if they only affect newly created tasks. For a direct capture, the model's proposed titles, counts, durations and time constraints are checked against the parsed message. Unverified additions stay pending. An explicitly requested generated plan can supply its own titles.
+- A named change must match the intended ID and action. A single explicit rename, priority or note assignment must also match the requested value. Any edits to existing tasks keep the entire proposal pending, including additions in the same request. A pending preview does not create a snapshot. Deletion uses `change_type="deleted"` and the original task summary. Older deletion rows can be identified by a matching `DELETE_TASK` and task ID.
 - `POST /api/chat/send` body: `{ "content": string, "input_mode?": "text" | "voice" | "image" | "quick_signal", "agent_id?": string, "language?": "zh" | "en" }` -> `{ "user_message": ChatMessage, "assistant_message": ChatMessage, "proposal": ScheduleProposal | null, "pet": PetState }`
-- `DELETE /api/chat/messages` -> `{ "cleared": true }`
+- Send an optional `message_id` matching `msg_[0-9a-f]{32}` to identify a turn across retries. Replaying a completed turn returns HTTP 409. A new intentional utterance receives a new ID, even if its transcript is identical.
+- `DELETE /api/chat/messages` -> `{ "cleared": true }`. Clearing chat dismisses pending cards, cancels in-flight chat proposals and preserves applied tasks and their undo snapshots. The database retains only opaque turn IDs for deduplication of cleared user messages. Retrying such a turn returns HTTP 409 even after restart.
+- A retraction such as “添加英语作业，算了” within one transcript cancels the whole request. To undo an earlier completed turn, use the matching undo action.
+- JSON image intake accepts `from_chat` and `message_id`. Read-only captions and edits to existing tasks cannot trigger new task creation. Direct creation requires a match to the extracted drafts, confidence above 0.45 for every item, no fallback and no change to existing tasks.
 
 ### Scenario 3: Companion Pet (Mote)
 - `GET /api/pet/state` -> `PetState`

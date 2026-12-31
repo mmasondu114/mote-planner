@@ -24,6 +24,16 @@ CREATE TABLE IF NOT EXISTS proposals (
 CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY, data TEXT NOT NULL, proposal_id TEXT REFERENCES proposals(id)
 );
+CREATE TABLE IF NOT EXISTS preview_requests (
+    proposal_id TEXT PRIMARY KEY REFERENCES proposals(id) ON DELETE CASCADE,
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    options TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chat_generation (
+    id INTEGER PRIMARY KEY CHECK (id=1), value INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO chat_generation VALUES (1, 0);
+CREATE TABLE IF NOT EXISTS retired_turns (message_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS chat_outbox (
     message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
     attempt TEXT NOT NULL, error TEXT
@@ -112,11 +122,19 @@ def tasks(conn):
     return [Task.model_validate_json(row[0]) for row in conn.execute("SELECT data FROM tasks ORDER BY rowid")]
 
 
-def get_task(conn, task_id):
+def get_task(conn, task_id, *, expected_updated_at=None):
     row = conn.execute("SELECT data FROM tasks WHERE id=?", (task_id,)).fetchone()
     if not row:
         raise MissingRecord("Task not found")
-    return Task.model_validate_json(row[0])
+    task = Task.model_validate_json(row[0])
+    if expected_updated_at is not None and task.updated_at != expected_updated_at:
+        raise StateChanged("Task changed after it was shown. Refresh and review the latest version.")
+    return task
+
+
+def next_task_version(previous, now):
+    # Consecutive writes can share a clock tick, or the local clock can move back.
+    return max(now, previous.updated_at + timedelta(microseconds=1))
 
 
 def put_task(conn, task):
@@ -175,6 +193,12 @@ def planning_signature(task_list, prefs):
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
+def expire_previews(conn):
+    # If a later undo restores the same content hash, the old card must still be reviewed again.
+    conn.execute("""UPDATE proposals SET baseline=''
+                    WHERE baseline<>'' AND json_extract(data, '$.status')='pending'""")
+
+
 def get_proposal(conn, proposal_id):
     row = conn.execute("SELECT data FROM proposals WHERE id=?", (proposal_id,)).fetchone()
     if not row:
@@ -203,6 +227,22 @@ def put_message(conn, message):
                      (message.id, message.agent_name, message.model_name))
 
 
+def chat_generation(conn):
+    return conn.execute("SELECT value FROM chat_generation WHERE id=1").fetchone()[0]
+
+
+def clear_messages(conn):
+    # Keep only opaque user turn IDs. A retry after clear (even after reopening)
+    # must not recreate a task or resurrect an interrupted send.
+    conn.execute("""INSERT OR IGNORE INTO retired_turns SELECT id FROM messages
+                    WHERE json_extract(data, '$.role')='user'""")
+    conn.execute("UPDATE chat_generation SET value=value+1 WHERE id=1")
+    conn.execute("""UPDATE proposals SET data=json_set(data, '$.status', 'dismissed')
+                    WHERE id IN (SELECT proposal_id FROM messages WHERE proposal_id IS NOT NULL)
+                    AND json_extract(data, '$.status')='pending'""")
+    conn.execute("DELETE FROM messages")
+
+
 @contextmanager
 def outgoing_chat(database, message_id, content, mode, attachment=None):
     """Commit the user's bubble before calling the provider, without holding a write lock."""
@@ -213,6 +253,8 @@ def outgoing_chat(database, message_id, content, mode, attachment=None):
                           attachment_preview=attachment)
     attempt = new_id("attempt")
     with database.transaction(write=True) as conn:
+        if conn.execute("SELECT 1 FROM retired_turns WHERE message_id=?", (message_id,)).fetchone():
+            raise StateChanged("这条消息已被清除，请重新发送新指令。")
         row = conn.execute("""SELECT m.data, o.attempt FROM messages m
                               LEFT JOIN chat_outbox o ON m.id=o.message_id WHERE m.id=?""", (message_id,)).fetchone()
         if row:
@@ -268,21 +310,57 @@ def messages(conn, limit=None):
             message.reply_error = error or ""
         if proposal_json:
             proposal = ScheduleProposal.model_validate_json(proposal_json)
-            if proposal.status == "pending" and proposal.compliance is None:
+            if proposal.status == "pending":
                 if signature is None:
                     signature = planning_signature(tasks(conn), preferences(conn))
-                proposal.stale = baseline != signature
+                proposal.stale = baseline != signature or proposal.timing_expired()
             message.proposal = proposal
         history.append(message)
     return history
 
 
+def undo_target(conn):
+    row = conn.execute("SELECT proposal_id FROM snapshots ORDER BY id DESC LIMIT 1").fetchone()
+    return row[0] if row else None
+
+
+def undo_state(conn):
+    latest = undo_target(conn)
+    return {"can_undo": latest is not None, "undoable_proposal_id": latest}
+
+
 def can_undo(conn):
-    return bool(conn.execute("SELECT 1 FROM snapshots LIMIT 1").fetchone())
+    return undo_target(conn) is not None
+
+
+def save_preview_request(conn, proposal_id, user, request, agent_id):
+    # Reference the original message. Never copy the prompt, history or provider credentials.
+    options = {k: v for k, v in request.items() if k not in {"history", "content", "note"}}
+    options["agent_id"] = agent_id
+    if request["kind"] == "quick" and request.get("note"):
+        options["has_note"] = True
+    conn.execute("INSERT INTO preview_requests VALUES (?,?,?)",
+                 (proposal_id, user.id, json.dumps(options, default=str)))
+
+
+def preview_request(conn, proposal_id):
+    row = conn.execute("""SELECT m.data, r.options FROM preview_requests r
+                          JOIN messages m ON m.id=r.message_id WHERE r.proposal_id=?""",
+                       (proposal_id,)).fetchone()
+    if not row:
+        raise StateChanged("Original request unavailable. Send a new request.")
+    user = ChatMessage.model_validate_json(row[0])
+    options = json.loads(row[1])
+    if options["kind"] == "chat":
+        options["content"] = user.content
+    elif options.pop("has_note", False):
+        options["note"] = user.content
+    return user, options
 
 
 def seed(conn, mode):
-    for table in ("message_meta", "messages", "snapshots", "proposals", "tasks", "preferences", "agents", "pet_meta"):
+    clear_messages(conn)
+    for table in ("message_meta", "snapshots", "proposals", "tasks", "preferences", "agents", "pet_meta"):
         conn.execute(f"DELETE FROM {table}")
     realistic = mode == "realistic_week"
     prefs = UserPreferences(onboarding_completed=realistic)

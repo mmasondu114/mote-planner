@@ -148,8 +148,8 @@ _T: dict[str, tuple[str, str]] = {
     "act_surprised": ("惊慌", "Shock"),
     # Per-task inline buttons
     "btn_early": ("提前完成", "Done Early"),
-    "btn_tomorrow": ("推到明天", "Tomorrow"),
-    "btn_later": ("推到后面", "Later"),
+    "btn_tomorrow": ("预览顺延一天", "Preview a day later"),
+    "btn_later": ("预览往后推", "Preview a later slot"),
     "locked_badge": ("已锁定", "Locked"),
     "del_title": ("删除任务", "Delete Task"),
     "del_msg": ("确定要删除「{title}」吗？", "Delete “{title}”?"),
@@ -798,14 +798,18 @@ class TaskCardWidget(QFrame):
     focus_clicked = Signal(str)
 
     def __init__(
-        self, task: dict, lang: str = "zh", compact: bool = False, parent: QWidget | None = None
+        self, task: dict, lang: str = "zh", compact: bool = False, parent: QWidget | None = None,
+        *, build_content=None,
     ) -> None:
         super().__init__(parent)
         self._task = dict(task)
         self._lang = normalize_lang(lang)
         self._compact = compact
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
-        self._build()
+        if build_content is None:
+            self._build()
+        else:
+            build_content(self)
 
     def task_id(self) -> str:
         return str(self._task.get("id") or "")
@@ -1137,7 +1141,7 @@ class TaskListPage(PaperCanvas):
     task_create_requested = Signal(dict)
     task_quick_batch_requested = Signal(dict)
     task_edit_requested = Signal(str, dict)
-    task_delete_requested = Signal(str)
+    task_delete_requested = Signal(str, str)
     task_focus_requested = Signal(str)
     open_onboarding_requested = Signal()
     next_steps_requested = Signal()
@@ -1273,33 +1277,35 @@ class TaskListPage(PaperCanvas):
         self._render_right_rail2()
         self.tasks_changed.emit()
 
-    def reveal_task(self, task: dict) -> None:
+    def reveal_task(self, task: dict, *, inspect=False) -> None:
         if (self._status_filter == "done" and task.get("status") != "done") or (
             self._status_filter == "open" and task.get("status") == "done"
         ):
             self._set_status_filter("all")
         self.sidebar.calendars[category(task)].setChecked(True)
         self.select_date(_task_day(task, now_local().date()))
-        self.calendar.reveal(task)
+        self.calendar.reveal(task, inspect=inspect)
         for card in self._tt_body.findChildren(TaskCardWidget):
             if card.task_id() == task["id"]:
                 QTimer.singleShot(0, card, lambda: self._tt_scroll.ensureWidgetVisible(card, 0, 16))
                 break
 
-    def _task_card(self, task: dict, zone: QWidget) -> TaskCardWidget:
-        card = TaskCardWidget(task, lang=self._lang, compact=self._tt_orient == "horizontal", parent=zone)
+    def _task_card(self, task: dict, zone: QWidget, *, build_content=None) -> TaskCardWidget:
+        card = TaskCardWidget(task, lang=self._lang, compact=self._tt_orient == "horizontal",
+                              parent=zone, build_content=build_content)
         card.complete_clicked.connect(self.task_complete_clicked.emit)
         card.early_complete_clicked.connect(self.task_early_complete_clicked.emit)
         card.push_tomorrow_clicked.connect(self.task_push_tomorrow_clicked.emit)
         card.push_later_clicked.connect(self.task_push_later_clicked.emit)
         card.lock_clicked.connect(self.task_lock_clicked.emit)
         card.edit_clicked.connect(self._open_edit_dialog)
-        card.delete_clicked.connect(self.task_delete_requested.emit)
+        card.delete_clicked.connect(lambda _tid: self._delete_task(task))
         card.focus_clicked.connect(self.task_focus_requested.emit)
         card.more_requested.connect(self._task_menu)
         return card
 
     def update_task(self, task: dict) -> None:
+        self.details.dismiss(restore=False)
         index = next(i for i, old in enumerate(self._tasks) if old["id"] == task["id"])
         old = self._tasks[index]
         self._tasks[index] = task
@@ -1856,16 +1862,22 @@ class TaskListPage(PaperCanvas):
     def _delete_task(self, task):
         if self._is_busy:
             return
+        # Freeze the version behind this dialog, including across its nested Qt event loop.
+        task_id, version = task["id"], task.get("updated_at")
+        if not version:
+            return
         box = QMessageBox(self)
         box.setWindowTitle(_t("del_title", self._lang))
         box.setTextFormat(Qt.TextFormat.PlainText)
         box.setText(_t("del_msg", self._lang, title=task["title"]))
+        box.setInformativeText(pick(self._lang, "手动删除会清空排期撤销记录，删除后无法撤销。",
+                                    "Manual deletion clears scheduling undo history and cannot be undone."))
         ok = box.addButton(_t("delete", self._lang), QMessageBox.ButtonRole.DestructiveRole)
         cancel = box.addButton(_t("cancel", self._lang), QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(cancel)
         box.exec()
         if box.clickedButton() is ok:
-            self.task_delete_requested.emit(task["id"])
+            self.task_delete_requested.emit(task_id, version)
 
     def _task_menu(self, task, pos):
         if self._is_busy:
@@ -2388,11 +2400,15 @@ class TaskListPage(PaperCanvas):
         self.details.dismiss(restore=False)
         if self._is_busy:
             return
+        version = task.get("updated_at")
         dlg = TaskDialog(task=task, lang=self._lang, parent=self)
         initial = dlg.get_payload()
         if dlg.exec() == QDialog.DialogCode.Accepted:
             changes = {key: value for key, value in dlg.get_payload().items() if value != initial[key]}
             if changes:
+                if version:
+                    # The dialog can outlive a background refresh of the host window.
+                    changes["_expected_updated_at"] = version
                 self.task_edit_requested.emit(str(task["id"]), changes)
 
     def _open_urgent_dialog(self) -> None:
